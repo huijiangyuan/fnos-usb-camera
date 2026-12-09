@@ -1,0 +1,18 @@
+{
+  "data-share": {
+    "shares": [
+      {
+        "name": "usb-camera"
+      },
+      {
+        "name": "usb-camera/captures"
+      },
+      {
+        "name": "usb-camera/records"
+      }
+    ]
+  },
+  "api-scope": [
+    "trim.file.sharedAccess"
+  ]
+}

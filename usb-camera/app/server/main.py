@@ -1,0 +1,790 @@
+#!/usr/bin/env python3
+"""HTTP + RFC6455 WebSocket server for fnOS USB Camera (Unix Socket & TCP)."""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import hashlib
+import json
+import mimetypes
+import os
+import queue
+import signal
+import socket
+import socketserver
+import struct
+import sys
+import threading
+import time
+import urllib.parse
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+from typing import Any
+
+SERVER_DIR = Path(__file__).resolve().parent
+if str(SERVER_DIR) not in sys.path:
+    sys.path.insert(0, str(SERVER_DIR))
+
+from storage import StorageManager, resolve_safe_child, test_custom_path
+from stream_manager import StreamManager
+
+WS_MAGIC_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+APP_VERSION = "2.0.0"
+
+MIME_OVERRIDES = {
+    ".html": "text/html; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".js": "application/javascript; charset=utf-8",
+    ".json": "application/json; charset=utf-8",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".mp4": "video/mp4",
+    ".svg": "image/svg+xml",
+}
+
+
+def compute_ws_accept(client_key: str) -> str:
+    raw = (client_key.strip() + WS_MAGIC_GUID).encode("utf-8")
+    return base64.b64encode(hashlib.sha1(raw).digest()).decode("ascii")
+
+
+def encode_ws_frame(opcode: int, payload: bytes) -> bytes:
+    header = bytearray([0x80 | (opcode & 0x0F)])
+    length = len(payload)
+    if length < 126:
+        header.append(length)
+    elif length <= 0xFFFF:
+        header.append(126)
+        header.extend(struct.pack("!H", length))
+    else:
+        header.append(127)
+        header.extend(struct.pack("!Q", length))
+    return bytes(header) + payload
+
+
+def read_ws_frame(sock: socket.socket) -> tuple[int, bytes] | None:
+    """Read one complete RFC6455 frame from socket. Returns None on EOF."""
+    def recv_exact(n: int) -> bytes | None:
+        buf = bytearray()
+        while len(buf) < n:
+            chunk = sock.recv(n - len(buf))
+            if not chunk:
+                return None
+            buf.extend(chunk)
+        return bytes(buf)
+
+    first2 = recv_exact(2)
+    if not first2:
+        return None
+    b1, b2 = first2[0], first2[1]
+    opcode = b1 & 0x0F
+    masked = (b2 & 0x80) != 0
+    length = b2 & 0x7F
+    if length == 126:
+        ext = recv_exact(2)
+        if not ext:
+            return None
+        (length,) = struct.unpack("!H", ext)
+    elif length == 127:
+        ext = recv_exact(8)
+        if not ext:
+            return None
+        (length,) = struct.unpack("!Q", ext)
+
+    if length > 2 * 1024 * 1024:
+        return (0x8, b"")
+
+    mask_key = recv_exact(4) if masked else b""
+    if masked and not mask_key:
+        return None
+    payload = recv_exact(length) if length > 0 else b""
+    if payload is None:
+        return None
+    if masked and payload:
+        payload = bytes(b ^ mask_key[i % 4] for i, b in enumerate(payload))
+    return (opcode, payload)
+
+
+class AppContext:
+    def __init__(self, www_dir: Path, gateway_prefix: str, storage: StorageManager, streams: StreamManager) -> None:
+        self.www_dir = www_dir.resolve()
+        self.gateway_prefix = gateway_prefix.rstrip("/")
+        self.storage = storage
+        self.streams = streams
+
+
+class CameraHTTPHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server_version = "FnOS-USBCamera/2.0"
+
+    @property
+    def ctx(self) -> AppContext:
+        return self.server.app_ctx  # type: ignore[attr-defined]
+
+    def address_string(self) -> str:
+        return "client"
+
+    def log_message(self, format: str, *args: Any) -> None:
+        msg = format % args
+        if " 500 " in msg or " 400 " in msg or " 403 " in msg or " 404 " in msg:
+            sys.stderr.write(f"[http] {msg}\n")
+
+    def _strip_prefix(self, raw_path: str) -> tuple[str, dict[str, list[str]]]:
+        parsed = urllib.parse.urlsplit(raw_path)
+        path = parsed.path or "/"
+        prefix = self.ctx.gateway_prefix
+        if prefix and (path == prefix or path.startswith(prefix + "/")):
+            path = path[len(prefix) :] or "/"
+        if not path.startswith("/"):
+            path = "/" + path
+        return path, urllib.parse.parse_qs(parsed.query)
+
+    def _gateway_user(self) -> dict[str, Any]:
+        return {
+            "uid": self.headers.get("X-Trim-Userid", "local"),
+            "username": self.headers.get("X-Trim-Username", "admin"),
+            "is_admin": self.headers.get("X-Trim-Isadmin", "true").lower() == "true",
+        }
+
+    def _send_json(self, data: Any, status: int = 200) -> None:
+        body = json.dumps(data, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _send_error_json(self, status: int, message: str) -> None:
+        self._send_json({"ok": False, "error": message}, status=status)
+
+    def _read_json_body(self) -> dict[str, Any]:
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            return {}
+        if length <= 0 or length > 1024 * 1024:
+            return {}
+        raw = self.rfile.read(length)
+        try:
+            obj = json.loads(raw.decode("utf-8"))
+            return obj if isinstance(obj, dict) else {}
+        except Exception:
+            return {}
+
+    def _serve_static(self, rel_path: str) -> None:
+        if rel_path in ("/", ""):
+            rel_path = "/index.html"
+        cleaned = rel_path.lstrip("/")
+        if ".." in cleaned or "\\" in cleaned:
+            self.send_error(403, "Forbidden")
+            return
+        target = (self.ctx.www_dir / cleaned).resolve()
+        try:
+            target.relative_to(self.ctx.www_dir)
+        except ValueError:
+            self.send_error(403, "Forbidden")
+            return
+        if not target.exists() or not target.is_file():
+            self.send_error(404, "Not Found")
+            return
+        data = target.read_bytes()
+        mime = MIME_OVERRIDES.get(target.suffix.lower()) or mimetypes.guess_type(str(target))[0] or "application/octet-stream"
+        self.send_response(200)
+        self.send_header("Content-Type", mime)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-cache" if target.suffix in (".html", ".js", ".css") else "public, max-age=300")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _serve_file_with_range(self, filepath: Path, content_type: str, download_name: str | None = None) -> None:
+        if not filepath.exists() or not filepath.is_file():
+            self.send_error(404, "File not found")
+            return
+        total_size = filepath.stat().st_size
+        range_header = self.headers.get("Range")
+        start = 0
+        end = total_size - 1
+        status = 200
+
+        if range_header and range_header.startswith("bytes="):
+            spec = range_header[6:].split(",")[0].strip()
+            parts = spec.split("-", 1)
+            try:
+                if parts[0]:
+                    start = int(parts[0])
+                    end = int(parts[1]) if parts[1] else total_size - 1
+                elif parts[1]:
+                    suffix = int(parts[1])
+                    start = max(0, total_size - suffix)
+                    end = total_size - 1
+                if start < 0 or start >= total_size or end < start:
+                    self.send_response(416)
+                    self.send_header("Content-Range", f"bytes */{total_size}")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                end = min(end, total_size - 1)
+                status = 206
+            except ValueError:
+                pass
+
+        chunk_len = (end - start + 1) if total_size > 0 else 0
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Length", str(chunk_len))
+        if status == 206:
+            self.send_header("Content-Range", f"bytes {start}-{end}/{total_size}")
+        if download_name:
+            self.send_header("Content-Disposition", f'attachment; filename="{download_name}"')
+        self.end_headers()
+
+        if chunk_len == 0:
+            return
+        try:
+            with open(filepath, "rb") as fh:
+                fh.seek(start)
+                remaining = chunk_len
+                while remaining > 0:
+                    data = fh.read(min(65536, remaining))
+                    if not data:
+                        break
+                    self.wfile.write(data)
+                    remaining -= len(data)
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            self.close_connection = True
+
+    def _build_status_payload(self) -> dict[str, Any]:
+        locs = self.ctx.storage.list_storage_locations()
+        settings = self.ctx.storage.get_settings()
+        cams = self.ctx.streams.get_cameras(force=False).get("cameras", [])
+        active_enc = self.ctx.streams.active_encoder()
+        return {
+            "ok": True,
+            "version": APP_VERSION,
+            "user": self._gateway_user(),
+            "ffmpeg_bin": self.ctx.streams.ffmpeg_bin,
+            "ffmpeg_exists": os.path.exists(self.ctx.streams.ffmpeg_bin),
+            "hw_encoder": active_enc.get("encoder", "libx264"),
+            "active_encoder": active_enc,
+            "gpus": self.ctx.streams.gpu_manager.get_gpus(refresh=False),
+            "ai": self.ctx.streams.ai_manager.get_status(),
+            "rtsp": self.ctx.streams.rtsp_manager.get_status(settings, cams),
+            "quota_stats": self.ctx.storage.get_quota_stats(),
+            "runtime": self.ctx.streams.status_summary(),
+            "settings": settings,
+            "storage": {
+                "captures": [l.to_dict() for l in locs["captures"]],
+                "records": [l.to_dict() for l in locs["records"]],
+                "active_capture_dir": self.ctx.storage.get_active_capture_dir().to_dict(),
+                "active_record_dir": self.ctx.storage.get_active_record_dir().to_dict(),
+            },
+        }
+
+    def do_GET(self) -> None:
+        path, qs = self._strip_prefix(self.path)
+
+        if path == "/ws/stream" or self.headers.get("Upgrade", "").lower() == "websocket":
+            self._handle_ws_stream(qs)
+            return
+
+        if path == "/api/status":
+            self._send_json(self._build_status_payload())
+            return
+
+        if path == "/api/cameras":
+            force = qs.get("force", ["0"])[0] in ("1", "true", "yes")
+            data = self.ctx.streams.get_cameras(force=force)
+            sessions = {s["device"]: s for s in self.ctx.streams.status_summary()["sessions"]}
+            for cam in data["cameras"]:
+                cam["session"] = sessions.get(cam["device"])
+            self._send_json({"ok": True, **data})
+            return
+
+        if path == "/api/stream":
+            self._handle_http_mjpeg_stream(qs)
+            return
+
+        if path == "/api/snapshot/download":
+            device = qs.get("device", [""])[0]
+            fmt = qs.get("format", [None])[0]
+            width = qs.get("width", [None])[0]
+            height = qs.get("height", [None])[0]
+            try:
+                res = self.ctx.streams.capture_snapshot(
+                    device=device,
+                    save_to_nas=False,
+                    fmt=fmt,
+                    width=int(width) if width else None,
+                    height=int(height) if height else None,
+                )
+                img = res["bytes"]
+                fname = res["meta"]["filename"]
+                self.send_response(200)
+                self.send_header("Content-Type", "image/jpeg")
+                self.send_header("Content-Length", str(len(img)))
+                self.send_header("Content-Disposition", f'attachment; filename="{fname}"')
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(img)
+            except Exception as exc:
+                self._send_error_json(400, str(exc))
+            return
+
+        if path == "/api/captures":
+            items = self.ctx.storage.list_captures()
+            self._send_json({"ok": True, "items": items})
+            return
+
+        if path == "/api/captures/file":
+            dir_id = qs.get("dir", [""])[0]
+            name = qs.get("name", [""])[0]
+            download = qs.get("download", ["0"])[0] == "1"
+            loc = self.ctx.storage.resolve_location_by_id("captures", dir_id)
+            target = resolve_safe_child(loc.path, name)
+            if not target:
+                self.send_error(403, "Invalid filename")
+                return
+            self._serve_file_with_range(target, "image/jpeg", download_name=name if download else None)
+            return
+
+        if path == "/api/records":
+            date_str = qs.get("date", [None])[0]
+            device = qs.get("device", [None])[0]
+            data = self.ctx.storage.reconcile_and_list_recordings(date_str=date_str, device=device)
+            self._send_json({"ok": True, **data})
+            return
+
+        if path == "/api/timeline":
+            date_str = qs.get("date", [None])[0]
+            device = qs.get("device", [None])[0]
+            raw_tags = qs.get("tags", [""])[0]
+            tags = [t.strip() for t in raw_tags.split(",") if t.strip()] if raw_tags else None
+            data = self.ctx.storage.list_timeline(date_str=date_str, device=device, tags=tags)
+            self._send_json({"ok": True, **data})
+            return
+
+        if path == "/api/records/stream":
+            dir_id = qs.get("dir", [""])[0]
+            name = qs.get("name", [""])[0]
+            download = qs.get("download", ["0"])[0] == "1"
+            loc = self.ctx.storage.resolve_location_by_id("records", dir_id)
+            target = resolve_safe_child(loc.path, name)
+            if not target:
+                self.send_error(403, "Invalid filename")
+                return
+            self._serve_file_with_range(target, "video/mp4", download_name=name if download else None)
+            return
+
+        if path == "/api/records/thumb":
+            dir_id = qs.get("dir", [""])[0]
+            name = qs.get("name", [""])[0]
+            target = self.ctx.storage.resolve_record_thumb(dir_id, name)
+            if not target:
+                self.send_error(404, "Thumbnail not found")
+                return
+            self._serve_file_with_range(target, "image/jpeg")
+            return
+
+        if path == "/api/gpu/list":
+            gpus = self.ctx.streams.gpu_manager.get_gpus(refresh=False)
+            self._send_json({"ok": True, "gpus": gpus, "active_encoder": self.ctx.streams.active_encoder()})
+            return
+
+        if path == "/api/ai/status":
+            self._send_json({"ok": True, **self.ctx.streams.ai_manager.get_status()})
+            return
+
+        if path == "/api/rtsp/status":
+            settings = self.ctx.storage.get_settings()
+            cams = self.ctx.streams.get_cameras(force=False).get("cameras", [])
+            self._send_json({"ok": True, **self.ctx.streams.rtsp_manager.get_status(settings, cams)})
+            return
+
+        if path == "/api/settings":
+            self._send_json({"ok": True, "settings": self.ctx.storage.get_settings()})
+            return
+
+        self._serve_static(path)
+
+    def do_POST(self) -> None:
+        path, _ = self._strip_prefix(self.path)
+        body = self._read_json_body()
+
+        if path == "/api/camera/switch-profile":
+            device = str(body.get("device") or "")
+            fmt = str(body.get("format") or "mjpeg")
+            width = int(body.get("width") or 1280)
+            height = int(body.get("height") or 720)
+            fps = int(body.get("fps") or 30)
+            sess = self.ctx.streams.get_session(device)
+            if sess is None:
+                try:
+                    sess = self.ctx.streams.get_or_create_session(device, fmt, width, height, fps)
+                except Exception as exc:
+                    self._send_error_json(400, str(exc))
+                    return
+            state = sess.switch_profile(fmt, width, height, fps)
+            self._send_json({"ok": True, "session": state})
+            return
+
+        if path == "/api/snapshot":
+            device = str(body.get("device") or "")
+            save_to_nas = bool(body.get("save_to_nas", True))
+            try:
+                res = self.ctx.streams.capture_snapshot(
+                    device=device,
+                    save_to_nas=save_to_nas,
+                    fmt=body.get("format"),
+                    width=body.get("width"),
+                    height=body.get("height"),
+                )
+                self._send_json({"ok": True, **res["meta"]})
+            except Exception as exc:
+                self._send_error_json(400, str(exc))
+            return
+
+        if path == "/api/record/start":
+            device = str(body.get("device") or "")
+            try:
+                sess = self.ctx.streams.get_or_create_session(
+                    device=device,
+                    fmt=body.get("format"),
+                    width=body.get("width"),
+                    height=body.get("height"),
+                    fps=body.get("fps"),
+                )
+                state = sess.start_manual_recording()
+                self._send_json({"ok": True, "session": state})
+            except Exception as exc:
+                self._send_error_json(400, str(exc))
+            return
+
+        if path == "/api/record/stop":
+            device = str(body.get("device") or "")
+            sess = self.ctx.streams.get_session(device)
+            if not sess:
+                self._send_json({"ok": True, "saved": None, "session": None})
+                return
+            saved = sess.stop_manual_recording()
+            self._send_json({"ok": True, "saved": saved, "session": sess.status_dict()})
+            return
+
+        if path == "/api/settings" or path == "/api/motion/config":
+            updated = self.ctx.streams.apply_settings(body)
+            self._send_json(
+                {
+                    "ok": True,
+                    "settings": updated,
+                    "active_encoder": self.ctx.streams.active_encoder(),
+                    "storage": {
+                        "captures": [l.to_dict() for l in self.ctx.storage.list_storage_locations()["captures"]],
+                        "records": [l.to_dict() for l in self.ctx.storage.list_storage_locations()["records"]],
+                        "active_capture_dir": self.ctx.storage.get_active_capture_dir().to_dict(),
+                        "active_record_dir": self.ctx.storage.get_active_record_dir().to_dict(),
+                    },
+                }
+            )
+            return
+
+        if path == "/api/storage/test-path":
+            res = test_custom_path(str(body.get("path") or ""))
+            self._send_json(res, status=200 if res.get("ok") else 400)
+            return
+
+        if path == "/api/storage/prune":
+            with self.ctx.streams._lock:
+                active = {fn for fn in (s.active_recording_filename() for s in self.ctx.streams._sessions.values()) if fn}
+            res = self.ctx.storage.enforce_quota(active_filenames=active, force=True)
+            self._send_json({"ok": True, **res, "quota_stats": self.ctx.storage.get_quota_stats()})
+            return
+
+        if path == "/api/gpu/refresh":
+            gpus = self.ctx.streams.gpu_manager.get_gpus(refresh=True)
+            self._send_json({"ok": True, "gpus": gpus, "active_encoder": self.ctx.streams.active_encoder()})
+            return
+
+        if path == "/api/ai/install":
+            res = self.ctx.streams.ai_manager.install_async()
+            self._send_json({"ok": True, **res, **self.ctx.streams.ai_manager.get_status()})
+            return
+
+        if path == "/api/ai/test":
+            device = str(body.get("device") or "")
+            try:
+                res = self.ctx.streams.test_ai_on_device(device)
+                self._send_json({"ok": True, **res})
+            except Exception as exc:
+                self._send_error_json(400, str(exc))
+            return
+
+        if path == "/api/rtsp/install":
+            res = self.ctx.streams.rtsp_manager.install_async()
+            settings = self.ctx.storage.get_settings()
+            cams = self.ctx.streams.get_cameras(force=False).get("cameras", [])
+            self._send_json({"ok": True, **res, **self.ctx.streams.rtsp_manager.get_status(settings, cams)})
+            return
+
+        if path == "/api/rtsp/restart":
+            settings = self.ctx.storage.get_settings()
+            cams = self.ctx.streams.get_cameras(force=True).get("cameras", [])
+            self.ctx.streams.rtsp_manager.sync(settings, cams, force_restart=True)
+            self._send_json({"ok": True, **self.ctx.streams.rtsp_manager.get_status(settings, cams)})
+            return
+
+        self._send_error_json(404, f"Unknown API endpoint: {path}")
+
+    def do_DELETE(self) -> None:
+        path, qs = self._strip_prefix(self.path)
+        if path == "/api/captures":
+            dir_id = qs.get("dir", [""])[0]
+            name = qs.get("name", [""])[0]
+            ok = self.ctx.storage.delete_capture_file(dir_id, name)
+            self._send_json({"ok": ok}, status=200 if ok else 404)
+            return
+
+        if path == "/api/records":
+            dir_id = qs.get("dir", [""])[0]
+            name = qs.get("name", [""])[0]
+            ok = self.ctx.storage.delete_recording_entry(dir_id, name)
+            self._send_json({"ok": ok}, status=200 if ok else 404)
+            return
+
+        self._send_error_json(404, f"Unknown endpoint: {path}")
+
+    def _handle_http_mjpeg_stream(self, qs: dict[str, list[str]]) -> None:
+        device = qs.get("device", [""])[0]
+        fmt = qs.get("format", [None])[0]
+        width = qs.get("width", [None])[0]
+        height = qs.get("height", [None])[0]
+        fps = qs.get("fps", [None])[0]
+        try:
+            sess = self.ctx.streams.get_or_create_session(
+                device,
+                fmt=fmt,
+                width=int(width) if width else None,
+                height=int(height) if height else None,
+                fps=int(fps) if fps else None,
+            )
+        except Exception as exc:
+            self._send_error_json(400, str(exc))
+            return
+
+        viewer_id = f"mjpeg-{threading.get_ident()}-{time.monotonic_ns()}"
+        ch = sess.add_viewer(
+            viewer_id,
+            fmt=fmt,
+            width=int(width) if width else None,
+            height=int(height) if height else None,
+            fps=int(fps) if fps else None,
+        )
+        boundary = "frameboundary"
+        self.send_response(200)
+        self.send_header("Content-Type", f"multipart/x-mixed-replace; boundary={boundary}")
+        self.send_header("Cache-Control", "no-store, no-cache")
+        self.send_header("X-Accel-Buffering", "no")
+        self.end_headers()
+        self.close_connection = True
+        try:
+            while not ch.closed.is_set():
+                try:
+                    frame = ch.frames.get(timeout=1.0)
+                except queue.Empty:
+                    continue
+                part = (
+                    f"--{boundary}\r\n"
+                    f"Content-Type: image/jpeg\r\n"
+                    f"Content-Length: {len(frame)}\r\n\r\n"
+                ).encode("ascii") + frame + b"\r\n"
+                self.wfile.write(part)
+                self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+        finally:
+            sess.remove_viewer(viewer_id)
+
+    def _handle_ws_stream(self, qs: dict[str, list[str]]) -> None:
+        ws_key = self.headers.get("Sec-WebSocket-Key")
+        if not ws_key:
+            self._send_error_json(400, "Missing Sec-WebSocket-Key")
+            return
+
+        device = qs.get("device", [""])[0]
+        fmt = qs.get("format", [None])[0]
+        width = qs.get("width", [None])[0]
+        height = qs.get("height", [None])[0]
+        fps = qs.get("fps", [None])[0]
+
+        accept_val = compute_ws_accept(ws_key)
+        self.send_response(101, "Switching Protocols")
+        self.send_header("Upgrade", "websocket")
+        self.send_header("Connection", "Upgrade")
+        self.send_header("Sec-WebSocket-Accept", accept_val)
+        self.end_headers()
+        self.wfile.flush()
+        self.close_connection = True
+
+        send_lock = threading.Lock()
+        sock: socket.socket = self.connection
+
+        def ws_send(opcode: int, payload: bytes) -> bool:
+            pkt = encode_ws_frame(opcode, payload)
+            with send_lock:
+                try:
+                    sock.sendall(pkt)
+                    return True
+                except OSError:
+                    return False
+
+        try:
+            sess = self.ctx.streams.get_or_create_session(
+                device,
+                fmt=fmt,
+                width=int(width) if width else None,
+                height=int(height) if height else None,
+                fps=int(fps) if fps else None,
+            )
+        except Exception as exc:
+            ws_send(0x1, json.dumps({"type": "error", "message": str(exc)}, ensure_ascii=False).encode("utf-8"))
+            ws_send(0x8, b"")
+            return
+
+        viewer_id = f"ws-{threading.get_ident()}-{time.monotonic_ns()}"
+        ch = sess.add_viewer(
+            viewer_id,
+            fmt=fmt,
+            width=int(width) if width else None,
+            height=int(height) if height else None,
+            fps=int(fps) if fps else None,
+        )
+
+        def client_reader() -> None:
+            try:
+                while not ch.closed.is_set():
+                    res = read_ws_frame(sock)
+                    if res is None:
+                        break
+                    opcode, payload = res
+                    if opcode == 0x8:
+                        ws_send(0x8, b"")
+                        break
+                    if opcode == 0x9:
+                        ws_send(0xA, payload)
+                    elif opcode == 0x1:
+                        try:
+                            msg = json.loads(payload.decode("utf-8"))
+                            if isinstance(msg, dict) and msg.get("type") == "ping":
+                                ws_send(0x1, b'{"type":"pong"}')
+                        except Exception:
+                            pass
+            except OSError:
+                pass
+            finally:
+                ch.closed.set()
+
+        reader = threading.Thread(target=client_reader, daemon=True)
+        reader.start()
+
+        try:
+            last_keepalive = time.time()
+            while not ch.closed.is_set():
+                while True:
+                    try:
+                        ev = ch.events.get_nowait()
+                    except queue.Empty:
+                        break
+                    if not ws_send(0x1, json.dumps(ev, ensure_ascii=False).encode("utf-8")):
+                        ch.closed.set()
+                        break
+
+                try:
+                    frame = ch.frames.get(timeout=0.5)
+                    if not ws_send(0x2, frame):
+                        break
+                    last_keepalive = time.time()
+                except queue.Empty:
+                    now = time.time()
+                    if now - last_keepalive >= 15.0:
+                        if not ws_send(0x9, b"hb"):
+                            break
+                        last_keepalive = now
+        finally:
+            ch.closed.set()
+            sess.remove_viewer(viewer_id)
+
+
+class ThreadingHTTPServer(socketserver.ThreadingMixIn, HTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(self, server_address: tuple[str, int], handler_class: type, app_ctx: AppContext) -> None:
+        self.app_ctx = app_ctx
+        super().__init__(server_address, handler_class)
+
+
+class ThreadingUnixHTTPServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    daemon_threads = True
+    request_queue_size = 64
+
+    def __init__(self, socket_path: str, handler_class: type, app_ctx: AppContext) -> None:
+        self.app_ctx = app_ctx
+        self.server_name = "unix-socket"
+        self.server_port = 0
+        if os.path.exists(socket_path):
+            os.unlink(socket_path)
+        super().__init__(socket_path, handler_class)
+        os.chmod(socket_path, 0o666)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="fnOS USB Camera backend service")
+    parser.add_argument("--socket", default=os.environ.get("SOCKET_PATH", ""), help="Unix socket path")
+    parser.add_argument("--port", type=int, default=int(os.environ.get("PORT", "8090")), help="HTTP port when no --socket")
+    parser.add_argument("--host", default="127.0.0.1", help="Bind host when using --port")
+    args = parser.parse_args()
+
+    www_dir = Path(os.environ.get("WWW_DIR") or (SERVER_DIR.parent / "www"))
+    gateway_prefix = os.environ.get("GATEWAY_PREFIX", "/app/usb-camera")
+    ffmpeg_bin = os.environ.get("FFMPEG_BIN", "/usr/bin/ffmpeg")
+
+    storage = StorageManager()
+    streams = StreamManager(storage=storage, ffmpeg_bin=ffmpeg_bin, socket_path=args.socket)
+    ctx = AppContext(www_dir=www_dir, gateway_prefix=gateway_prefix, storage=storage, streams=streams)
+
+    if args.socket:
+        server: Any = ThreadingUnixHTTPServer(args.socket, CameraHTTPHandler, ctx)
+        print(f"[usb-camera] listening on unix://{args.socket}", flush=True)
+    else:
+        server = ThreadingHTTPServer((args.host, args.port), CameraHTTPHandler, ctx)
+        print(f"[usb-camera] listening on http://{args.host}:{args.port}{gateway_prefix}", flush=True)
+
+    shutting_down = threading.Event()
+
+    def handle_signal(signum: int, _frame: Any) -> None:
+        if shutting_down.is_set():
+            return
+        shutting_down.set()
+        print(f"[usb-camera] received signal {signum}, shutting down...", flush=True)
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, handle_signal)
+    signal.signal(signal.SIGINT, handle_signal)
+
+    try:
+        server.serve_forever(poll_interval=0.5)
+    finally:
+        streams.shutdown()
+        server.server_close()
+        if args.socket and os.path.exists(args.socket):
+            try:
+                os.unlink(args.socket)
+            except OSError:
+                pass
+        print("[usb-camera] exited cleanly.", flush=True)
+
+
+if __name__ == "__main__":
+    main()

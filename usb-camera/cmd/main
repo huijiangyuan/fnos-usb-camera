@@ -1,0 +1,124 @@
+#!/bin/bash
+
+LOG_FILE="${TRIM_PKGVAR}/app.log"
+PID_FILE="${TRIM_PKGVAR}/app.pid"
+SOCKET_PATH="${TRIM_APPDEST}/app.sock"
+SERVER_ENTRY="${TRIM_APPDEST}/server/main.py"
+PYTHON_BIN="/usr/bin/python3"
+
+log_msg() {
+    mkdir -p "${TRIM_PKGVAR}" 2>/dev/null || true
+    echo "$(date '+%Y-%m-%d %H:%M:%S') - $1" >> "${LOG_FILE}"
+}
+
+check_process() {
+    local pid="$1"
+    [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
+}
+
+status_app() {
+    if [ -f "$PID_FILE" ]; then
+        local pid
+        pid="$(head -n 1 "$PID_FILE" | tr -d '[:space:]')"
+        if check_process "$pid"; then
+            return 0
+        fi
+        rm -f "$PID_FILE"
+    fi
+    return 1
+}
+
+start_app() {
+    if status_app; then
+        return 0
+    fi
+
+    if [ ! -x "$PYTHON_BIN" ]; then
+        echo "Python 3 not found at $PYTHON_BIN" > "${TRIM_TEMP_LOGFILE}"
+        return 1
+    fi
+
+    if [ ! -f "$SERVER_ENTRY" ]; then
+        echo "Server entry not found at $SERVER_ENTRY" > "${TRIM_TEMP_LOGFILE}"
+        return 1
+    fi
+
+    mkdir -p "${TRIM_PKGVAR}" "${TRIM_PKGETC}" 2>/dev/null || true
+    rm -f "$SOCKET_PATH"
+
+    log_msg "Starting usb-camera service..."
+    PYTHONUNBUFFERED=1 \
+    GATEWAY_PREFIX="/app/usb-camera" \
+    SOCKET_PATH="$SOCKET_PATH" \
+    DATA_VAR="${TRIM_PKGVAR}" \
+    ETC_DIR="${TRIM_PKGETC}" \
+    WWW_DIR="${TRIM_APPDEST}/www" \
+    SHARE_PATHS="${TRIM_DATA_SHARE_PATHS:-}" \
+    ACCESSIBLE_PATHS="${TRIM_DATA_ACCESSIBLE_PATHS:-}" \
+    FFMPEG_BIN="/usr/bin/ffmpeg" \
+    "$PYTHON_BIN" "$SERVER_ENTRY" --socket "$SOCKET_PATH" >> "$LOG_FILE" 2>&1 &
+
+    local pid=$!
+    printf "%s" "$pid" > "$PID_FILE"
+
+    local wait_i=0
+    while [ $wait_i -lt 50 ]; do
+        if ! check_process "$pid"; then
+            rm -f "$PID_FILE"
+            echo "USB摄像头服务启动失败，请检查日志 ${LOG_FILE}" > "${TRIM_TEMP_LOGFILE}"
+            log_msg "ERROR: Server process exited prematurely."
+            return 1
+        fi
+        if [ -S "$SOCKET_PATH" ]; then
+            log_msg "Started usb-camera (pid=${pid}, socket=${SOCKET_PATH})."
+            return 0
+        fi
+        sleep 0.1
+        wait_i=$((wait_i + 1))
+    done
+
+    log_msg "Started usb-camera (pid=${pid}, socket pending)."
+    return 0
+}
+
+stop_app() {
+    log_msg "Stopping usb-camera service..."
+    if [ -f "$PID_FILE" ]; then
+        local pid
+        pid="$(head -n 1 "$PID_FILE" | tr -d '[:space:]')"
+        if check_process "$pid"; then
+            kill -TERM "$pid" 2>> "$LOG_FILE" || true
+            local count=0
+            while check_process "$pid" && [ $count -lt 10 ]; do
+                sleep 1
+                count=$((count + 1))
+            done
+            if check_process "$pid"; then
+                kill -KILL "$pid" 2>> "$LOG_FILE" || true
+                sleep 1
+            fi
+        fi
+        rm -f "$PID_FILE"
+    fi
+    rm -f "$SOCKET_PATH"
+    return 0
+}
+
+case "$1" in
+    start)
+        start_app
+        ;;
+    stop)
+        stop_app
+        ;;
+    status)
+        if status_app; then
+            exit 0
+        fi
+        exit 3
+        ;;
+    *)
+        echo "Unknown command: $1" > "${TRIM_TEMP_LOGFILE}"
+        exit 1
+        ;;
+esac

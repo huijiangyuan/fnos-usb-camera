@@ -1,0 +1,447 @@
+"""Unit tests for fnos-usb-camera V2 backend modules."""
+
+from __future__ import annotations
+
+import ctypes
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+SERVER_DIR = Path(__file__).resolve().parent.parent / "usb-camera" / "app" / "server"
+sys.path.insert(0, str(SERVER_DIR))
+
+import ai_detector  # noqa: E402
+import gpu_manager  # noqa: E402
+import main as srv_main  # noqa: E402
+import recorder  # noqa: E402
+import storage  # noqa: E402
+import stream_manager  # noqa: E402
+import v4l2_probe  # noqa: E402
+
+
+class TestV4L2Probe(unittest.TestCase):
+    def test_ioctl_struct_sizes_match_linux_abi(self) -> None:
+        self.assertEqual(ctypes.sizeof(v4l2_probe.V4L2Capability), 104)
+        self.assertEqual(ctypes.sizeof(v4l2_probe.V4L2FmtDesc), 64)
+        self.assertEqual(ctypes.sizeof(v4l2_probe.V4L2FrmSizeEnum), 44)
+        self.assertEqual(ctypes.sizeof(v4l2_probe.V4L2FrmIvalEnum), 52)
+
+    def test_parse_ffmpeg_formats(self) -> None:
+        sample = """
+        [video4linux2,v4l2 @ 0x55a] Compressed:       mjpeg :          Motion-JPEG : 1920x1080 1280x720 640x480
+        [video4linux2,v4l2 @ 0x55a] Raw       :     yuyv422 :           YUYV 4:2:2 : 640x480 320x240
+        """
+        parsed = v4l2_probe.parse_ffmpeg_list_formats_output(sample)
+        self.assertEqual(len(parsed), 2)
+        self.assertEqual(parsed[0]["ffmpeg_format"], "mjpeg")
+        self.assertEqual(parsed[0]["resolutions"][0]["width"], 1920)
+        rec = v4l2_probe.pick_recommended_profile(parsed)
+        self.assertEqual(rec["format"], "mjpeg")
+        self.assertEqual((rec["width"], rec["height"]), (1280, 720))
+
+
+class TestGpuManager(unittest.TestCase):
+    def test_resolve_encoder_modes_and_fallbacks(self) -> None:
+        igpu = {
+            "id": "renderD128",
+            "device": "/dev/dri/renderD128",
+            "name": "Intel UHD Graphics 630",
+            "vendor": "Intel",
+            "kind": "igpu",
+            "kind_label": "核显",
+            "accessible": True,
+            "backends": ["vaapi", "qsv"],
+        }
+        dgpu = {
+            "id": "nvenc:0",
+            "device": "cuda:0",
+            "name": "NVIDIA RTX 4060",
+            "vendor": "NVIDIA",
+            "kind": "dgpu",
+            "kind_label": "独显",
+            "accessible": True,
+            "backends": ["nvenc"],
+        }
+
+        # Auto prefers dGPU when both exist
+        cfg_auto = gpu_manager.resolve_encoder_config({"hw_accel_enabled": True, "hw_accel_mode": "auto"}, [igpu, dgpu])
+        self.assertEqual(cfg_auto["encoder"], "h264_nvenc")
+
+        # Auto falls back to iGPU when only iGPU present
+        cfg_igpu_only = gpu_manager.resolve_encoder_config({"hw_accel_enabled": True, "hw_accel_mode": "auto"}, [igpu])
+        self.assertEqual(cfg_igpu_only["encoder"], "h264_vaapi")
+
+        # iGPU mode selects QSV when preferred
+        cfg_qsv = gpu_manager.resolve_encoder_config(
+            {"hw_accel_enabled": True, "hw_accel_mode": "igpu", "hw_accel_backend": "qsv"},
+            [igpu, dgpu],
+        )
+        self.assertEqual(cfg_qsv["encoder"], "h264_qsv")
+
+        # dGPU mode without dGPU falls back cleanly to CPU with fallback_reason
+        cfg_no_dgpu = gpu_manager.resolve_encoder_config(
+            {"hw_accel_enabled": True, "hw_accel_mode": "dgpu"},
+            [igpu],
+        )
+        self.assertEqual(cfg_no_dgpu["encoder"], "libx264")
+        self.assertIn("未检测到可用独立显卡", cfg_no_dgpu["fallback_reason"])
+
+        # Disabled or CPU mode forces libx264
+        cfg_cpu = gpu_manager.resolve_encoder_config({"hw_accel_enabled": True, "hw_accel_mode": "cpu"}, [igpu, dgpu])
+        self.assertEqual(cfg_cpu["encoder"], "libx264")
+        cfg_off = gpu_manager.resolve_encoder_config({"hw_accel_enabled": False, "hw_accel_mode": "auto"}, [igpu, dgpu])
+        self.assertEqual(cfg_off["encoder"], "libx264")
+
+        # Custom selects exact device
+        cfg_custom = gpu_manager.resolve_encoder_config(
+            {"hw_accel_enabled": True, "hw_accel_mode": "custom", "hw_accel_device": "/dev/dri/renderD128"},
+            [igpu, dgpu],
+        )
+        self.assertEqual(cfg_custom["device"], "/dev/dri/renderD128")
+
+
+class TestStorageV2(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.share_cap = self.root / "share" / "captures"
+        self.share_rec = self.root / "share" / "records"
+        self.share_cap.mkdir(parents=True, exist_ok=True)
+        self.share_rec.mkdir(parents=True, exist_ok=True)
+        self.mgr = storage.StorageManager(
+            etc_dir=str(self.root / "etc"),
+            data_var=str(self.root / "var"),
+            share_paths=f"{self.root / 'share'}:{self.share_cap}:{self.share_rec}",
+            accessible_paths="",
+        )
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_path_traversal_and_custom_path_validation(self) -> None:
+        self.assertIsNone(storage.resolve_safe_child(self.share_rec, "../etc/passwd"))
+        self.assertIsNone(storage.resolve_safe_child(self.share_rec, "a/b.mp4"))
+        self.assertIsNone(storage.resolve_safe_child(self.share_rec, ".."))
+        valid = storage.resolve_safe_child(self.share_rec, "REC_20261208_120000_video0.mp4")
+        self.assertIsNotNone(valid)
+        self.assertEqual(valid.name, "REC_20261208_120000_video0.mp4")
+
+        self.assertFalse(storage.validate_custom_path("relative/path")[0])
+        self.assertFalse(storage.validate_custom_path("/")[0])
+        self.assertFalse(storage.validate_custom_path("/etc/passwd")[0])
+        self.assertFalse(storage.validate_custom_path("/vol2/../etc")[0])
+        ok, _, parsed = storage.validate_custom_path("/vol2/cam/records/")
+        self.assertTrue(ok)
+        self.assertEqual(str(parsed), "/vol2/cam/records")
+
+    def test_same_directory_separation_and_unified_timeline(self) -> None:
+        self.mgr.update_settings({"same_storage_dir": True})
+        self.assertEqual(self.mgr.get_active_capture_dir().path, self.mgr.get_active_record_dir().path)
+
+        # Put snapshot, manual mp4, motion mp4, .thumbs/ thumb, and legacy sibling thumb in same folder
+        (self.share_rec / "CAP_20261209_090000_video0.jpg").write_bytes(b"\xff\xd8snap\xff\xd9")
+        (self.share_rec / "REC_20261209_091000_video0.mp4").write_bytes(b"\x00\x00\x00\x18ftypmp42")
+        (self.share_rec / "REC_20261209_091000_video0.jpg").write_bytes(b"\xff\xd8legacy\xff\xd9")
+        (self.share_rec / ".thumbs").mkdir(exist_ok=True)
+        (self.share_rec / ".thumbs" / "REC_20261209_091000_video0.jpg").write_bytes(b"\xff\xd8v2thumb\xff\xd9")
+        (self.share_rec / "MD_20261209_092000_video0.mp4").write_bytes(b"\x00\x00\x00\x18ftypmp42")
+
+        # Add an AI-tagged recording via index
+        ai_mp4 = self.share_rec / "AI_20261209_093000_video0.mp4"
+        ai_mp4.write_bytes(b"\x00\x00\x00\x18ftypmp42")
+        loc = self.mgr.get_active_record_dir()
+        self.mgr.add_recording_entry(
+            {
+                "id": f"{loc.id}:{ai_mp4.name}",
+                "kind": "video",
+                "dir_id": loc.id,
+                "dir_label": loc.label,
+                "filename": ai_mp4.name,
+                "device": "/dev/video0",
+                "camera_name": "Cam",
+                "trigger": "ai",
+                "ai_tags": ["person"],
+                "ai_confidence": 0.91,
+                "date": "2026-12-09",
+                "start_ts": 1796780000.0,
+                "end_ts": 1796780015.0,
+                "duration": 15.0,
+                "size_bytes": ai_mp4.stat().st_size,
+                "has_thumb": False,
+            }
+        )
+
+        # Captures list must ONLY include CAP_*, never REC_* thumbs or .thumbs/
+        caps = self.mgr.list_captures()
+        self.assertEqual([c["filename"] for c in caps], ["CAP_20261209_090000_video0.jpg"])
+
+        # Unified timeline merges videos and snapshots with accurate counts
+        tl = self.mgr.list_timeline(date_str="2026-12-09")
+        self.assertEqual(tl["counts"]["all"], 4)
+        self.assertEqual(tl["counts"]["snapshot"], 1)
+        self.assertEqual(tl["counts"]["manual"], 1)
+        self.assertEqual(tl["counts"]["motion"], 2)  # MD_* + AI trigger maps to motion+ai_person
+        self.assertEqual(tl["counts"]["ai_person"], 1)
+        self.assertEqual(tl["counts"]["ai_pet"], 0)
+
+        # Tag filter
+        tl_snap = self.mgr.list_timeline(date_str="2026-12-09", tags=["snapshot"])
+        self.assertEqual(tl_snap["total"], 1)
+        self.assertEqual(tl_snap["items"][0]["kind"], "snapshot")
+
+        tl_ai = self.mgr.list_timeline(date_str="2026-12-09", tags=["ai_person"])
+        self.assertEqual(tl_ai["total"], 1)
+        self.assertEqual(tl_ai["items"][0]["filename"], ai_mp4.name)
+
+    def test_enforce_quota_prunes_oldest_and_respects_active(self) -> None:
+        loc = self.mgr.get_active_record_dir()
+        now = time.time()
+        f_old = self.share_rec / "REC_20261201_010000_video0.mp4"
+        f_mid = self.share_rec / "REC_20261208_010000_video0.mp4"
+        f_act = self.share_rec / "REC_20261209_010000_video0.mp4"
+        for idx, (fp, ts) in enumerate([(f_old, now - 40 * 86400), (f_mid, now - 100), (f_act, now - 10)]):
+            fp.write_bytes(b"x" * 2048)
+            self.mgr.add_recording_entry(
+                {
+                    "id": f"{loc.id}:{fp.name}",
+                    "kind": "video",
+                    "dir_id": loc.id,
+                    "filename": fp.name,
+                    "device": "/dev/video0",
+                    "trigger": "manual",
+                    "date": "2026-12-09",
+                    "start_ts": ts + idx,
+                    "end_ts": ts + idx + 5,
+                    "duration": 5.0,
+                    "size_bytes": 2048,
+                }
+            )
+
+        self.mgr.update_settings({"quota_enabled": True, "quota_max_days": 7, "quota_max_gb": 10.0})
+        res = self.mgr.enforce_quota(active_filenames={f_old.name})
+        self.assertEqual(res["deleted_count"], 0)
+
+        res2 = self.mgr.enforce_quota(active_filenames={f_act.name})
+        self.assertEqual(res2["deleted_count"], 1)
+        self.assertFalse(f_old.exists())
+        self.assertTrue(f_mid.exists())
+        self.assertTrue(f_act.exists())
+
+
+class TestMotionDetectorV2(unittest.TestCase):
+    def test_roi_mask_blocks_ignored_region_and_allows_active_region(self) -> None:
+        # Disable top-left cell (row 0, col 0 => x 0..7, y 0..7), enable bottom-right cell
+        mask = [1] * 48
+        mask[0] = 0
+        det = recorder.MotionDetector(sensitivity=60, roi_mask=mask, light_suppression=False)
+        static = bytearray([80] * recorder.MotionDetector.FRAME_BYTES)
+        det.process_frame(bytes(static), now=100.0)
+
+        # Motion strictly inside masked-out top-left 8x8 cell should NOT trigger
+        in_ignored = bytearray(static)
+        for y in range(8):
+            for x in range(8):
+                in_ignored[y * 64 + x] = 240
+        r_ignored = det.process_frame(bytes(in_ignored), now=100.5)
+        self.assertFalse(r_ignored["triggered"])
+        self.assertEqual(r_ignored["changed_ratio"], 0.0)
+
+        # Motion inside enabled region (~12% of active pixels) SHOULD trigger
+        det.process_frame(bytes(static), now=101.0)
+        in_active = bytearray(static)
+        for y in range(16, 32):
+            for x in range(16, 40):
+                in_active[y * 64 + x] = 240
+        r_active = det.process_frame(bytes(in_active), now=101.5)
+        self.assertTrue(r_active["triggered"])
+        self.assertGreater(r_active["changed_ratio"], 5.0)
+
+    def test_light_suppression_filters_uniform_lamp_toggle(self) -> None:
+        base = bytes([40] * recorder.MotionDetector.FRAME_BYTES)
+        bright = bytes([210] * recorder.MotionDetector.FRAME_BYTES)
+
+        det_suppressed = recorder.MotionDetector(sensitivity=60, light_suppression=True)
+        det_suppressed.process_frame(base, now=1.0)
+        r1 = det_suppressed.process_frame(bright, now=1.5)
+        self.assertTrue(r1["light_jump"])
+        self.assertFalse(r1["triggered"])
+
+        det_unsuppressed = recorder.MotionDetector(sensitivity=60, light_suppression=False)
+        det_unsuppressed.process_frame(base, now=1.0)
+        r2 = det_unsuppressed.process_frame(bright, now=1.5)
+        self.assertFalse(r2["light_jump"])
+        self.assertTrue(r2["triggered"])
+
+
+class TestWebSocketProtocol(unittest.TestCase):
+    def test_ws_accept_rfc6455_vector(self) -> None:
+        self.assertEqual(
+            srv_main.compute_ws_accept("dGhlIHNhbXBsZSBub25jZQ=="),
+            "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=",
+        )
+
+    def test_ws_frame_encode_sizes(self) -> None:
+        small = srv_main.encode_ws_frame(0x2, b"abc")
+        self.assertEqual(small[:2], b"\x82\x03")
+        medium = srv_main.encode_ws_frame(0x2, b"x" * 300)
+        self.assertEqual(medium[0], 0x82)
+        self.assertEqual(medium[1], 126)
+
+
+class TestOnDemandStreamLifecycle(unittest.TestCase):
+    def test_idle_zero_cpu_when_last_viewer_leaves(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        st = storage.StorageManager(etc_dir=tmp.name, data_var=tmp.name, share_paths="", accessible_paths="")
+        sess = stream_manager.CameraSession(
+            device="/dev/video0",
+            camera_name="MockCam",
+            ffmpeg_bin="/usr/bin/ffmpeg",
+            storage=st,
+            encoder_resolver=lambda: {"encoder": "libx264", "device": ""},
+            ai_manager=ai_detector.AiManager(data_var=Path(tmp.name)),
+        )
+        with (
+            mock.patch.object(sess, "_start_pipeline_locked", side_effect=lambda: setattr(sess, "_running", True)),
+            mock.patch.object(
+                sess,
+                "_stop_pipeline_locked",
+                side_effect=lambda stop_manual_rec=True: setattr(sess, "_running", False),
+            ) as stop_mock,
+        ):
+            sess.add_viewer("v1")
+            self.assertTrue(sess.should_run())
+            self.assertTrue(sess._running)
+
+            sess.remove_viewer("v1")
+            self.assertFalse(sess.should_run())
+            sess._check_idle_stop()
+            stop_mock.assert_called()
+            self.assertFalse(sess._running)
+
+
+class TestOptimizationLogic(unittest.TestCase):
+    def test_recorder_selects_vaapi_qsv_nvenc_and_libx264(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        st = storage.StorageManager(etc_dir=tmp.name, data_var=tmp.name, share_paths="", accessible_paths="")
+        loc = st.get_active_record_dir()
+
+        fake_proc = mock.MagicMock()
+        fake_proc.stdin = mock.MagicMock()
+        fake_proc.poll.return_value = 0
+
+        with mock.patch("recorder.subprocess.Popen", return_value=fake_proc) as popen_mock:
+            rec_vaapi = recorder.Mp4Recorder(
+                ffmpeg_bin="/usr/bin/ffmpeg",
+                device="/dev/video0",
+                camera_name="Cam",
+                trigger="manual",
+                loc=loc,
+                storage=st,
+                encoder_cfg={"encoder": "h264_vaapi", "device": "/dev/dri/renderD128"},
+            )
+            cmd_vaapi = popen_mock.call_args[0][0]
+            self.assertEqual(rec_vaapi.encoder, "h264_vaapi")
+            self.assertIn("-vaapi_device", cmd_vaapi)
+            rec_vaapi.stop()
+
+            rec_qsv = recorder.Mp4Recorder(
+                ffmpeg_bin="/usr/bin/ffmpeg",
+                device="/dev/video0",
+                camera_name="Cam",
+                trigger="manual",
+                loc=loc,
+                storage=st,
+                encoder_cfg={"encoder": "h264_qsv", "device": "/dev/dri/renderD128"},
+            )
+            cmd_qsv = popen_mock.call_args[0][0]
+            self.assertEqual(rec_qsv.encoder, "h264_qsv")
+            self.assertIn("qsv=hw:/dev/dri/renderD128", cmd_qsv)
+            rec_qsv.stop()
+
+            rec_nvenc = recorder.Mp4Recorder(
+                ffmpeg_bin="/usr/bin/ffmpeg",
+                device="/dev/video0",
+                camera_name="Cam",
+                trigger="manual",
+                loc=loc,
+                storage=st,
+                encoder_cfg={"encoder": "h264_nvenc", "device": "cuda:0"},
+            )
+            cmd_nvenc = popen_mock.call_args[0][0]
+            self.assertEqual(rec_nvenc.encoder, "h264_nvenc")
+            self.assertIn("h264_nvenc", cmd_nvenc)
+            rec_nvenc.stop()
+
+            rec_sw = recorder.Mp4Recorder(
+                ffmpeg_bin="/usr/bin/ffmpeg",
+                device="/dev/video0",
+                camera_name="Cam",
+                trigger="manual",
+                loc=loc,
+                storage=st,
+                encoder_cfg={"encoder": "libx264", "device": ""},
+            )
+            cmd_sw = popen_mock.call_args[0][0]
+            self.assertEqual(rec_sw.encoder, "libx264")
+            self.assertNotIn("-vaapi_device", cmd_sw)
+            rec_sw.stop()
+
+    def test_motion_sampler_throttling_and_lowres_command(self) -> None:
+        sampler = recorder.MotionSampler(
+            ffmpeg_bin="/usr/bin/ffmpeg",
+            on_gray_frame=lambda _b: None,
+            sample_interval=0.5,
+        )
+        cmd = sampler.build_command()
+        self.assertIn("-lowres", cmd)
+        idx = cmd.index("-lowres")
+        self.assertEqual(cmd[idx + 1], "3")
+
+        self.assertTrue(sampler.submit_frame(b"\xff\xd8a\xff\xd9", now=10.0))
+        self.assertFalse(sampler.submit_frame(b"\xff\xd8b\xff\xd9", now=10.2))
+        self.assertFalse(sampler.submit_frame(b"\xff\xd8c\xff\xd9", now=10.49))
+        self.assertTrue(sampler.submit_frame(b"\xff\xd8d\xff\xd9", now=10.5))
+
+    def test_incremental_eoi_handles_split_and_multi_frames(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        st = storage.StorageManager(etc_dir=tmp.name, data_var=tmp.name, share_paths="", accessible_paths="")
+        sess = stream_manager.CameraSession(
+            device="/dev/video0",
+            camera_name="MockCam",
+            ffmpeg_bin="/usr/bin/ffmpeg",
+            storage=st,
+            encoder_resolver=lambda: {"encoder": "libx264", "device": ""},
+            ai_manager=ai_detector.AiManager(data_var=Path(tmp.name)),
+        )
+        f1 = b"\xff\xd8" + b"AAAA" * 10 + b"\xff\xd9"
+        f2 = b"\xff\xd8" + b"BBBB" * 10 + b"\xff\xd9"
+        f3 = b"\xff\xd8" + b"CCCC" * 10 + b"\xff\xd9"
+        chunks = [f1[:-1], f1[-1:] + f2 + f3[:12], f3[12:], b""]
+
+        class FakeStdout:
+            def __init__(self, data: list[bytes]) -> None:
+                self._iter = iter(data)
+
+            def read1(self, _n: int) -> bytes:
+                return next(self._iter, b"")
+
+        fake_proc = mock.MagicMock()
+        fake_proc.stdout = FakeStdout(chunks)
+        fake_proc.poll.return_value = 0
+
+        captured: list[bytes] = []
+        sess._running = True
+        with mock.patch.object(sess, "_on_frame", side_effect=lambda fr, _g: captured.append(fr)):
+            sess._read_mjpeg_loop(fake_proc, sess._gen)
+
+        self.assertEqual(captured, [f1, f2, f3])
+
+
+if __name__ == "__main__":
+    unittest.main()

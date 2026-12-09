@@ -1,0 +1,170 @@
+#!/usr/bin/env python3
+"""Persistent on-demand YOLOv8n ONNX worker for person & pet detection."""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import io
+import json
+import sys
+import time
+from typing import Any
+
+import numpy as np
+import onnxruntime as ort
+from PIL import Image
+
+COCO_TARGET_MAP = {
+    0: ("person", "人形"),
+    14: ("pet", "鸟"),
+    15: ("pet", "猫"),
+    16: ("pet", "狗"),
+}
+
+
+def letterbox_rgb(img: Image.Image, target_size: int = 640) -> tuple[np.ndarray, float, float, float]:
+    w, h = img.size
+    scale = min(target_size / max(1, w), target_size / max(1, h))
+    new_w = max(1, int(round(w * scale)))
+    new_h = max(1, int(round(h * scale)))
+    resized = img.resize((new_w, new_h), Image.Resampling.BILINEAR)
+
+    canvas = Image.new("RGB", (target_size, target_size), (114, 114, 114))
+    pad_x = (target_size - new_w) // 2
+    pad_y = (target_size - new_h) // 2
+    canvas.paste(resized, (pad_x, pad_y))
+
+    arr = np.asarray(canvas, dtype=np.float32) / 255.0
+    chw = np.transpose(arr, (2, 0, 1))[None, ...]  # (1, 3, 640, 640)
+    return np.ascontiguousarray(chw), scale, float(pad_x), float(pad_y)
+
+
+def nms_boxes(boxes: np.ndarray, scores: np.ndarray, iou_thresh: float = 0.45) -> list[int]:
+    if len(boxes) == 0:
+        return []
+    x1 = boxes[:, 0]
+    y1 = boxes[:, 1]
+    x2 = boxes[:, 2]
+    y2 = boxes[:, 3]
+    areas = np.maximum(0.0, x2 - x1) * np.maximum(0.0, y2 - y1)
+    order = scores.argsort()[::-1]
+    keep: list[int] = []
+    while order.size > 0:
+        i = int(order[0])
+        keep.append(i)
+        if order.size == 1:
+            break
+        xx1 = np.maximum(x1[i], x1[order[1:]])
+        yy1 = np.maximum(y1[i], y1[order[1:]])
+        xx2 = np.minimum(x2[i], x2[order[1:]])
+        yy2 = np.minimum(y2[i], y2[order[1:]])
+        inter = np.maximum(0.0, xx2 - xx1) * np.maximum(0.0, yy2 - yy1)
+        union = areas[i] + areas[order[1:]] - inter
+        iou = np.where(union > 0, inter / union, 0.0)
+        inds = np.where(iou <= iou_thresh)[0]
+        order = order[inds + 1]
+    return keep
+
+
+def run_detect(
+    session: ort.InferenceSession,
+    input_name: str,
+    jpeg_bytes: bytes,
+    conf_thresh: float,
+    targets: set[str],
+) -> dict[str, Any]:
+    t0 = time.monotonic()
+    img = Image.open(io.BytesIO(jpeg_bytes)).convert("RGB")
+    orig_w, orig_h = img.size
+    tensor, scale, pad_x, pad_y = letterbox_rgb(img, 640)
+
+    raw_out = session.run(None, {input_name: tensor})[0]
+    pred = np.squeeze(raw_out)
+    if pred.ndim != 2:
+        return {"ok": True, "detections": [], "tags": [], "ms": 0}
+    if pred.shape[0] in (84, 85) and pred.shape[1] > pred.shape[0]:
+        pred = pred.T  # (8400, 84)
+
+    target_cids = [cid for cid, (tag, _lbl) in COCO_TARGET_MAP.items() if tag in targets]
+    if not target_cids:
+        return {"ok": True, "detections": [], "tags": [], "ms": 0}
+
+    cls_scores = pred[:, 4 : 4 + 80]
+    sub_scores = cls_scores[:, target_cids]
+    best_rel_idx = np.argmax(sub_scores, axis=1)
+    best_scores = sub_scores[np.arange(len(sub_scores)), best_rel_idx]
+    mask = best_scores >= conf_thresh
+    if not np.any(mask):
+        ms = round((time.monotonic() - t0) * 1000.0, 1)
+        return {"ok": True, "detections": [], "tags": [], "ms": ms}
+
+    filtered = pred[mask]
+    f_scores = best_scores[mask]
+    f_cids = np.array(target_cids)[best_rel_idx[mask]]
+
+    cx, cy, bw, bh = filtered[:, 0], filtered[:, 1], filtered[:, 2], filtered[:, 3]
+    x1 = (cx - bw / 2.0 - pad_x) / scale / max(1, orig_w)
+    y1 = (cy - bh / 2.0 - pad_y) / scale / max(1, orig_h)
+    x2 = (cx + bw / 2.0 - pad_x) / scale / max(1, orig_w)
+    y2 = (cy + bh / 2.0 - pad_y) / scale / max(1, orig_h)
+    boxes = np.stack([np.clip(x1, 0, 1), np.clip(y1, 0, 1), np.clip(x2, 0, 1), np.clip(y2, 0, 1)], axis=1)
+
+    keep = nms_boxes(boxes, f_scores, iou_thresh=0.45)
+    detections: list[dict[str, Any]] = []
+    tags_seen: list[str] = []
+    for idx in keep[:15]:
+        cid = int(f_cids[idx])
+        tag, label = COCO_TARGET_MAP[cid]
+        score = round(float(f_scores[idx]), 3)
+        bx = [round(float(v), 4) for v in boxes[idx]]
+        detections.append({"tag": tag, "label": label, "score": score, "bbox": bx})
+        if tag not in tags_seen:
+            tags_seen.append(tag)
+
+    ms = round((time.monotonic() - t0) * 1000.0, 1)
+    return {"ok": True, "detections": detections, "tags": tags_seen, "ms": ms}
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--model", required=True)
+    args = parser.parse_args()
+
+    opts = ort.SessionOptions()
+    opts.intra_op_num_threads = 2
+    opts.inter_op_num_threads = 1
+    session = ort.InferenceSession(args.model, sess_options=opts, providers=["CPUExecutionProvider"])
+    input_name = session.get_inputs()[0].name
+
+    sys.stdout.write(json.dumps({"ready": True}) + "\n")
+    sys.stdout.flush()
+
+    for line in sys.stdin:
+        raw = line.strip()
+        if not raw:
+            continue
+        try:
+            req = json.loads(raw)
+        except Exception as exc:
+            sys.stdout.write(json.dumps({"ok": False, "error": str(exc)}) + "\n")
+            sys.stdout.flush()
+            continue
+
+        if req.get("cmd") == "quit":
+            break
+
+        try:
+            jpeg_bytes = base64.b64decode(req["jpeg_b64"])
+            conf = float(req.get("conf", 0.45))
+            targets = set(req.get("targets") or ["person", "pet"])
+            res = run_detect(session, input_name, jpeg_bytes, conf, targets)
+        except Exception as exc:
+            res = {"ok": False, "error": str(exc), "detections": [], "tags": []}
+
+        sys.stdout.write(json.dumps(res, ensure_ascii=False) + "\n")
+        sys.stdout.flush()
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,433 @@
+"""Pure-Python V4L2 device scanner & capability prober with ffmpeg fallback."""
+
+from __future__ import annotations
+
+import ctypes
+import fcntl
+import glob
+import hashlib
+import os
+import re
+import subprocess
+from pathlib import Path
+from typing import Any
+
+# Linux V4L2 ioctl constants (standard across x86_64 and aarch64)
+VIDIOC_QUERYCAP = 0x80685600
+VIDIOC_ENUM_FMT = 0xC0405602
+VIDIOC_ENUM_FRAMESIZES = 0xC02C564A
+VIDIOC_ENUM_FRAMEINTERVALS = 0xC034564B
+
+V4L2_BUF_TYPE_VIDEO_CAPTURE = 1
+V4L2_CAP_VIDEO_CAPTURE = 0x00000001
+V4L2_CAP_DEVICE_CAPS = 0x80000000
+
+V4L2_FRMSIZE_TYPE_DISCRETE = 1
+V4L2_FRMSIZE_TYPE_CONTINUOUS = 2
+V4L2_FRMSIZE_TYPE_STEPWISE = 3
+
+V4L2_FRMIVAL_TYPE_DISCRETE = 1
+V4L2_FRMIVAL_TYPE_CONTINUOUS = 2
+V4L2_FRMIVAL_TYPE_STEPWISE = 3
+
+FOURCC_TO_FFMPEG = {
+    "MJPG": "mjpeg",
+    "JPEG": "mjpeg",
+    "YUYV": "yuyv422",
+    "UYVY": "uyvy422",
+    "NV12": "nv12",
+    "YU12": "yuv420p",
+    "H264": "h264",
+    "RGB3": "rgb24",
+    "BGR3": "bgr24",
+}
+
+FORMAT_PRIORITY = {"mjpeg": 0, "yuyv422": 1, "nv12": 2, "yuv420p": 3, "h264": 4}
+COMMON_RESOLUTIONS = [(1920, 1080), (1280, 720), (800, 600), (640, 480)]
+
+
+class V4L2Capability(ctypes.Structure):
+    _fields_ = [
+        ("driver", ctypes.c_char * 16),
+        ("card", ctypes.c_char * 32),
+        ("bus_info", ctypes.c_char * 32),
+        ("version", ctypes.c_uint32),
+        ("capabilities", ctypes.c_uint32),
+        ("device_caps", ctypes.c_uint32),
+        ("reserved", ctypes.c_uint32 * 3),
+    ]
+
+
+class V4L2FmtDesc(ctypes.Structure):
+    _fields_ = [
+        ("index", ctypes.c_uint32),
+        ("type", ctypes.c_uint32),
+        ("flags", ctypes.c_uint32),
+        ("description", ctypes.c_char * 32),
+        ("pixelformat", ctypes.c_uint32),
+        ("mbus_code", ctypes.c_uint32),
+        ("reserved", ctypes.c_uint32 * 3),
+    ]
+
+
+class V4L2Fract(ctypes.Structure):
+    _fields_ = [
+        ("numerator", ctypes.c_uint32),
+        ("denominator", ctypes.c_uint32),
+    ]
+
+
+class V4L2FrmSizeDiscrete(ctypes.Structure):
+    _fields_ = [
+        ("width", ctypes.c_uint32),
+        ("height", ctypes.c_uint32),
+    ]
+
+
+class V4L2FrmSizeStepwise(ctypes.Structure):
+    _fields_ = [
+        ("min_width", ctypes.c_uint32),
+        ("max_width", ctypes.c_uint32),
+        ("step_width", ctypes.c_uint32),
+        ("min_height", ctypes.c_uint32),
+        ("max_height", ctypes.c_uint32),
+        ("step_height", ctypes.c_uint32),
+    ]
+
+
+class _FrmSizeUnion(ctypes.Union):
+    _fields_ = [
+        ("discrete", V4L2FrmSizeDiscrete),
+        ("stepwise", V4L2FrmSizeStepwise),
+    ]
+
+
+class V4L2FrmSizeEnum(ctypes.Structure):
+    _fields_ = [
+        ("index", ctypes.c_uint32),
+        ("pixel_format", ctypes.c_uint32),
+        ("type", ctypes.c_uint32),
+        ("u", _FrmSizeUnion),
+        ("reserved", ctypes.c_uint32 * 2),
+    ]
+
+
+class V4L2FrmIvalStepwise(ctypes.Structure):
+    _fields_ = [
+        ("min", V4L2Fract),
+        ("max", V4L2Fract),
+        ("step", V4L2Fract),
+    ]
+
+
+class _FrmIvalUnion(ctypes.Union):
+    _fields_ = [
+        ("discrete", V4L2Fract),
+        ("stepwise", V4L2FrmIvalStepwise),
+    ]
+
+
+class V4L2FrmIvalEnum(ctypes.Structure):
+    _fields_ = [
+        ("index", ctypes.c_uint32),
+        ("pixel_format", ctypes.c_uint32),
+        ("width", ctypes.c_uint32),
+        ("height", ctypes.c_uint32),
+        ("type", ctypes.c_uint32),
+        ("u", _FrmIvalUnion),
+        ("reserved", ctypes.c_uint32 * 2),
+    ]
+
+
+def fourcc_to_str(code: int) -> str:
+    return "".join(chr((code >> (8 * i)) & 0xFF) for i in range(4)).strip("\x00 ")
+
+
+def _fps_from_fract(num: int, den: int) -> int | None:
+    if num <= 0 or den <= 0:
+        return None
+    val = round(den / num)
+    return val if 1 <= val <= 240 else None
+
+
+def _read_sysfs_name(dev_name: str) -> str:
+    p = Path(f"/sys/class/video4linux/{dev_name}/name")
+    if p.exists():
+        try:
+            return p.read_text(encoding="utf-8", errors="ignore").strip()
+        except OSError:
+            pass
+    return ""
+
+
+def _build_symlink_map(directory: str) -> dict[str, str]:
+    mapping: dict[str, str] = {}
+    if not os.path.isdir(directory):
+        return mapping
+    for entry in sorted(glob.glob(os.path.join(directory, "*"))):
+        try:
+            target = os.path.realpath(entry)
+            mapping.setdefault(target, os.path.basename(entry))
+        except OSError:
+            continue
+    return mapping
+
+
+def _enum_frame_intervals(fd: int, pixelformat: int, width: int, height: int) -> list[int]:
+    fps_list: list[int] = []
+    idx = 0
+    while idx < 32:
+        ival = V4L2FrmIvalEnum()
+        ival.index = idx
+        ival.pixel_format = pixelformat
+        ival.width = width
+        ival.height = height
+        try:
+            fcntl.ioctl(fd, VIDIOC_ENUM_FRAMEINTERVALS, ival)
+        except OSError:
+            break
+        if ival.type == V4L2_FRMIVAL_TYPE_DISCRETE:
+            fps = _fps_from_fract(ival.u.discrete.numerator, ival.u.discrete.denominator)
+            if fps and fps not in fps_list:
+                fps_list.append(fps)
+        elif ival.type in (V4L2_FRMIVAL_TYPE_CONTINUOUS, V4L2_FRMIVAL_TYPE_STEPWISE):
+            fps_max = _fps_from_fract(ival.u.stepwise.min.numerator, ival.u.stepwise.min.denominator)
+            fps_min = _fps_from_fract(ival.u.stepwise.max.numerator, ival.u.stepwise.max.denominator)
+            for candidate in (30, 25, 20, 15, 10):
+                if (fps_min is None or candidate >= fps_min) and (fps_max is None or candidate <= fps_max):
+                    if candidate not in fps_list:
+                        fps_list.append(candidate)
+            break
+        idx += 1
+
+    if not fps_list:
+        fps_list = [30, 15]
+    return sorted(fps_list, reverse=True)
+
+
+def _probe_via_ioctl(device_path: str) -> dict[str, Any] | None:
+    try:
+        fd = os.open(device_path, os.O_RDWR | os.O_NONBLOCK)
+    except OSError:
+        try:
+            fd = os.open(device_path, os.O_RDONLY | os.O_NONBLOCK)
+        except OSError as exc:
+            return {"device": device_path, "error": str(exc), "is_capture": False}
+
+    try:
+        cap = V4L2Capability()
+        fcntl.ioctl(fd, VIDIOC_QUERYCAP, cap)
+        effective_caps = cap.device_caps if (cap.capabilities & V4L2_CAP_DEVICE_CAPS) else cap.capabilities
+        if not (effective_caps & V4L2_CAP_VIDEO_CAPTURE):
+            return None
+
+        driver = cap.driver.decode("utf-8", errors="ignore").strip("\x00 ")
+        card = cap.card.decode("utf-8", errors="ignore").strip("\x00 ")
+        bus_info = cap.bus_info.decode("utf-8", errors="ignore").strip("\x00 ")
+
+        formats: list[dict[str, Any]] = []
+        fmt_idx = 0
+        while fmt_idx < 32:
+            fdesc = V4L2FmtDesc()
+            fdesc.index = fmt_idx
+            fdesc.type = V4L2_BUF_TYPE_VIDEO_CAPTURE
+            try:
+                fcntl.ioctl(fd, VIDIOC_ENUM_FMT, fdesc)
+            except OSError:
+                break
+
+            fourcc = fourcc_to_str(fdesc.pixelformat)
+            ffmpeg_fmt = FOURCC_TO_FFMPEG.get(fourcc, fourcc.lower())
+            desc = fdesc.description.decode("utf-8", errors="ignore").strip("\x00 ")
+
+            resolutions: list[dict[str, Any]] = []
+            sz_idx = 0
+            seen_res: set[tuple[int, int]] = set()
+            while sz_idx < 64:
+                fsize = V4L2FrmSizeEnum()
+                fsize.index = sz_idx
+                fsize.pixel_format = fdesc.pixelformat
+                try:
+                    fcntl.ioctl(fd, VIDIOC_ENUM_FRAMESIZES, fsize)
+                except OSError:
+                    break
+
+                if fsize.type == V4L2_FRMSIZE_TYPE_DISCRETE:
+                    w = int(fsize.u.discrete.width)
+                    h = int(fsize.u.discrete.height)
+                    if w > 0 and h > 0 and (w, h) not in seen_res:
+                        seen_res.add((w, h))
+                        fps = _enum_frame_intervals(fd, fdesc.pixelformat, w, h)
+                        resolutions.append({"width": w, "height": h, "fps": fps})
+                elif fsize.type in (V4L2_FRMSIZE_TYPE_CONTINUOUS, V4L2_FRMSIZE_TYPE_STEPWISE):
+                    sw = fsize.u.stepwise
+                    for w, h in COMMON_RESOLUTIONS:
+                        if sw.min_width <= w <= sw.max_width and sw.min_height <= h <= sw.max_height:
+                            if (w, h) not in seen_res:
+                                seen_res.add((w, h))
+                                fps = _enum_frame_intervals(fd, fdesc.pixelformat, w, h)
+                                resolutions.append({"width": w, "height": h, "fps": fps})
+                    break
+                sz_idx += 1
+
+            if resolutions and ffmpeg_fmt in ("mjpeg", "yuyv422", "nv12", "yuv420p", "rgb24", "bgr24", "h264", "uyvy422"):
+                resolutions.sort(key=lambda r: (r["width"] * r["height"], r["width"]), reverse=True)
+                formats.append(
+                    {
+                        "fourcc": fourcc,
+                        "ffmpeg_format": ffmpeg_fmt,
+                        "description": desc or fourcc,
+                        "resolutions": resolutions,
+                    }
+                )
+            fmt_idx += 1
+
+        formats.sort(key=lambda f: FORMAT_PRIORITY.get(f["ffmpeg_format"], 99))
+        return {
+            "is_capture": True,
+            "device": device_path,
+            "driver": driver,
+            "name": card,
+            "bus_info": bus_info,
+            "formats": formats,
+        }
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
+def parse_ffmpeg_list_formats_output(output: str) -> list[dict[str, Any]]:
+    """Parse `ffmpeg -f v4l2 -list_formats all -i /dev/videoX` stderr text."""
+    formats_map: dict[str, dict[str, Any]] = {}
+    line_re = re.compile(
+        r"\[(video4linux2|v4l2)[^\]]*\]\s+(?:Compressed|Raw)\s*:\s*([A-Za-z0-9_]+)\s*:\s*([^:]+?)\s*:\s*(.+)$"
+    )
+    for raw_line in output.splitlines():
+        m = line_re.search(raw_line)
+        if not m:
+            continue
+        _, codec, desc, sizes_str = m.groups()
+        ffmpeg_fmt = FOURCC_TO_FFMPEG.get(codec.upper(), codec.lower())
+        resolutions: list[dict[str, Any]] = []
+        for token in sizes_str.split():
+            if "x" not in token:
+                continue
+            w_s, h_s = token.split("x", 1)
+            if w_s.isdigit() and h_s.isdigit():
+                resolutions.append({"width": int(w_s), "height": int(h_s), "fps": [30, 15]})
+        if not resolutions:
+            resolutions = [{"width": 1280, "height": 720, "fps": [30, 15]}, {"width": 640, "height": 480, "fps": [30, 15]}]
+        formats_map[ffmpeg_fmt] = {
+            "fourcc": codec.upper(),
+            "ffmpeg_format": ffmpeg_fmt,
+            "description": desc.strip(),
+            "resolutions": resolutions,
+        }
+    result = list(formats_map.values())
+    result.sort(key=lambda f: FORMAT_PRIORITY.get(f["ffmpeg_format"], 99))
+    return result
+
+
+def _probe_via_ffmpeg(device_path: str, ffmpeg_bin: str) -> list[dict[str, Any]]:
+    try:
+        proc = subprocess.run(
+            [ffmpeg_bin, "-hide_banner", "-f", "v4l2", "-list_formats", "all", "-i", device_path],
+            capture_output=True,
+            text=True,
+            timeout=3,
+        )
+        return parse_ffmpeg_list_formats_output((proc.stderr or "") + "\n" + (proc.stdout or ""))
+    except Exception:
+        return []
+
+
+def pick_recommended_profile(formats: list[dict[str, Any]]) -> dict[str, Any]:
+    if not formats:
+        return {"format": "mjpeg", "width": 1280, "height": 720, "fps": 30}
+    fmt_item = formats[0]
+    res_list = fmt_item.get("resolutions") or []
+    chosen = None
+    for res in res_list:
+        if res["width"] == 1280 and res["height"] == 720:
+            chosen = res
+            break
+    if chosen is None:
+        for res in res_list:
+            if res["width"] <= 1920 and res["height"] <= 1080:
+                chosen = res
+                break
+    if chosen is None and res_list:
+        chosen = res_list[0]
+    if chosen is None:
+        chosen = {"width": 640, "height": 480, "fps": [30]}
+
+    fps_choices = chosen.get("fps") or [30]
+    fps = 30 if 30 in fps_choices else (25 if 25 in fps_choices else fps_choices[0])
+    return {
+        "format": fmt_item["ffmpeg_format"],
+        "width": chosen["width"],
+        "height": chosen["height"],
+        "fps": fps,
+    }
+
+
+def _video_sort_key(path: str) -> int:
+    m = re.search(r"video(\d+)$", path)
+    return int(m.group(1)) if m else 9999
+
+
+def scan_cameras(ffmpeg_bin: str = "/usr/bin/ffmpeg") -> dict[str, Any]:
+    """Scan /dev/video* and return capture-capable camera descriptors + hotplug fingerprint."""
+    video_nodes = sorted(glob.glob("/dev/video*"), key=_video_sort_key)
+    by_id = _build_symlink_map("/dev/v4l/by-id")
+    by_path = _build_symlink_map("/dev/v4l/by-path")
+
+    cameras: list[dict[str, Any]] = []
+    errors: list[dict[str, str]] = []
+
+    for dev in video_nodes:
+        real = os.path.realpath(dev)
+        info = _probe_via_ioctl(dev)
+        if info is None:
+            continue
+        if not info.get("is_capture"):
+            if info.get("error"):
+                errors.append({"device": dev, "error": info["error"]})
+            continue
+
+        formats = info.get("formats") or []
+        if not formats:
+            formats = _probe_via_ffmpeg(dev, ffmpeg_bin)
+        if not formats:
+            # Device has capture cap but didn't report formats (rare); skip virtual radio/non-video or provide safe default
+            continue
+
+        dev_base = os.path.basename(dev)
+        sys_name = _read_sysfs_name(dev_base)
+        friendly = info.get("name") or sys_name or dev_base
+        stable_id = by_id.get(real) or by_path.get(real) or dev_base
+
+        # Skip vivid non-webcam outputs if driver is vivid and name indicates non-capture? No, vivid cap00 is useful!
+        cameras.append(
+            {
+                "id": stable_id,
+                "device": dev,
+                "name": friendly,
+                "driver": info.get("driver", ""),
+                "bus_info": info.get("bus_info", ""),
+                "is_usb": "usb" in str(info.get("bus_info", "")).lower() or real in by_id,
+                "formats": formats,
+                "recommended": pick_recommended_profile(formats),
+            }
+        )
+
+    fp_raw = "|".join(f"{c['device']}:{c['id']}:{c['name']}" for c in cameras)
+    fingerprint = hashlib.sha1(fp_raw.encode("utf-8")).hexdigest()[:12]
+    return {
+        "cameras": cameras,
+        "count": len(cameras),
+        "errors": errors,
+        "fingerprint": fingerprint,
+        "raw_nodes": video_nodes,
+    }
