@@ -412,6 +412,20 @@ class CameraHTTPHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         path, _ = self._strip_prefix(self.path)
+
+        if path == "/api/ai/upload-model":
+            raw_name = urllib.parse.unquote(self.headers.get("X-Model-Filename", "yolov8n.onnx"))
+            try:
+                content_len = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                content_len = 0
+            try:
+                status = self.ctx.streams.ai_manager.save_uploaded_model(raw_name, self.rfile, content_len)
+                self._send_json({"ok": True, **status})
+            except Exception as exc:
+                self._send_error_json(400, str(exc))
+            return
+
         body = self._read_json_body()
 
         if path == "/api/camera/switch-profile":
@@ -508,7 +522,36 @@ class CameraHTTPHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/ai/install":
-            res = self.ctx.streams.ai_manager.install_async()
+            download_model = bool(body.get("download_model", False))
+            model_url = str(body.get("model_url") or "")
+            res = self.ctx.streams.ai_manager.install_runtime_async(
+                download_model=download_model,
+                model_url=model_url,
+            )
+            self._send_json({"ok": True, **res, **self.ctx.streams.ai_manager.get_status()})
+            return
+
+        if path == "/api/ai/download-model":
+            model_url = str(body.get("model_url") or "")
+            try:
+                res = self.ctx.streams.ai_manager.download_model_async(model_url)
+                self._send_json({"ok": True, **res, **self.ctx.streams.ai_manager.get_status()})
+            except Exception as exc:
+                self._send_error_json(400, str(exc))
+            return
+
+        if path == "/api/ai/import-model":
+            local_path = str(body.get("path") or "")
+            try:
+                status = self.ctx.streams.ai_manager.import_local_model(local_path)
+                self._send_json({"ok": True, **status})
+            except Exception as exc:
+                self._send_error_json(400, str(exc))
+            return
+
+        if path == "/api/ai/uninstall":
+            self.ctx.streams.apply_settings({"ai_enabled": False})
+            res = self.ctx.streams.ai_manager.uninstall()
             self._send_json({"ok": True, **res, **self.ctx.streams.ai_manager.get_status()})
             return
 
@@ -522,7 +565,16 @@ class CameraHTTPHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/rtsp/install":
-            res = self.ctx.streams.rtsp_manager.install_async()
+            dl_url = str(body.get("download_url") or "")
+            res = self.ctx.streams.rtsp_manager.install_async(download_url=dl_url)
+            settings = self.ctx.storage.get_settings()
+            cams = self.ctx.streams.get_cameras(force=False).get("cameras", [])
+            self._send_json({"ok": True, **res, **self.ctx.streams.rtsp_manager.get_status(settings, cams)})
+            return
+
+        if path == "/api/rtsp/uninstall":
+            self.ctx.streams.apply_settings({"rtsp_enabled": False})
+            res = self.ctx.streams.rtsp_manager.uninstall()
             settings = self.ctx.storage.get_settings()
             cams = self.ctx.streams.get_cameras(force=False).get("cameras", [])
             self._send_json({"ok": True, **res, **self.ctx.streams.rtsp_manager.get_status(settings, cams)})

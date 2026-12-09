@@ -55,9 +55,13 @@
     tlWindowStartHour: 0,
     tlActiveItemId: "",
     // Settings working state
-    roiMaskDraft: new Array(48).fill(1),
-    roiPainting: false,
-    roiPaintValue: 1,
+    roiPolygonsDraft: [],
+    roiCurrentPoly: [],
+    roiHoverPt: null,
+    roiDrawMode: "poly", // "poly" | "rect"
+    roiRectStart: null,
+    roiRectEnd: null,
+    roiInvertDraft: false,
     aiPollTimer: null,
     rtspPollTimer: null,
     confirmCallback: null,
@@ -187,6 +191,7 @@
     });
     if (sec === "motion") {
       refreshRoiBackground();
+      setTimeout(renderRoiCanvas, 30);
     }
   }
 
@@ -534,26 +539,21 @@
     const h = ov.height;
     ctx.clearRect(0, 0, w, h);
 
-    // Optional ROI preview overlay
+    // Optional ROI preview overlay (custom polygons)
     if (state.showRoiPreview && w > 0 && h > 0) {
-      const mask = state.statusPayload?.settings?.motion_roi_mask || [];
-      const cw = w / 8;
-      const ch = h / 6;
-      ctx.save();
-      ctx.lineWidth = 1;
-      for (let r = 0; r < 6; r++) {
-        for (let c = 0; c < 8; c++) {
-          const active = mask[r * 8 + c] !== 0;
-          if (!active) {
-            ctx.fillStyle = "rgba(15, 23, 42, 0.48)";
-            ctx.fillRect(c * cw, r * ch, cw, ch);
-          } else {
-            ctx.strokeStyle = "rgba(59, 130, 246, 0.35)";
-            ctx.strokeRect(c * cw, r * ch, cw, ch);
-          }
-        }
+      const st = state.statusPayload?.settings || {};
+      const polys = st.motion_roi_polygons || [];
+      const isInvert = Boolean(st.motion_roi_invert);
+      if (polys.length > 0) {
+        drawPolygonsOnCanvas(ctx, w, h, polys, isInvert);
+      } else {
+        ctx.save();
+        ctx.strokeStyle = "rgba(59, 130, 246, 0.55)";
+        ctx.lineWidth = 2;
+        ctx.setLineDash([8, 6]);
+        ctx.strokeRect(4, 4, w - 8, h - 8);
+        ctx.restore();
       }
-      ctx.restore();
     }
 
     // AI detection bounding boxes
@@ -1200,7 +1200,7 @@
     $("wrapCustomGpuDevice").hidden = modeVal !== "custom";
     renderGpuSection(data.gpus || [], data.active_encoder || {}, st);
 
-    // 3. Motion & ROI
+    // 3. Motion & Custom ROI
     $("chkMotionEnabled").checked = Boolean(st.motion_enabled);
     $("chkBgArmed").checked = Boolean(st.motion_background_armed);
     $("chkLightSuppression").checked = st.motion_light_suppression !== false;
@@ -1208,14 +1208,19 @@
     $("valSensitivity").textContent = String(st.motion_sensitivity ?? 55);
     $("numCooldown").value = st.motion_cooldown_sec ?? 10;
     $("numMaxClip").value = st.motion_max_clip_sec ?? 120;
-    state.roiMaskDraft = Array.isArray(st.motion_roi_mask) && st.motion_roi_mask.length === 48
-      ? [...st.motion_roi_mask]
-      : new Array(48).fill(1);
-    renderRoiGrid();
+    state.roiPolygonsDraft = Array.isArray(st.motion_roi_polygons)
+      ? st.motion_roi_polygons.map((p) => p.map((pt) => [Number(pt[0]), Number(pt[1])]))
+      : [];
+    state.roiCurrentPoly = [];
+    state.roiInvertDraft = Boolean(st.motion_roi_invert);
+    const roiSemRadio = document.querySelector(`input[name="roiSemantics"][value="${state.roiInvertDraft ? "ignore" : "alert"}"]`);
+    if (roiSemRadio) roiSemRadio.checked = true;
+    renderRoiCanvas();
 
     // 4. AI
     $("chkAiEnabled").checked = Boolean(st.ai_enabled);
     $("chkAiOverlay").checked = st.ai_overlay_enabled !== false;
+    $("inpAiModelUrl").value = st.ai_model_url || "";
     const targets = st.ai_targets || ["person", "pet"];
     $("chkAiTargetPerson").checked = targets.includes("person");
     $("chkAiTargetPet").checked = targets.includes("pet");
@@ -1226,9 +1231,11 @@
     if (aiRadio) aiRadio.checked = true;
     renderAiStatus(data.ai || {});
 
-    // 5. RTSP
+    // 5. RTSP / go2rtc
     $("chkRtspEnabled").checked = Boolean(st.rtsp_enabled);
     $("numRtspPort").value = st.rtsp_port ?? 8554;
+    $("numRtspApiPort").value = st.rtsp_api_port ?? 1984;
+    $("inpRtspDownloadUrl").value = st.rtsp_download_url || "";
     $("inpRtspPrefix").value = st.rtsp_path_prefix || "usbcam";
     $("chkRtspAuth").checked = Boolean(st.rtsp_auth_enabled);
     $("inpRtspUser").value = st.rtsp_username || "admin";
@@ -1293,28 +1300,129 @@
     });
   }
 
-  function renderRoiGrid() {
-    const grid = $("roiGrid");
-    grid.innerHTML = "";
-    for (let i = 0; i < 48; i++) {
-      const cell = document.createElement("div");
-      const active = state.roiMaskDraft[i] !== 0;
-      cell.className = `roi-cell${active ? " active" : ""}`;
-      cell.dataset.idx = String(i);
-      cell.addEventListener("mousedown", (e) => {
-        e.preventDefault();
-        state.roiPainting = true;
-        state.roiPaintValue = state.roiMaskDraft[i] ? 0 : 1;
-        state.roiMaskDraft[i] = state.roiPaintValue;
-        cell.classList.toggle("active", Boolean(state.roiPaintValue));
+  function drawPolygonsOnCanvas(ctx, w, h, polygons, isInvert) {
+    const strokeCol = isInvert ? "#fb7185" : "#60a5fa";
+    const fillCol = isInvert ? "rgba(244, 63, 94, 0.24)" : "rgba(59, 130, 246, 0.26)";
+    ctx.save();
+    ctx.font = "600 12px -apple-system, BlinkMacSystemFont, sans-serif";
+    polygons.forEach((poly, idx) => {
+      if (!poly || poly.length < 3) return;
+      ctx.beginPath();
+      poly.forEach((pt, i) => {
+        const px = pt[0] * w;
+        const py = pt[1] * h;
+        if (i === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
       });
-      cell.addEventListener("mouseenter", () => {
-        if (!state.roiPainting) return;
-        state.roiMaskDraft[i] = state.roiPaintValue;
-        cell.classList.toggle("active", Boolean(state.roiPaintValue));
+      ctx.closePath();
+      ctx.fillStyle = fillCol;
+      ctx.fill();
+      ctx.strokeStyle = strokeCol;
+      ctx.lineWidth = 2;
+      ctx.stroke();
+
+      poly.forEach((pt) => {
+        ctx.beginPath();
+        ctx.arc(pt[0] * w, pt[1] * h, 4, 0, Math.PI * 2);
+        ctx.fillStyle = strokeCol;
+        ctx.fill();
       });
-      grid.appendChild(cell);
+
+      const label = `${isInvert ? "屏蔽" : "警戒"} ${idx + 1}`;
+      ctx.fillStyle = strokeCol;
+      ctx.fillRect(poly[0][0] * w, Math.max(0, poly[0][1] * h - 20), 56, 18);
+      ctx.fillStyle = "#04060a";
+      ctx.fillText(label, poly[0][0] * w + 5, Math.max(13, poly[0][1] * h - 6));
+    });
+    ctx.restore();
+  }
+
+  function renderRoiCanvas() {
+    const canvas = $("roiDrawCanvas");
+    if (!canvas) return;
+    const rect = canvas.getBoundingClientRect();
+    const w = Math.max(640, Math.round(rect.width || 640));
+    const h = Math.max(360, Math.round(rect.height || 360));
+    if (canvas.width !== w || canvas.height !== h) {
+      canvas.width = w;
+      canvas.height = h;
     }
+    const ctx = canvas.getContext("2d");
+    ctx.clearRect(0, 0, w, h);
+
+    if (state.roiPolygonsDraft.length > 0) {
+      drawPolygonsOnCanvas(ctx, w, h, state.roiPolygonsDraft, state.roiInvertDraft);
+    }
+
+    // In-progress polygon preview
+    if (state.roiDrawMode === "poly" && state.roiCurrentPoly.length > 0) {
+      const col = state.roiInvertDraft ? "#fda4af" : "#93c5fd";
+      ctx.save();
+      ctx.strokeStyle = col;
+      ctx.lineWidth = 2;
+      ctx.setLineDash([6, 4]);
+      ctx.beginPath();
+      state.roiCurrentPoly.forEach((pt, i) => {
+        const px = pt[0] * w;
+        const py = pt[1] * h;
+        if (i === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      });
+      if (state.roiHoverPt) {
+        ctx.lineTo(state.roiHoverPt[0] * w, state.roiHoverPt[1] * h);
+      }
+      ctx.stroke();
+      ctx.setLineDash([]);
+      state.roiCurrentPoly.forEach((pt, i) => {
+        ctx.beginPath();
+        ctx.arc(pt[0] * w, pt[1] * h, i === 0 ? 6 : 4, 0, Math.PI * 2);
+        ctx.fillStyle = i === 0 ? "#10b981" : col;
+        ctx.fill();
+      });
+      ctx.restore();
+    }
+
+    // In-progress rectangle drag preview
+    if (state.roiDrawMode === "rect" && state.roiRectStart && state.roiRectEnd) {
+      const x1 = Math.min(state.roiRectStart[0], state.roiRectEnd[0]) * w;
+      const y1 = Math.min(state.roiRectStart[1], state.roiRectEnd[1]) * h;
+      const rw = Math.abs(state.roiRectEnd[0] - state.roiRectStart[0]) * w;
+      const rh = Math.abs(state.roiRectEnd[1] - state.roiRectStart[1]) * h;
+      ctx.save();
+      ctx.fillStyle = state.roiInvertDraft ? "rgba(244, 63, 94, 0.2)" : "rgba(59, 130, 246, 0.22)";
+      ctx.strokeStyle = state.roiInvertDraft ? "#fb7185" : "#60a5fa";
+      ctx.lineWidth = 2;
+      ctx.setLineDash([6, 4]);
+      ctx.fillRect(x1, y1, rw, rh);
+      ctx.strokeRect(x1, y1, rw, rh);
+      ctx.restore();
+    }
+
+    const cnt = state.roiPolygonsDraft.length;
+    const modeLabel = state.roiInvertDraft ? "屏蔽区" : "警戒区";
+    $("roiZoneSummary").textContent = cnt === 0
+      ? "当前: 全屏侦测 (0 个自定义区域)"
+      : `当前: ${modeLabel}模式 · 已绘制 ${cnt} 个区域`;
+  }
+
+  function normCanvasPoint(canvas, clientX, clientY) {
+    const r = canvas.getBoundingClientRect();
+    const x = Math.max(0, Math.min(1, (clientX - r.left) / Math.max(1, r.width)));
+    const y = Math.max(0, Math.min(1, (clientY - r.top) / Math.max(1, r.height)));
+    return [Number(x.toFixed(4)), Number(y.toFixed(4))];
+  }
+
+  function commitCurrentPoly() {
+    if (state.roiCurrentPoly.length >= 3) {
+      if (state.roiPolygonsDraft.length >= 16) {
+        toast("最多支持 16 个自定义 ROI 区域", "warn");
+      } else {
+        state.roiPolygonsDraft.push([...state.roiCurrentPoly]);
+      }
+    }
+    state.roiCurrentPoly = [];
+    state.roiHoverPt = null;
+    renderRoiCanvas();
   }
 
   function refreshRoiBackground() {
@@ -1326,34 +1434,39 @@
   function renderAiStatus(ai) {
     const badge = $("aiStatusBadge");
     const desc = $("aiRuntimeDesc");
+    const modelDesc = $("aiModelDesc");
     const btnInstall = $("btnAiInstall");
+    const btnUninstall = $("btnAiUninstall");
     const logEl = $("aiInstallLog");
 
     if (ai.installing) {
-      badge.textContent = "正在安装...";
+      badge.textContent = "处理中...";
       badge.className = "status-badge busy";
-      desc.textContent = "正在后台创建独立 Python venv 并下载 YOLOv8n 模型...";
+      desc.textContent = "正在后台执行 AI 运行时或模型下载...";
       btnInstall.disabled = true;
+      btnUninstall.hidden = true;
       logEl.hidden = false;
       logEl.textContent = (ai.install_log || []).join("\n");
       scheduleAiPoll();
-    } else if (ai.ready) {
-      badge.textContent = "已就绪";
-      badge.className = "status-badge ready";
+    } else if (ai.venv_exists) {
+      badge.textContent = ai.ready ? "全部就绪" : "运行时就绪";
+      badge.className = ai.ready ? "status-badge ready" : "status-badge busy";
       desc.textContent = ai.running_pid
-        ? `YOLOv8n (${ai.model_size_mb} MB) 推理驻留中 · PID ${ai.running_pid}`
-        : `YOLOv8n (${ai.model_size_mb} MB) 按需待机 · 当前 0 内存占用`;
-      btnInstall.textContent = "重新校验/修复";
+        ? `运行时 (${ai.runtime_size_mb || 0} MB) · 推理常驻 PID ${ai.running_pid}`
+        : `onnxruntime 已安装 (${ai.runtime_size_mb || 0} MB) · 当前按需待机 0 内存`;
+      btnInstall.textContent = "重装/修复运行时";
       btnInstall.disabled = false;
+      btnUninstall.hidden = false;
       logEl.hidden = !(ai.install_error);
       if (ai.install_error) logEl.textContent = ai.install_error;
       stopAiPoll();
     } else {
       badge.textContent = "未安装";
       badge.className = "status-badge";
-      desc.textContent = "需先安装独立 AI 推理环境 (onnxruntime + yolov8n.onnx，约 150MB 空间)";
-      btnInstall.textContent = "一键安装 AI 引擎与模型";
+      desc.textContent = "包内未预置推理库，点击安装独立 AI 虚拟环境 (onnxruntime + numpy + pillow)";
+      btnInstall.textContent = "安装推理运行时";
       btnInstall.disabled = false;
+      btnUninstall.hidden = !ai.model_exists;
       if (ai.install_error || (ai.install_log && ai.install_log.length)) {
         logEl.hidden = false;
         logEl.textContent = [...(ai.install_log || []), ai.install_error ? `错误: ${ai.install_error}` : ""].filter(Boolean).join("\n");
@@ -1361,6 +1474,12 @@
         logEl.hidden = true;
       }
       stopAiPoll();
+    }
+
+    if (ai.model_exists) {
+      modelDesc.textContent = `已加载 ONNX 模型 (${ai.model_size_mb} MB)，可直接识别或更换模型`;
+    } else {
+      modelDesc.textContent = "尚未提供 .onnx 模型文件：请选择下方 URL 下载、本地上传或路径导入";
     }
     $("chkAiEnabled").disabled = !ai.ready;
   }
@@ -1389,35 +1508,40 @@
     const desc = $("rtspRuntimeDesc");
     const btnInstall = $("btnRtspInstall");
     const btnRestart = $("btnRtspRestart");
+    const btnUninstall = $("btnRtspUninstall");
     const logEl = $("rtspInstallLog");
 
     if (rtsp.installing) {
       badge.textContent = "安装中...";
       badge.className = "status-badge busy";
-      desc.textContent = `正在下载 MediaMTX ${rtsp.version || ""}...`;
+      desc.textContent = `正在下载 go2rtc ${rtsp.version || ""}...`;
       btnInstall.disabled = true;
       btnRestart.hidden = true;
+      btnUninstall.hidden = true;
       logEl.hidden = false;
       logEl.textContent = (rtsp.install_log || []).join("\n");
       scheduleRtspPoll();
     } else if (rtsp.installed) {
       badge.textContent = rtsp.running ? "运行中" : "已安装(未启用)";
       badge.className = rtsp.running ? "status-badge ready" : "status-badge";
+      const apiPart = rtsp.api_port > 0 ? ` · WebRTC :${rtsp.api_port}` : "";
       desc.textContent = rtsp.last_error
         ? `异常: ${rtsp.last_error}`
-        : `MediaMTX ${rtsp.version} · 端口 ${rtsp.port} · 按需转码零空闲占用`;
+        : `go2rtc ${rtsp.version} · RTSP :${rtsp.port}${apiPart} · 按需转码零空闲占用`;
       btnInstall.textContent = "已安装";
       btnInstall.disabled = true;
       btnRestart.hidden = !rtsp.running;
+      btnUninstall.hidden = false;
       logEl.hidden = true;
       stopRtspPoll();
     } else {
       badge.textContent = "未安装";
       badge.className = "status-badge";
-      desc.textContent = "需安装轻量化 MediaMTX 二进制 (~15MB) 以提供标准 RTSP 流";
-      btnInstall.textContent = "一键安装 MediaMTX";
+      desc.textContent = "包内未预置推流网关，点击按需下载 go2rtc (~6 MB)";
+      btnInstall.textContent = "一键安装 go2rtc";
       btnInstall.disabled = false;
       btnRestart.hidden = true;
+      btnUninstall.hidden = true;
       if (rtsp.install_error || (rtsp.install_log && rtsp.install_log.length)) {
         logEl.hidden = false;
         logEl.textContent = [...(rtsp.install_log || []), rtsp.install_error ? `错误: ${rtsp.install_error}` : ""].filter(Boolean).join("\n");
@@ -1437,6 +1561,12 @@
     streams.forEach((s) => {
       const card = document.createElement("div");
       card.className = "rtsp-item";
+      const webRow = s.web_url
+        ? `<div class="rtsp-url-row">
+             <code>${s.web_url}</code>
+             <a class="btn btn-ghost btn-sm" href="${s.web_url}" target="_blank" rel="noopener">WebRTC 预览 ↗</a>
+           </div>`
+        : "";
       card.innerHTML = `
         <div class="row-between small">
           <strong>${s.camera_name} (${s.device})</strong>
@@ -1444,8 +1574,9 @@
         </div>
         <div class="rtsp-url-row">
           <code>${s.url}</code>
-          <button class="btn btn-secondary btn-sm copy-rtsp-btn">复制地址</button>
+          <button class="btn btn-secondary btn-sm copy-rtsp-btn">复制 RTSP</button>
         </div>
+        ${webRow}
       `;
       card.querySelector(".copy-rtsp-btn").addEventListener("click", () => {
         navigator.clipboard?.writeText(s.url).then(
@@ -1477,10 +1608,6 @@
 
   // ---- Event Wiring ----
   function bindEvents() {
-    window.addEventListener("mouseup", () => {
-      state.roiPainting = false;
-    });
-
     document.querySelectorAll(".rail-btn").forEach((btn) => {
       btn.addEventListener("click", () => switchTab(btn.dataset.tab));
     });
@@ -1736,24 +1863,123 @@
       }
     });
 
-    // Settings Section 3: Motion & ROI
+    // Settings Section 3: Custom ROI Drawing
     $("rngSensitivity").addEventListener("input", (e) => {
       $("valSensitivity").textContent = e.target.value;
     });
-    $("btnRoiAll").addEventListener("click", () => {
-      state.roiMaskDraft = new Array(48).fill(1);
-      renderRoiGrid();
+
+    const syncDrawModeBtns = () => {
+      $("btnRoiModePoly").classList.toggle("active", state.roiDrawMode === "poly");
+      $("btnRoiModePoly").classList.toggle("btn-secondary", state.roiDrawMode === "poly");
+      $("btnRoiModePoly").classList.toggle("btn-ghost", state.roiDrawMode !== "poly");
+      $("btnRoiModeRect").classList.toggle("active", state.roiDrawMode === "rect");
+      $("btnRoiModeRect").classList.toggle("btn-secondary", state.roiDrawMode === "rect");
+      $("btnRoiModeRect").classList.toggle("btn-ghost", state.roiDrawMode !== "rect");
+    };
+
+    $("btnRoiModePoly").addEventListener("click", () => {
+      state.roiDrawMode = "poly";
+      state.roiRectStart = null;
+      state.roiRectEnd = null;
+      syncDrawModeBtns();
+      renderRoiCanvas();
+    });
+    $("btnRoiModeRect").addEventListener("click", () => {
+      state.roiDrawMode = "rect";
+      state.roiCurrentPoly = [];
+      state.roiHoverPt = null;
+      syncDrawModeBtns();
+      renderRoiCanvas();
+    });
+    document.querySelectorAll('input[name="roiSemantics"]').forEach((r) => {
+      r.addEventListener("change", () => {
+        state.roiInvertDraft = r.value === "ignore";
+        renderRoiCanvas();
+      });
+    });
+
+    const roiCanvas = $("roiDrawCanvas");
+    roiCanvas.addEventListener("mousedown", (e) => {
+      if (e.button !== 0) return;
+      const pt = normCanvasPoint(roiCanvas, e.clientX, e.clientY);
+      if (state.roiDrawMode === "rect") {
+        state.roiRectStart = pt;
+        state.roiRectEnd = pt;
+        renderRoiCanvas();
+        return;
+      }
+      // Polygon mode: if >=3 pts and near start pt, close polygon
+      if (state.roiCurrentPoly.length >= 3) {
+        const s0 = state.roiCurrentPoly[0];
+        const dist = Math.hypot(pt[0] - s0[0], pt[1] - s0[1]);
+        if (dist < 0.03) {
+          commitCurrentPoly();
+          return;
+        }
+      }
+      state.roiCurrentPoly.push(pt);
+      renderRoiCanvas();
+    });
+
+    roiCanvas.addEventListener("mousemove", (e) => {
+      const pt = normCanvasPoint(roiCanvas, e.clientX, e.clientY);
+      if (state.roiDrawMode === "rect" && state.roiRectStart) {
+        state.roiRectEnd = pt;
+        renderRoiCanvas();
+      } else if (state.roiDrawMode === "poly" && state.roiCurrentPoly.length > 0) {
+        state.roiHoverPt = pt;
+        renderRoiCanvas();
+      }
+    });
+
+    window.addEventListener("mouseup", () => {
+      if (state.roiDrawMode === "rect" && state.roiRectStart && state.roiRectEnd) {
+        const x1 = Math.min(state.roiRectStart[0], state.roiRectEnd[0]);
+        const y1 = Math.min(state.roiRectStart[1], state.roiRectEnd[1]);
+        const x2 = Math.max(state.roiRectStart[0], state.roiRectEnd[0]);
+        const y2 = Math.max(state.roiRectStart[1], state.roiRectEnd[1]);
+        if ((x2 - x1) >= 0.02 && (y2 - y1) >= 0.02) {
+          if (state.roiPolygonsDraft.length >= 16) {
+            toast("最多支持 16 个自定义 ROI 区域", "warn");
+          } else {
+            state.roiPolygonsDraft.push([[x1, y1], [x2, y1], [x2, y2], [x1, y2]]);
+          }
+        }
+        state.roiRectStart = null;
+        state.roiRectEnd = null;
+        renderRoiCanvas();
+      }
+    });
+
+    roiCanvas.addEventListener("dblclick", (e) => {
+      e.preventDefault();
+      if (state.roiDrawMode === "poly" && state.roiCurrentPoly.length >= 3) {
+        commitCurrentPoly();
+      }
+    });
+
+    $("btnRoiUndoPt").addEventListener("click", () => {
+      if (state.roiCurrentPoly.length > 0) {
+        state.roiCurrentPoly.pop();
+        renderRoiCanvas();
+      }
+    });
+    $("btnRoiDelLast").addEventListener("click", () => {
+      if (state.roiCurrentPoly.length > 0) {
+        state.roiCurrentPoly = [];
+      } else {
+        state.roiPolygonsDraft.pop();
+      }
+      renderRoiCanvas();
     });
     $("btnRoiClear").addEventListener("click", () => {
-      state.roiMaskDraft = new Array(48).fill(0);
-      renderRoiGrid();
-    });
-    $("btnRoiInvert").addEventListener("click", () => {
-      state.roiMaskDraft = state.roiMaskDraft.map((v) => (v ? 0 : 1));
-      renderRoiGrid();
+      state.roiCurrentPoly = [];
+      state.roiPolygonsDraft = [];
+      renderRoiCanvas();
     });
     $("btnRoiRefreshBg").addEventListener("click", refreshRoiBackground);
     $("btnSaveMotion").addEventListener("click", async () => {
+      if (state.roiCurrentPoly.length >= 3) commitCurrentPoly();
       try {
         await saveSettingsPatch({
           motion_enabled: $("chkMotionEnabled").checked,
@@ -1762,10 +1988,11 @@
           motion_sensitivity: Number($("rngSensitivity").value || 55),
           motion_cooldown_sec: Number($("numCooldown").value || 10),
           motion_max_clip_sec: Number($("numMaxClip").value || 120),
-          motion_roi_mask: [...state.roiMaskDraft],
+          motion_roi_polygons: state.roiPolygonsDraft,
+          motion_roi_invert: state.roiInvertDraft,
         });
         drawOverlayCanvas();
-        toast("移动侦测与 ROI 区域已保存");
+        toast("移动侦测与自定义 ROI 区域已保存");
       } catch (err) {
         toast(`保存失败: ${err.message}`, "err");
       }
@@ -1777,11 +2004,84 @@
     });
     $("btnAiInstall").addEventListener("click", async () => {
       try {
-        const res = await apiJson("/api/ai/install", { method: "POST", body: "{}" });
+        const res = await apiJson("/api/ai/install", {
+          method: "POST",
+          body: JSON.stringify({ download_model: false }),
+        });
         renderAiStatus(res);
-        toast(res.message || "已启动 AI 引擎后台安装");
+        toast(res.message || "已启动 AI 运行时安装");
       } catch (err) {
         toast(`启动安装失败: ${err.message}`, "err");
+      }
+    });
+    $("btnAiUninstall").addEventListener("click", () => {
+      askConfirm("卸载 AI 组件", "确定删除 AI 虚拟环境及已保存的 .onnx 模型文件以释放空间吗？", async () => {
+        try {
+          const res = await apiJson("/api/ai/uninstall", { method: "POST", body: "{}" });
+          toast(`AI 组件已卸载，释放 ${formatBytes(res.freed_bytes)}`);
+          await loadStatus(true);
+        } catch (err) {
+          toast(`卸载失败: ${err.message}`, "err");
+        }
+      });
+    });
+    $("btnAiFillMirror").addEventListener("click", () => {
+      const def = state.statusPayload?.ai?.default_model_url || "";
+      if (def) $("inpAiModelUrl").value = def;
+    });
+    $("btnAiDownloadModel").addEventListener("click", async () => {
+      const url = $("inpAiModelUrl").value.trim();
+      if (!url) {
+        toast("请先输入模型 .onnx 下载链接（或点击“填入推荐镜像”）", "warn");
+        return;
+      }
+      try {
+        await saveSettingsPatch({ ai_model_url: url });
+        const res = await apiJson("/api/ai/download-model", {
+          method: "POST",
+          body: JSON.stringify({ model_url: url }),
+        });
+        renderAiStatus(res);
+        toast("已开始后台下载 ONNX 模型");
+      } catch (err) {
+        toast(`下载启动失败: ${err.message}`, "err");
+      }
+    });
+    $("btnAiUploadModel").addEventListener("click", async () => {
+      const file = $("inpAiModelFile").files?.[0];
+      if (!file) {
+        toast("请先选择一个 .onnx 模型文件", "warn");
+        return;
+      }
+      try {
+        const res = await fetch(apiUrl("/api/ai/upload-model"), {
+          method: "POST",
+          headers: { "X-Model-Filename": encodeURIComponent(file.name) },
+          body: file,
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || data.ok === false) throw new Error(data.error || "上传失败");
+        toast(`模型已上传 (${data.model_size_mb} MB)`);
+        await loadStatus(true);
+      } catch (err) {
+        toast(`上传模型失败: ${err.message}`, "err");
+      }
+    });
+    $("btnAiImportModel").addEventListener("click", async () => {
+      const path = $("inpAiModelLocalPath").value.trim();
+      if (!path) {
+        toast("请填写 NAS 本地 .onnx 文件绝对路径", "warn");
+        return;
+      }
+      try {
+        const res = await apiJson("/api/ai/import-model", {
+          method: "POST",
+          body: JSON.stringify({ path }),
+        });
+        toast(`已从本地路径导入模型 (${res.model_size_mb} MB)`);
+        await loadStatus(true);
+      } catch (err) {
+        toast(`导入失败: ${err.message}`, "err");
       }
     });
     $("btnAiTest").addEventListener("click", async () => {
@@ -1816,6 +2116,7 @@
         await saveSettingsPatch({
           ai_enabled: $("chkAiEnabled").checked,
           ai_overlay_enabled: $("chkAiOverlay").checked,
+          ai_model_url: $("inpAiModelUrl").value.trim(),
           ai_targets: targets.length ? targets : ["person"],
           ai_confidence: Number($("rngAiConfidence").value || 0.45),
           ai_filter_mode: mode,
@@ -1826,24 +2127,40 @@
       }
     });
 
-    // Settings Section 5: RTSP
+    // Settings Section 5: RTSP / go2rtc
     $("chkRtspAuth").addEventListener("change", (e) => {
       $("wrapRtspAuthFields").hidden = !e.target.checked;
     });
     $("btnRtspInstall").addEventListener("click", async () => {
+      const dlUrl = $("inpRtspDownloadUrl").value.trim();
       try {
-        const res = await apiJson("/api/rtsp/install", { method: "POST", body: "{}" });
+        if (dlUrl) await saveSettingsPatch({ rtsp_download_url: dlUrl });
+        const res = await apiJson("/api/rtsp/install", {
+          method: "POST",
+          body: JSON.stringify({ download_url: dlUrl }),
+        });
         renderRtspStatus(res);
-        toast(res.message || "已启动 MediaMTX 安装");
+        toast(res.message || "已启动 go2rtc 安装");
       } catch (err) {
         toast(`安装失败: ${err.message}`, "err");
       }
+    });
+    $("btnRtspUninstall").addEventListener("click", () => {
+      askConfirm("卸载 go2rtc 推流网关", "确定删除 go2rtc 二进制与配置文件吗？", async () => {
+        try {
+          const res = await apiJson("/api/rtsp/uninstall", { method: "POST", body: "{}" });
+          toast(`已卸载 go2rtc，释放 ${formatBytes(res.freed_bytes)}`);
+          await loadStatus(true);
+        } catch (err) {
+          toast(`卸载失败: ${err.message}`, "err");
+        }
+      });
     });
     $("btnRtspRestart").addEventListener("click", async () => {
       try {
         const res = await apiJson("/api/rtsp/restart", { method: "POST", body: "{}" });
         renderRtspStatus(res);
-        toast("RTSP 服务已重启");
+        toast("go2rtc 服务已重启");
       } catch (err) {
         toast(`重启失败: ${err.message}`, "err");
       }
@@ -1853,12 +2170,14 @@
         await saveSettingsPatch({
           rtsp_enabled: $("chkRtspEnabled").checked,
           rtsp_port: Number($("numRtspPort").value || 8554),
+          rtsp_api_port: Number($("numRtspApiPort").value ?? 1984),
+          rtsp_download_url: $("inpRtspDownloadUrl").value.trim(),
           rtsp_path_prefix: $("inpRtspPrefix").value.trim() || "usbcam",
           rtsp_auth_enabled: $("chkRtspAuth").checked,
           rtsp_username: $("inpRtspUser").value.trim() || "admin",
           rtsp_password: $("inpRtspPass").value,
         });
-        toast("RTSP 推流设置已保存");
+        toast("go2rtc 推流设置已保存");
         await loadStatus(true);
       } catch (err) {
         toast(`保存失败: ${err.message}`, "err");

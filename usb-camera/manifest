@@ -12,4 +12,4 @@ desktop_applaunchname = usb-camera.Application
 ctl_stop              = true
 checkport             = false
 disable_authorization_path = false
-changelog             = V2.0.0 产品化重塑与第二阶段高级功能：全新监控台与二级设置页、自定义同目录兼容存储与循环配额清理、抓拍与录像融合时间轴及标签筛选、核显/独显/CPU 加速策略可选、ROI 网格遮罩与光照突变抑制、按需 AI 人形/宠物识别与 USB 转 RTSP 推流。
+changelog             = V2.0.0 产品化重塑与第二阶段高级功能：全新监控台与二级设置页、自定义同目录兼容存储与循环配额清理、抓拍与录像融合时间轴及标签筛选、核显/独显/CPU 加速策略可选、自定义多边形/矩形 ROI 与光照突变抑制、用户自主模型管理 AI 人形/宠物识别、go2rtc USB 转 RTSP/WebRTC 按需推流。

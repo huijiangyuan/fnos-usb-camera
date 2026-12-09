@@ -16,8 +16,24 @@ from gpu_manager import build_hw_env
 from storage import StorageLocation, StorageManager
 
 
+def _point_in_polygon(x: float, y: float, poly: list[list[float]]) -> bool:
+    """Ray-casting point-in-polygon check in normalized [0, 1] coordinates."""
+    n = len(poly)
+    if n < 3:
+        return False
+    inside = False
+    j = n - 1
+    for i in range(n):
+        xi, yi = poly[i][0], poly[i][1]
+        xj, yj = poly[j][0], poly[j][1]
+        if ((yi > y) != (yj > y)) and (x < (xj - xi) * (y - yi) / ((yj - yi) or 1e-12) + xi):
+            inside = not inside
+        j = i
+    return inside
+
+
 class MotionDetector:
-    """Zero-dependency motion detector on 64x48 grayscale frames with 8x6 ROI mask & lighting suppression."""
+    """Zero-dependency motion detector on 64x48 grayscale frames with custom ROI polygons, 8x6 fallback & light suppression."""
 
     FRAME_WIDTH = 64
     FRAME_HEIGHT = 48
@@ -30,12 +46,18 @@ class MotionDetector:
         sensitivity: int = 55,
         roi_mask: list[int] | None = None,
         light_suppression: bool = True,
+        roi_polygons: list[list[list[float]]] | None = None,
+        roi_invert: bool = False,
     ) -> None:
         self.sensitivity = max(1, min(100, int(sensitivity)))
         self.light_suppression = bool(light_suppression)
         self._roi_mask: list[int] = [1] * (self.ROI_COLS * self.ROI_ROWS)
+        self._roi_polygons: list[list[list[float]]] = []
+        self._roi_invert: bool = bool(roi_invert)
         self._active_indices: list[int] = list(range(self.FRAME_BYTES))
         self.set_roi_mask(roi_mask)
+        if roi_polygons is not None:
+            self.set_roi_polygons(roi_polygons, invert=roi_invert)
 
         self._prev_frame: bytes | None = None
         self._last_score: float = 0.0
@@ -56,10 +78,39 @@ class MotionDetector:
         else:
             normalized = [1] * (self.ROI_COLS * self.ROI_ROWS)
         self._roi_mask = normalized
-        if all(normalized):
+        self._rebuild_active_indices()
+
+    def set_roi_polygons(self, polygons: list[list[list[float]]] | None, invert: bool = False) -> None:
+        cleaned: list[list[list[float]]] = []
+        if isinstance(polygons, list):
+            for poly in polygons[:16]:
+                if isinstance(poly, list) and len(poly) >= 3:
+                    pts = [[float(p[0]), float(p[1])] for p in poly if isinstance(p, (list, tuple)) and len(p) >= 2]
+                    if len(pts) >= 3:
+                        cleaned.append(pts)
+        self._roi_polygons = cleaned
+        self._roi_invert = bool(invert)
+        self._rebuild_active_indices()
+
+    def _rebuild_active_indices(self) -> None:
+        if self._roi_polygons:
+            indices: list[int] = []
+            for y in range(self.FRAME_HEIGHT):
+                ny = (y + 0.5) / self.FRAME_HEIGHT
+                row_offset = y * self.FRAME_WIDTH
+                for x in range(self.FRAME_WIDTH):
+                    nx = (x + 0.5) / self.FRAME_WIDTH
+                    inside_any = any(_point_in_polygon(nx, ny, p) for p in self._roi_polygons)
+                    keep = (not inside_any) if self._roi_invert else inside_any
+                    if keep:
+                        indices.append(row_offset + x)
+            self._active_indices = indices or list(range(self.FRAME_BYTES))
+            return
+
+        if all(self._roi_mask):
             self._active_indices = list(range(self.FRAME_BYTES))
             return
-        indices: list[int] = []
+        indices = []
         cell_w = self.FRAME_WIDTH // self.ROI_COLS
         cell_h = self.FRAME_HEIGHT // self.ROI_ROWS
         for y in range(self.FRAME_HEIGHT):
@@ -67,7 +118,7 @@ class MotionDetector:
             cy = min(self.ROI_ROWS - 1, y // cell_h)
             for x in range(self.FRAME_WIDTH):
                 cx = min(self.ROI_COLS - 1, x // cell_w)
-                if normalized[cy * self.ROI_COLS + cx]:
+                if self._roi_mask[cy * self.ROI_COLS + cx]:
                     indices.append(row_offset + x)
         self._active_indices = indices or list(range(self.FRAME_BYTES))
 

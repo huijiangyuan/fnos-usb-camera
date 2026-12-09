@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import io
 import sys
 import tempfile
 import time
@@ -17,6 +18,7 @@ import ai_detector  # noqa: E402
 import gpu_manager  # noqa: E402
 import main as srv_main  # noqa: E402
 import recorder  # noqa: E402
+import rtsp_manager  # noqa: E402
 import storage  # noqa: E402
 import stream_manager  # noqa: E402
 import v4l2_probe  # noqa: E402
@@ -274,6 +276,135 @@ class TestMotionDetectorV2(unittest.TestCase):
         r2 = det_unsuppressed.process_frame(bright, now=1.5)
         self.assertFalse(r2["light_jump"])
         self.assertTrue(r2["triggered"])
+
+    def test_custom_roi_polygons_and_invert_mode(self) -> None:
+        # Alert zone polygon in top-left quadrant: x [0..0.5], y [0..0.5]
+        poly = [[0.0, 0.0], [0.5, 0.0], [0.5, 0.5], [0.0, 0.5]]
+        static = bytearray([60] * recorder.MotionDetector.FRAME_BYTES)
+
+        det_alert = recorder.MotionDetector(
+            sensitivity=60,
+            light_suppression=False,
+            roi_polygons=[poly],
+            roi_invert=False,
+        )
+        det_alert.process_frame(bytes(static), now=1.0)
+
+        # Motion in bottom-right (outside alert polygon) should NOT trigger
+        outside_move = bytearray(static)
+        for y in range(28, 44):
+            for x in range(36, 60):
+                outside_move[y * 64 + x] = 220
+        r_out = det_alert.process_frame(bytes(outside_move), now=1.5)
+        self.assertFalse(r_out["triggered"])
+
+        # Motion inside alert polygon SHOULD trigger
+        det_alert.process_frame(bytes(static), now=2.0)
+        inside_move = bytearray(static)
+        for y in range(4, 20):
+            for x in range(4, 24):
+                inside_move[y * 64 + x] = 220
+        r_in = det_alert.process_frame(bytes(inside_move), now=2.5)
+        self.assertTrue(r_in["triggered"])
+
+        # Invert mode (shield zone): ignore motion inside poly, detect outside poly
+        det_shield = recorder.MotionDetector(
+            sensitivity=60,
+            light_suppression=False,
+            roi_polygons=[poly],
+            roi_invert=True,
+        )
+        det_shield.process_frame(bytes(static), now=3.0)
+        self.assertFalse(det_shield.process_frame(bytes(inside_move), now=3.5)["triggered"])
+        det_shield.process_frame(bytes(static), now=4.0)
+        self.assertTrue(det_shield.process_frame(bytes(outside_move), now=4.5)["triggered"])
+
+
+class TestGo2RtcManager(unittest.TestCase):
+    def test_go2rtc_config_status_and_uninstall(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        data_var = Path(tmp.name)
+        mgr = rtsp_manager.RtspManager(
+            data_var=data_var,
+            socket_path="/tmp/mock.sock",
+            ffmpeg_bin="/usr/bin/ffmpeg",
+        )
+        mgr.bin_dir.mkdir(parents=True, exist_ok=True)
+        mgr.bin_path.write_bytes(b"#!/bin/sh\n")
+        mgr.bin_path.chmod(0o755)
+        legacy_mtx = mgr.bin_dir / "mediamtx"
+        legacy_mtx.write_bytes(b"legacy")
+
+        cams = [{"device": "/dev/video0", "name": "UVC Cam"}]
+        settings = {
+            "rtsp_enabled": True,
+            "rtsp_port": 8554,
+            "rtsp_api_port": 1984,
+            "rtsp_path_prefix": "usbcam",
+            "rtsp_auth_enabled": True,
+            "rtsp_username": "admin",
+            "rtsp_password": "secret",
+        }
+        mgr._write_config(settings, cams)
+        yaml_txt = mgr.cfg_path.read_text(encoding="utf-8")
+        self.assertIn('listen: ":8554"', yaml_txt)
+        self.assertIn('listen: ":1984"', yaml_txt)
+        self.assertIn('username: "admin"', yaml_txt)
+        self.assertIn('password: "secret"', yaml_txt)
+        self.assertIn("exec:/usr/bin/python3", yaml_txt)
+        self.assertIn("{output}", yaml_txt)
+
+        st = mgr.get_status(settings, cams)
+        self.assertEqual(st["engine"], "go2rtc")
+        self.assertEqual(st["streams"][0]["path"], "usbcam0")
+        self.assertIn(":1984/stream.html?src=usbcam0", st["streams"][0]["web_url"])
+
+        # api_port == 0 disables API & WebRTC
+        st_no_api = mgr.get_status({**settings, "rtsp_api_port": 0}, cams)
+        self.assertEqual(st_no_api["streams"][0]["web_url"], "")
+
+        res = mgr.uninstall()
+        self.assertTrue(res["uninstalled"])
+        self.assertFalse(mgr.bin_path.exists())
+        self.assertFalse(mgr.cfg_path.exists())
+        self.assertFalse(legacy_mtx.exists())
+
+
+class TestAiModelManagement(unittest.TestCase):
+    def test_upload_import_and_uninstall_model(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        mgr = ai_detector.AiManager(data_var=root / "var")
+
+        # Reject invalid extension
+        with self.assertRaises(ValueError):
+            mgr.save_uploaded_model("bad.txt", io.BytesIO(b"x" * 150000), 150000)
+
+        # Accept valid .onnx upload
+        payload = b"ONNX" + b"0" * 120000
+        st = mgr.save_uploaded_model("yolov8n.onnx", io.BytesIO(payload), len(payload))
+        self.assertTrue(st["model_exists"])
+        self.assertTrue(mgr.model_path.exists())
+
+        # Local path import rejects /etc and accepts valid .onnx
+        with self.assertRaises(ValueError):
+            mgr.import_local_model("/etc/passwd")
+
+        ext_onnx = root / "custom_yolo.onnx"
+        ext_onnx.write_bytes(b"ONNX" + b"1" * 130000)
+        st2 = mgr.import_local_model(str(ext_onnx))
+        self.assertTrue(st2["model_exists"])
+        self.assertEqual(mgr.model_path.stat().st_size, ext_onnx.stat().st_size)
+
+        # Uninstall wipes venv + models
+        mgr.venv_dir.mkdir(parents=True, exist_ok=True)
+        (mgr.venv_dir / "dummy").write_bytes(b"venv")
+        un = mgr.uninstall()
+        self.assertTrue(un["uninstalled"])
+        self.assertFalse(mgr.venv_dir.exists())
+        self.assertFalse(mgr.model_path.exists())
 
 
 class TestWebSocketProtocol(unittest.TestCase):

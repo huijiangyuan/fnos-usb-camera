@@ -577,20 +577,37 @@
               <div class="setting-group">
                 <div class="row-between">
                   <div>
-                    <div class="setting-title">8×6 警戒区域掩码 (ROI)</div>
-                    <div class="muted small">蓝色高亮网格参与移动侦测；点击或按住鼠标拖拽即可涂抹屏蔽窗外树叶、马路等干扰区。</div>
+                    <div class="setting-title">自定义移动侦测区域 (ROI)</div>
+                    <div class="muted small">支持多边形打点与矩形框选；未绘制任何区域时默认全屏侦测。</div>
                   </div>
                   <div class="roi-tools">
-                    <button class="btn btn-ghost btn-sm" id="btnRoiAll">全选</button>
-                    <button class="btn btn-ghost btn-sm" id="btnRoiInvert">反选</button>
-                    <button class="btn btn-ghost btn-sm" id="btnRoiClear">全不选</button>
-                    <button class="btn btn-secondary btn-sm" id="btnRoiRefreshBg">刷新底图</button>
+                    <button class="btn btn-secondary btn-sm active" id="btnRoiModePoly">多边形绘制</button>
+                    <button class="btn btn-ghost btn-sm" id="btnRoiModeRect">矩形框选</button>
+                    <button class="btn btn-ghost btn-sm" id="btnRoiUndoPt">撤销点</button>
+                    <button class="btn btn-ghost btn-sm" id="btnRoiDelLast">删最后一区</button>
+                    <button class="btn btn-ghost btn-sm" id="btnRoiClear">清空全屏</button>
+                    <button class="btn btn-ghost btn-sm" id="btnRoiRefreshBg">刷新底图</button>
                   </div>
+                </div>
+
+                <div class="roi-mode-row">
+                  <label class="inline-check">
+                    <input type="radio" name="roiSemantics" value="alert" checked />
+                    <span>警戒区（仅侦测绘制区域内）</span>
+                  </label>
+                  <label class="inline-check">
+                    <input type="radio" name="roiSemantics" value="ignore" />
+                    <span>屏蔽区（忽略绘制区域内干扰）</span>
+                  </label>
+                  <span class="muted small" id="roiZoneSummary">当前: 全屏侦测 (0 个区域)</span>
                 </div>
 
                 <div class="roi-editor-wrap" id="roiEditorWrap">
                   <img id="roiBgImg" alt="当前摄像头参照底图" />
-                  <div class="roi-grid" id="roiGrid" aria-label="8行6列移动侦测区域网格"></div>
+                  <canvas id="roiDrawCanvas" aria-label="自定义 ROI 区域绘制画布"></canvas>
+                </div>
+                <div class="muted small">
+                  多边形模式：左键逐点点击添加顶点，双击或点回起点闭合区域；矩形模式：按住鼠标左键拖拽画框。
                 </div>
               </div>
             </section>
@@ -600,7 +617,7 @@
               <div class="panel-head">
                 <div>
                   <h2>AI 人形 / 宠物识别</h2>
-                  <p class="muted small">基于按需驻留的 YOLOv8n ONNX 引擎，空闲关闭时彻底释放全部内存与 CPU。</p>
+                  <p class="muted small">按需驻留的 YOLOv8n ONNX 引擎：安装包内不预置模型与依赖，支持自主下载、本地上传或路径导入，也可一键卸载。</p>
                 </div>
                 <button class="btn btn-primary" id="btnSaveAi">保存 AI 设置</button>
               </div>
@@ -608,15 +625,54 @@
               <div class="setting-group">
                 <div class="status-card-row">
                   <div>
-                    <div class="setting-title">引擎运行时状态</div>
+                    <div class="setting-title">步骤 1：AI 推理运行时 (onnxruntime)</div>
                     <div class="muted small" id="aiRuntimeDesc">检测中...</div>
                   </div>
                   <div class="status-card-actions">
                     <span class="status-badge" id="aiStatusBadge">未安装</span>
-                    <button class="btn btn-primary btn-sm" id="btnAiInstall">一键安装 AI 引擎与模型</button>
+                    <button class="btn btn-primary btn-sm" id="btnAiInstall">安装推理运行时</button>
+                    <button class="btn btn-danger btn-sm" id="btnAiUninstall" hidden>卸载清理</button>
                   </div>
                 </div>
                 <pre class="install-log" id="aiInstallLog" hidden></pre>
+              </div>
+
+              <div class="setting-group">
+                <div class="row-between">
+                  <div>
+                    <div class="setting-title">步骤 2：YOLOv8n ONNX 模型（用户自主获取）</div>
+                    <div class="muted small" id="aiModelDesc">尚未配置 .onnx 模型文件</div>
+                  </div>
+                </div>
+
+                <div class="model-tabs">
+                  <div class="field-block">
+                    <label for="inpAiModelUrl">方式 A：从自定义 URL 在线下载（.onnx）</label>
+                    <div class="input-action-row">
+                      <input type="text" id="inpAiModelUrl" placeholder="输入 yolov8n.onnx 下载链接..." />
+                      <button class="btn btn-ghost btn-sm" id="btnAiFillMirror" title="填入推荐镜像下载链接">填入推荐镜像</button>
+                      <button class="btn btn-secondary btn-sm" id="btnAiDownloadModel">下载模型</button>
+                    </div>
+                  </div>
+
+                  <div class="grid-2col">
+                    <div class="field-block">
+                      <label for="inpAiModelFile">方式 B：浏览器上传本地 .onnx 文件</label>
+                      <div class="input-action-row">
+                        <input type="file" id="inpAiModelFile" accept=".onnx" />
+                        <button class="btn btn-secondary btn-sm" id="btnAiUploadModel">上传</button>
+                      </div>
+                    </div>
+
+                    <div class="field-block">
+                      <label for="inpAiModelLocalPath">方式 C：从 NAS 本地路径导入</label>
+                      <div class="input-action-row">
+                        <input type="text" id="inpAiModelLocalPath" placeholder="/vol2/models/yolov8n.onnx" />
+                        <button class="btn btn-secondary btn-sm" id="btnAiImportModel">导入</button>
+                      </div>
+                    </div>
+                  </div>
+                </div>
               </div>
 
               <div class="setting-group">
@@ -685,27 +741,32 @@
               </div>
             </section>
 
-            <!-- Section 5: USB to RTSP -->
+            <!-- Section 5: USB to RTSP / WebRTC (go2rtc) -->
             <section class="settings-panel card" id="sec-rtsp" hidden>
               <div class="panel-head">
                 <div>
-                  <h2>USB 转 RTSP 推流服务</h2>
-                  <p class="muted small">基于 MediaMTX 按需拉流（runOnDemand）：仅当外部播放器、NVR 或 Home Assistant 拉流时启动转码，无客户端时 0 占用。</p>
+                  <h2>USB 转 RTSP / WebRTC 推流 (go2rtc)</h2>
+                  <p class="muted small">基于轻量单文件 go2rtc 按需拉流（约 6 MB）：仅当外部 VLC、Home Assistant、Frigate 或 NVR 拉流时启动转码，无客户端时 0 占用。</p>
                 </div>
-                <button class="btn btn-primary" id="btnSaveRtsp">保存 RTSP 设置</button>
+                <button class="btn btn-primary" id="btnSaveRtsp">保存推流设置</button>
               </div>
 
               <div class="setting-group">
                 <div class="status-card-row">
                   <div>
-                    <div class="setting-title">MediaMTX 服务状态</div>
+                    <div class="setting-title">go2rtc 网关状态</div>
                     <div class="muted small" id="rtspRuntimeDesc">检测中...</div>
                   </div>
                   <div class="status-card-actions">
                     <span class="status-badge" id="rtspStatusBadge">未安装</span>
-                    <button class="btn btn-primary btn-sm" id="btnRtspInstall">一键安装 MediaMTX</button>
+                    <button class="btn btn-primary btn-sm" id="btnRtspInstall">一键安装 go2rtc</button>
                     <button class="btn btn-ghost btn-sm" id="btnRtspRestart" hidden>重启服务</button>
+                    <button class="btn btn-danger btn-sm" id="btnRtspUninstall" hidden>卸载清理</button>
                   </div>
+                </div>
+                <div class="field-block" id="wrapRtspDownloadUrl">
+                  <label for="inpRtspDownloadUrl">可选自定义 go2rtc 下载地址（留空默认从 GitHub 官方 Release 获取）</label>
+                  <input type="text" id="inpRtspDownloadUrl" placeholder="https://github.com/AlexxIT/go2rtc/releases/..." />
                 </div>
                 <pre class="install-log" id="rtspInstallLog" hidden></pre>
               </div>
@@ -713,8 +774,8 @@
               <div class="setting-group">
                 <div class="setting-row">
                   <div>
-                    <div class="setting-title">启用 RTSP 推流服务</div>
-                    <div class="muted small">开启后将在 NAS 局域网端口开放标准 RTSP 流地址。</div>
+                    <div class="setting-title">启用 go2rtc RTSP / WebRTC 推流</div>
+                    <div class="muted small">开启后将在 NAS 局域网开放标准 RTSP 与 WebRTC 低延迟流地址。</div>
                   </div>
                   <label class="switch">
                     <input type="checkbox" id="chkRtspEnabled" />
@@ -722,10 +783,14 @@
                   </label>
                 </div>
 
-                <div class="grid-2col">
+                <div class="grid-3col">
                   <div class="field-block">
-                    <label for="numRtspPort">RTSP 监听端口</label>
+                    <label for="numRtspPort">RTSP 端口</label>
                     <input type="number" id="numRtspPort" min="1024" max="65535" value="8554" />
+                  </div>
+                  <div class="field-block">
+                    <label for="numRtspApiPort">WebRTC / API 端口 (0=关闭)</label>
+                    <input type="number" id="numRtspApiPort" min="0" max="65535" value="1984" />
                   </div>
                   <div class="field-block">
                     <label for="inpRtspPrefix">流路径前缀</label>
@@ -736,7 +801,7 @@
                 <div class="setting-row">
                   <div>
                     <div class="setting-title">启用拉流账号密码认证</div>
-                    <div class="muted small">开启后外部拉流需携带用户名与密码；本机内部回环发布始终免密。</div>
+                    <div class="muted small">开启后外部拉流需携带用户名与密码。</div>
                   </div>
                   <label class="switch">
                     <input type="checkbox" id="chkRtspAuth" />
@@ -751,13 +816,13 @@
                   </div>
                   <div class="field-block">
                     <label for="inpRtspPass">访问密码</label>
-                    <input type="password" id="inpRtspPass" placeholder="设置 RTSP 读取密码" />
+                    <input type="password" id="inpRtspPass" placeholder="设置 RTSP / Web 密码" />
                   </div>
                 </div>
               </div>
 
               <div class="setting-group">
-                <label class="field-caption">可用 RTSP 流地址（点击复制，适用于 VLC / 群晖 / Frigate / Home Assistant）</label>
+                <label class="field-caption">可用流地址（RTSP 供 VLC/Frigate/NVR 接入，Web 链接可直接在浏览器打开 WebRTC 超低延迟画面）</label>
                 <div class="rtsp-cards" id="rtspStreamsList"></div>
               </div>
             </section>

@@ -128,6 +128,8 @@ class CameraSession:
             sensitivity=int(settings.get("motion_sensitivity", 55)),
             roi_mask=settings.get("motion_roi_mask"),
             light_suppression=bool(settings.get("motion_light_suppression", True)),
+            roi_polygons=settings.get("motion_roi_polygons"),
+            roi_invert=bool(settings.get("motion_roi_invert", False)),
         )
         self._last_motion_event: dict[str, Any] = {"triggered": False, "score": 0.0, "changed_ratio": 0.0, "light_jump": False}
         self._last_motion_ts: float = 0.0
@@ -235,6 +237,10 @@ class CameraSession:
             self._detector.set_sensitivity(int(settings.get("motion_sensitivity", 55)))
             self._detector.set_light_suppression(bool(settings.get("motion_light_suppression", True)))
             self._detector.set_roi_mask(settings.get("motion_roi_mask"))
+            self._detector.set_roi_polygons(
+                settings.get("motion_roi_polygons"),
+                invert=bool(settings.get("motion_roi_invert", False)),
+            )
 
             self.ai_enabled = bool(settings.get("ai_enabled", False))
             self.ai_targets = list(settings.get("ai_targets") or ["person", "pet"])
@@ -830,7 +836,15 @@ class StreamManager:
             return self._sessions.get(device)
 
     def apply_settings(self, patch: dict[str, Any]) -> dict[str, Any]:
-        rtsp_keys = {"rtsp_enabled", "rtsp_port", "rtsp_path_prefix", "rtsp_auth_enabled", "rtsp_username", "rtsp_password"}
+        rtsp_keys = {
+            "rtsp_enabled",
+            "rtsp_port",
+            "rtsp_api_port",
+            "rtsp_path_prefix",
+            "rtsp_auth_enabled",
+            "rtsp_username",
+            "rtsp_password",
+        }
         rtsp_changed = any(k in patch for k in rtsp_keys)
         updated = self.storage.update_settings(patch)
         with self._lock:

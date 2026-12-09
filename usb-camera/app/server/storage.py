@@ -153,6 +153,28 @@ def _normalize_roi_mask(raw: Any) -> list[int]:
     return [1] * 48
 
 
+def _normalize_roi_polygons(raw: Any) -> list[list[list[float]]]:
+    if not isinstance(raw, list):
+        return []
+    out: list[list[list[float]]] = []
+    for poly in raw[:16]:
+        if not isinstance(poly, list) or len(poly) < 3:
+            continue
+        pts: list[list[float]] = []
+        for pt in poly[:64]:
+            if not isinstance(pt, (list, tuple)) or len(pt) < 2:
+                continue
+            try:
+                x = max(0.0, min(1.0, float(pt[0])))
+                y = max(0.0, min(1.0, float(pt[1])))
+            except (TypeError, ValueError):
+                continue
+            pts.append([round(x, 4), round(y, 4)])
+        if len(pts) >= 3:
+            out.append(pts)
+    return out
+
+
 class StorageManager:
     """Manages NAS share/authorized/custom directories, settings, unified timeline, and quota cleanup."""
 
@@ -208,15 +230,20 @@ class StorageManager:
             "motion_background_armed": False,
             "motion_light_suppression": True,
             "motion_roi_mask": [1] * 48,
+            "motion_roi_polygons": [],
+            "motion_roi_invert": False,
             # AI Person / Pet Detection V2
             "ai_enabled": False,
             "ai_targets": ["person", "pet"],
             "ai_confidence": 0.45,
             "ai_filter_mode": "tag_only",  # tag_only | filter_record
             "ai_overlay_enabled": True,
-            # USB-to-RTSP V2
+            "ai_model_url": "",
+            # USB-to-RTSP / WebRTC (go2rtc) V2
             "rtsp_enabled": False,
             "rtsp_port": 8554,
+            "rtsp_api_port": 1984,
+            "rtsp_download_url": "",
             "rtsp_path_prefix": "usbcam",
             "rtsp_auth_enabled": False,
             "rtsp_username": "admin",
@@ -240,6 +267,8 @@ class StorageManager:
             except Exception:
                 pass
         defaults["motion_roi_mask"] = _normalize_roi_mask(defaults.get("motion_roi_mask"))
+        defaults["motion_roi_polygons"] = _normalize_roi_polygons(defaults.get("motion_roi_polygons"))
+        defaults["motion_roi_invert"] = bool(defaults.get("motion_roi_invert", False))
         return defaults
 
     def get_settings(self) -> dict[str, Any]:
@@ -257,11 +286,15 @@ class StorageManager:
             self._settings["motion_cooldown_sec"] = max(3, min(120, int(self._settings.get("motion_cooldown_sec", 10))))
             self._settings["motion_max_clip_sec"] = max(15, min(1800, int(self._settings.get("motion_max_clip_sec", 120))))
             self._settings["motion_roi_mask"] = _normalize_roi_mask(self._settings.get("motion_roi_mask"))
+            self._settings["motion_roi_polygons"] = _normalize_roi_polygons(self._settings.get("motion_roi_polygons"))
+            self._settings["motion_roi_invert"] = bool(self._settings.get("motion_roi_invert", False))
 
             self._settings["quota_max_days"] = max(0, min(3650, int(self._settings.get("quota_max_days", 14))))
             self._settings["quota_max_gb"] = max(0.0, min(100000.0, float(self._settings.get("quota_max_gb", 10.0))))
             self._settings["ai_confidence"] = max(0.15, min(0.95, float(self._settings.get("ai_confidence", 0.45))))
             self._settings["rtsp_port"] = max(1024, min(65535, int(self._settings.get("rtsp_port", 8554))))
+            raw_api_port = int(self._settings.get("rtsp_api_port", 1984))
+            self._settings["rtsp_api_port"] = 0 if raw_api_port <= 0 else max(1024, min(65535, raw_api_port))
 
             if self._settings.get("hw_accel_mode") not in ("auto", "igpu", "dgpu", "custom", "cpu"):
                 self._settings["hw_accel_mode"] = "auto"

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""On-demand bridge launched by MediaMTX runOnDemand: pulls MJPEG from app.sock -> ffmpeg -> RTSP."""
+"""On-demand bridge launched by go2rtc exec: pulls MJPEG from app.sock -> ffmpeg -> RTSP ({output})."""
 
 from __future__ import annotations
 
@@ -79,7 +79,7 @@ def main() -> None:
         build_rtsp_ffmpeg_cmd(args.ffmpeg, enc_cfg, args.rtsp_url),
         stdin=subprocess.PIPE,
         stdout=subprocess.DEVNULL,
-        stderr=sys.stderr,
+        stderr=subprocess.DEVNULL,
         env=env,
     )
 
@@ -99,6 +99,11 @@ def main() -> None:
             stream_sock.close()
         except OSError:
             pass
+        if ff_proc.poll() is None:
+            try:
+                ff_proc.terminate()
+            except OSError:
+                pass
 
     signal.signal(signal.SIGTERM, on_stop)
     signal.signal(signal.SIGINT, on_stop)

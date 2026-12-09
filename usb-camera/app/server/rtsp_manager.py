@@ -1,4 +1,4 @@
-"""On-demand MediaMTX USB-to-RTSP manager."""
+"""On-demand go2rtc USB-to-RTSP & WebRTC streaming gateway manager."""
 
 from __future__ import annotations
 
@@ -7,13 +7,12 @@ import platform
 import re
 import socket
 import subprocess
-import tarfile
 import threading
 import urllib.request
 from pathlib import Path
 from typing import Any
 
-MEDIAMTX_VERSION = "v1.22.1"
+GO2RTC_VERSION = "v1.10.0"
 
 
 def detect_local_ipv4s() -> list[str]:
@@ -37,8 +36,18 @@ def detect_local_ipv4s() -> list[str]:
     return ips or ["127.0.0.1"]
 
 
+def _yaml_quote(val: str) -> str:
+    escaped = val.replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{escaped}"'
+
+
+def _is_valid_http_url(url: str) -> bool:
+    u = (url or "").strip().lower()
+    return u.startswith("https://") or u.startswith("http://")
+
+
 class RtspManager:
-    """Downloads MediaMTX on demand, writes dynamic config, and supervises the RTSP daemon."""
+    """Downloads go2rtc on demand, writes dynamic go2rtc.yaml, and supervises the daemon."""
 
     def __init__(
         self,
@@ -53,8 +62,8 @@ class RtspManager:
         self.ffmpeg_bin = ffmpeg_bin
 
         self.bin_dir = self.data_var / "bin"
-        self.bin_path = self.bin_dir / "mediamtx"
-        self.cfg_path = self.data_var / "mediamtx.yml"
+        self.bin_path = self.bin_dir / "go2rtc"
+        self.cfg_path = self.data_var / "go2rtc.yaml"
         self.bridge_script = self.server_dir / "rtsp_bridge.py"
 
         self._lock = threading.Lock()
@@ -67,56 +76,55 @@ class RtspManager:
     def is_installed(self) -> bool:
         return self.bin_path.exists() and os.access(self.bin_path, os.X_OK)
 
-    def _tarball_url(self) -> str:
+    def _binary_url(self, custom_url: str = "") -> str:
+        clean = (custom_url or "").strip()
+        if clean:
+            if not _is_valid_http_url(clean):
+                raise ValueError("下载地址必须以 http:// 或 https:// 开头")
+            return clean
         arch = platform.machine().lower()
-        mtx_arch = "arm64" if ("aarch64" in arch or "arm64" in arch) else "amd64"
-        ver_no_v = MEDIAMTX_VERSION.lstrip("v")
-        return f"https://github.com/bluenviron/mediamtx/releases/download/{MEDIAMTX_VERSION}/mediamtx_{MEDIAMTX_VERSION}_linux_{mtx_arch}.tar.gz"
+        go_arch = "arm64" if ("aarch64" in arch or "arm64" in arch) else "amd64"
+        return f"https://github.com/AlexxIT/go2rtc/releases/download/{GO2RTC_VERSION}/go2rtc_linux_{go_arch}"
 
     def _log(self, msg: str) -> None:
         with self._lock:
             self._install_log.append(msg)
             self._install_log = self._install_log[-50:]
 
-    def install_async(self) -> dict[str, Any]:
+    def install_async(self, download_url: str = "") -> dict[str, Any]:
+        clean_url = (download_url or "").strip()
+        if clean_url and not _is_valid_http_url(clean_url):
+            return {"started": False, "message": "自定义下载地址必须以 http:// 或 https:// 开头"}
         with self._lock:
             if self._installing:
-                return {"started": False, "message": "MediaMTX 正在下载安装中"}
+                return {"started": False, "message": "go2rtc 正在下载安装中"}
             self._installing = True
             self._install_error = ""
-            self._install_log = [f"开始下载 MediaMTX {MEDIAMTX_VERSION}..."]
-        threading.Thread(target=self._run_install, daemon=True).start()
-        return {"started": True, "message": "已开始下载安装 MediaMTX"}
+            self._install_log = [f"开始下载 go2rtc {GO2RTC_VERSION}..."]
+        threading.Thread(target=self._run_install, args=(clean_url,), daemon=True).start()
+        return {"started": True, "message": "已开始下载安装 go2rtc"}
 
-    def _run_install(self) -> None:
+    def _run_install(self, custom_url: str = "") -> None:
         try:
             self.bin_dir.mkdir(parents=True, exist_ok=True)
-            url = self._tarball_url()
-            tgz = self.bin_dir / "mediamtx.tar.gz"
+            url = self._binary_url(custom_url)
+            self._log(f"下载地址: {url}")
+            tmp_bin = self.bin_path.with_suffix(".tmp")
             req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-            with urllib.request.urlopen(req, timeout=120) as resp, open(tgz, "wb") as out:
+            total = 0
+            with urllib.request.urlopen(req, timeout=120) as resp, open(tmp_bin, "wb") as out:
                 while True:
                     chunk = resp.read(65536)
                     if not chunk:
                         break
                     out.write(chunk)
-            self._log("下载完成，正在解压 mediamtx 二进制...")
-            tmp_bin = self.bin_path.with_suffix(".tmp")
-            extracted = False
-            with tarfile.open(tgz, "r:gz") as tf:
-                for member in tf.getmembers():
-                    if os.path.basename(member.name) == "mediamtx":
-                        src = tf.extractfile(member)
-                        if src:
-                            tmp_bin.write_bytes(src.read())
-                            os.chmod(tmp_bin, 0o755)
-                            os.replace(tmp_bin, self.bin_path)
-                            extracted = True
-                            break
-            tgz.unlink(missing_ok=True)
-            if not extracted:
-                raise RuntimeError("压缩包中未找到 mediamtx 二进制文件")
-            self._log("MediaMTX 安装完成！")
+                    total += len(chunk)
+            if total < 500_000:
+                tmp_bin.unlink(missing_ok=True)
+                raise RuntimeError("下载文件过小，不是有效的 go2rtc 二进制文件")
+            os.chmod(tmp_bin, 0o755)
+            os.replace(tmp_bin, self.bin_path)
+            self._log(f"go2rtc {GO2RTC_VERSION} 安装完成（{round(total / (1024 * 1024), 2)} MB）！")
         except Exception as exc:
             with self._lock:
                 self._install_error = str(exc)
@@ -124,6 +132,31 @@ class RtspManager:
         finally:
             with self._lock:
                 self._installing = False
+
+    def uninstall(self) -> dict[str, Any]:
+        """Stop go2rtc and remove both go2rtc and any legacy MediaMTX runtime files."""
+        with self._lock:
+            self._stop_locked()
+            targets = [
+                self.bin_path,
+                self.bin_path.with_suffix(".tmp"),
+                self.cfg_path,
+                self.bin_dir / "mediamtx",
+                self.bin_dir / "mediamtx.tar.gz",
+                self.data_var / "mediamtx.yml",
+            ]
+            freed = 0
+            for t in targets:
+                if t.exists() and t.is_file():
+                    try:
+                        freed += t.stat().st_size
+                        t.unlink()
+                    except OSError:
+                        pass
+            self._install_error = ""
+            self._install_log = []
+            self._last_error = ""
+        return {"uninstalled": True, "freed_bytes": freed}
 
     def _stream_name(self, device: str, idx: int, prefix: str) -> str:
         clean_prefix = re.sub(r"[^A-Za-z0-9_-]", "", prefix or "usbcam") or "usbcam"
@@ -133,60 +166,49 @@ class RtspManager:
 
     def _write_config(self, settings: dict[str, Any], cameras: list[dict[str, Any]]) -> None:
         port = int(settings.get("rtsp_port", 8554))
+        api_port = int(settings.get("rtsp_api_port", 1984))
         prefix = str(settings.get("rtsp_path_prefix") or "usbcam")
         auth_enabled = bool(settings.get("rtsp_auth_enabled", False))
-        user = str(settings.get("rtsp_username") or "admin").replace('"', "")
-        password = str(settings.get("rtsp_password") or "").replace('"', "")
+        user = str(settings.get("rtsp_username") or "admin")
+        password = str(settings.get("rtsp_password") or "")
 
         lines = [
-            "logLevel: warn",
-            f"rtspAddress: :{port}",
-            "rtmp: no",
-            "hls: no",
-            "webrtc: no",
-            "srt: no",
+            "log:",
+            "  level: warn",
+            "",
+            "rtsp:",
+            f'  listen: ":{port}"',
         ]
         if auth_enabled and password:
-            lines.extend(
-                [
-                    "authMethod: internal",
-                    "authInternalUsers:",
-                    "  - user: any",
-                    "    ips: ['127.0.0.1', '::1']",
-                    "    permissions:",
-                    "      - action: publish",
-                    f"  - user: \"{user}\"",
-                    f"    pass: \"{password}\"",
-                    "    permissions:",
-                    "      - action: read",
-                ]
-            )
+            lines.extend([f"  username: {_yaml_quote(user)}", f"  password: {_yaml_quote(password)}"])
 
-        lines.append("paths:")
+        lines.extend(["", "api:"])
+        if api_port > 0:
+            lines.append(f'  listen: ":{api_port}"')
+            if auth_enabled and password:
+                lines.extend([f"  username: {_yaml_quote(user)}", f"  password: {_yaml_quote(password)}"])
+            lines.extend(["", "webrtc:", '  listen: ":8555"'])
+        else:
+            lines.append('  listen: ""')
+            lines.extend(["", "webrtc:", '  listen: ""'])
+
+        lines.extend(["", "streams:"])
         if not cameras:
-            lines.append("  all_others:")
+            lines.append("  {}")
         else:
             py_bin = "/usr/bin/python3"
             for idx, cam in enumerate(cameras):
                 dev = cam["device"]
                 pname = self._stream_name(dev, idx, prefix)
-                rtsp_push = f"rtsp://127.0.0.1:{port}/{pname}"
                 cmd = (
-                    f"{py_bin} {self.bridge_script} "
+                    f"exec:{py_bin} {self.bridge_script} "
                     f"--socket {self.socket_path} "
                     f"--device {dev} "
-                    f"--rtsp-url {rtsp_push} "
+                    f"--rtsp-url {{output}} "
                     f"--ffmpeg {self.ffmpeg_bin}"
                 )
-                lines.extend(
-                    [
-                        f"  {pname}:",
-                        f"    runOnDemand: {cmd}",
-                        "    runOnDemandRestart: yes",
-                        "    runOnDemandStartTimeout: 12s",
-                        "    runOnDemandCloseAfter: 8s",
-                    ]
-                )
+                lines.append(f"  {pname}:")
+                lines.append(f"    - {_yaml_quote(cmd)}")
 
         self.cfg_path.parent.mkdir(parents=True, exist_ok=True)
         self.cfg_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -202,7 +224,7 @@ class RtspManager:
                 self._stop_locked()
                 try:
                     self._proc = subprocess.Popen(
-                        [str(self.bin_path), str(self.cfg_path)],
+                        [str(self.bin_path), "-config", str(self.cfg_path)],
                         stdout=subprocess.DEVNULL,
                         stderr=subprocess.PIPE,
                         text=True,
@@ -240,6 +262,7 @@ class RtspManager:
                 self._proc = None
 
             port = int(settings.get("rtsp_port", 8554))
+            api_port = int(settings.get("rtsp_api_port", 1984))
             prefix = str(settings.get("rtsp_path_prefix") or "usbcam")
             ips = detect_local_ipv4s()
             primary_ip = ips[0] if ips else "NAS_IP"
@@ -253,17 +276,21 @@ class RtspManager:
                         "path": pname,
                         "url": f"rtsp://{primary_ip}:{port}/{pname}",
                         "urls": [f"rtsp://{ip}:{port}/{pname}" for ip in ips],
+                        "web_url": f"http://{primary_ip}:{api_port}/stream.html?src={pname}" if api_port > 0 else "",
+                        "webrtc_api": f"http://{primary_ip}:{api_port}/api/webrtc?src={pname}" if api_port > 0 else "",
                     }
                 )
             return {
+                "engine": "go2rtc",
                 "installed": self.is_installed(),
-                "version": MEDIAMTX_VERSION,
+                "version": GO2RTC_VERSION,
                 "running": running,
                 "installing": self._installing,
                 "install_error": self._install_error,
                 "install_log": list(self._install_log[-20:]),
                 "last_error": self._last_error,
                 "port": port,
+                "api_port": api_port,
                 "local_ips": ips,
                 "streams": streams,
             }

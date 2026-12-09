@@ -1,24 +1,50 @@
-"""Zero-dependency controller for optional on-demand YOLOv8n AI person/pet detection."""
+"""Zero-dependency controller for optional on-demand YOLOv8n AI person/pet detection.
+
+Neither the runtime (`onnxruntime`) nor the `.onnx` model is bundled inside the app package;
+users explicitly install the runtime and download, upload, or import their `.onnx` model.
+"""
 
 from __future__ import annotations
 
 import base64
 import json
 import os
+import shutil
 import subprocess
 import sys
 import threading
-import time
 import urllib.request
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
-YOLOV8N_MIRROR_URL = "https://hf-mirror.com/Kalray/yolov8/resolve/main/yolov8n.onnx"
+from storage import validate_custom_path
+
+DEFAULT_MODEL_URL = "https://hf-mirror.com/Kalray/yolov8/resolve/main/yolov8n.onnx"
 PIP_MIRROR = "https://pypi.tuna.tsinghua.edu.cn/simple"
+MIN_MODEL_BYTES = 100 * 1024
+MAX_MODEL_BYTES = 150 * 1024 * 1024
+
+
+def _is_valid_http_url(url: str) -> bool:
+    u = (url or "").strip().lower()
+    return u.startswith("https://") or u.startswith("http://")
+
+
+def _dir_size_bytes(path: Path) -> int:
+    if not path.exists():
+        return 0
+    total = 0
+    for root, _dirs, files in os.walk(path):
+        for fn in files:
+            try:
+                total += (Path(root) / fn).stat().st_size
+            except OSError:
+                pass
+    return total
 
 
 class AiManager:
-    """Manages AI venv/model installation and lazy on-demand worker subprocess."""
+    """Manages separated AI runtime venv, user-acquired ONNX model, and lazy on-demand worker."""
 
     def __init__(self, data_var: Path, server_dir: Path | None = None) -> None:
         self.data_var = Path(data_var)
@@ -36,18 +62,26 @@ class AiManager:
         self._install_error = ""
 
     def is_ready(self) -> bool:
-        return self.ai_python.exists() and self.model_path.exists() and self.model_path.stat().st_size > 1_000_000
+        return (
+            self.ai_python.exists()
+            and self.model_path.exists()
+            and self.model_path.stat().st_size >= MIN_MODEL_BYTES
+        )
 
     def get_status(self) -> dict[str, Any]:
         with self._lock:
             pid = self._proc.pid if (self._proc and self._proc.poll() is None) else None
+            venv_ok = self.ai_python.exists()
+            model_ok = self.model_path.exists() and self.model_path.stat().st_size >= MIN_MODEL_BYTES
+            runtime_mb = round(_dir_size_bytes(self.venv_dir) / (1024 * 1024), 1) if venv_ok else 0.0
+            model_mb = round(self.model_path.stat().st_size / (1024 * 1024), 2) if self.model_path.exists() else 0.0
             return {
-                "ready": self.is_ready(),
-                "venv_exists": self.ai_python.exists(),
-                "model_exists": self.model_path.exists(),
-                "model_size_mb": round(self.model_path.stat().st_size / (1024 * 1024), 2)
-                if self.model_path.exists()
-                else 0.0,
+                "ready": bool(venv_ok and model_ok),
+                "venv_exists": venv_ok,
+                "model_exists": model_ok,
+                "runtime_size_mb": runtime_mb,
+                "model_size_mb": model_mb,
+                "default_model_url": DEFAULT_MODEL_URL,
                 "installing": self._installing,
                 "install_error": self._install_error,
                 "install_log": list(self._install_log[-25:]),
@@ -59,29 +93,89 @@ class AiManager:
             self._install_log.append(msg)
             self._install_log = self._install_log[-100:]
 
-    def install_async(self) -> dict[str, Any]:
+    def install_async(self, download_model: bool = False, model_url: str = "") -> dict[str, Any]:
+        return self.install_runtime_async(download_model=download_model, model_url=model_url)
+
+    def install_runtime_async(self, download_model: bool = False, model_url: str = "") -> dict[str, Any]:
+        clean_url = (model_url or "").strip()
+        if download_model and clean_url and not _is_valid_http_url(clean_url):
+            return {"started": False, "message": "模型下载地址必须以 http:// 或 https:// 开头"}
         with self._lock:
             if self._installing:
-                return {"started": False, "message": "AI 引擎正在安装中，请稍候"}
+                return {"started": False, "message": "AI 组件正在安装中，请稍候"}
             self._installing = True
             self._install_error = ""
-            self._install_log = ["开始安装 AI 引擎 (onnxruntime + numpy + pillow + yolov8n.onnx)..."]
-        t = threading.Thread(target=self._run_install, daemon=True)
+            self._install_log = ["开始安装 AI 推理运行时 (onnxruntime + numpy + pillow)..."]
+        t = threading.Thread(
+            target=self._run_install_runtime,
+            args=(bool(download_model), clean_url),
+            daemon=True,
+        )
         t.start()
         return {"started": True, "message": "已启动后台安装"}
 
-    def _run_install(self) -> None:
+    def download_model_async(self, model_url: str) -> dict[str, Any]:
+        url = (model_url or "").strip()
+        if not url or not _is_valid_http_url(url):
+            raise ValueError("请输入以 http:// 或 https:// 开头的模型文件地址")
+        with self._lock:
+            if self._installing:
+                return {"started": False, "message": "当前已有下载/安装任务正在执行"}
+            self._installing = True
+            self._install_error = ""
+            self._install_log = [f"开始下载 ONNX 模型: {url}"]
+        threading.Thread(target=self._run_download_model, args=(url,), daemon=True).start()
+        return {"started": True, "message": "已开始后台下载模型"}
+
+    def _download_model_to_disk(self, url: str) -> None:
+        self.model_dir.mkdir(parents=True, exist_ok=True)
+        tmp_model = self.model_path.with_suffix(".tmp")
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        total = 0
+        try:
+            with urllib.request.urlopen(req, timeout=180) as resp, open(tmp_model, "wb") as out:
+                while True:
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > MAX_MODEL_BYTES:
+                        raise RuntimeError("模型文件超过 150 MB 限制")
+                    out.write(chunk)
+            if total < MIN_MODEL_BYTES:
+                raise RuntimeError("下载的文件过小，不是有效的 ONNX 模型")
+            with self._lock:
+                self._stop_worker_locked()
+                os.replace(tmp_model, self.model_path)
+        finally:
+            if tmp_model.exists():
+                tmp_model.unlink(missing_ok=True)
+
+    def _run_download_model(self, url: str) -> None:
+        try:
+            self._download_model_to_disk(url)
+            mb = round(self.model_path.stat().st_size / (1024 * 1024), 2)
+            self._log(f"ONNX 模型下载完成 ({mb} MB)！")
+        except Exception as exc:
+            with self._lock:
+                self._install_error = str(exc)
+            self._log(f"模型下载失败: {exc}")
+        finally:
+            with self._lock:
+                self._installing = False
+
+    def _run_install_runtime(self, download_model: bool, custom_url: str) -> None:
         try:
             self.model_dir.mkdir(parents=True, exist_ok=True)
             py_bin = sys.executable or "/usr/bin/python3"
 
             if not self.ai_python.exists():
-                self._log("1/3 正在创建隔离 Python 虚拟环境...")
+                self._log("1/2 正在创建隔离 Python 虚拟环境...")
                 proc = subprocess.run([py_bin, "-m", "venv", str(self.venv_dir)], capture_output=True, text=True, timeout=120)
                 if proc.returncode != 0:
                     raise RuntimeError(proc.stderr or proc.stdout or "创建 venv 失败")
 
-            self._log("2/3 正在从清华镜像安装 onnxruntime / numpy / pillow...")
+            self._log("2/2 正在从清华镜像安装 onnxruntime / numpy / pillow...")
             pip_cmd = [
                 str(self.ai_python),
                 "-m",
@@ -98,19 +192,12 @@ class AiManager:
             if proc.returncode != 0:
                 raise RuntimeError((proc.stderr or proc.stdout or "pip 安装失败")[-800:])
 
-            if not self.model_path.exists() or self.model_path.stat().st_size < 1_000_000:
-                self._log("3/3 正在下载 YOLOv8n ONNX 轻量化目标识别模型 (~12MB)...")
-                tmp_model = self.model_path.with_suffix(".tmp")
-                req = urllib.request.Request(YOLOV8N_MIRROR_URL, headers={"User-Agent": "Mozilla/5.0"})
-                with urllib.request.urlopen(req, timeout=120) as resp, open(tmp_model, "wb") as out:
-                    while True:
-                        chunk = resp.read(65536)
-                        if not chunk:
-                            break
-                        out.write(chunk)
-                os.replace(tmp_model, self.model_path)
+            if download_model:
+                target_url = custom_url or DEFAULT_MODEL_URL
+                self._log(f"正在从指定地址下载 ONNX 模型: {target_url}")
+                self._download_model_to_disk(target_url)
 
-            self._log("AI 人形/宠物识别引擎安装完成，按需推理已就绪！")
+            self._log("AI 推理运行时安装完成！")
         except Exception as exc:
             with self._lock:
                 self._install_error = str(exc)
@@ -119,9 +206,76 @@ class AiManager:
             with self._lock:
                 self._installing = False
 
+    def save_uploaded_model(self, filename: str, stream: BinaryIO, content_length: int) -> dict[str, Any]:
+        """Stream an uploaded `.onnx` model file atomically into model storage."""
+        clean_name = Path(filename or "").name
+        if not clean_name.lower().endswith(".onnx"):
+            raise ValueError("仅支持上传 .onnx 格式模型文件")
+        if content_length < MIN_MODEL_BYTES or content_length > MAX_MODEL_BYTES:
+            raise ValueError("模型文件大小需在 100 KB ~ 150 MB 之间")
+
+        self.model_dir.mkdir(parents=True, exist_ok=True)
+        tmp_model = self.model_path.with_suffix(".upload.tmp")
+        remaining = content_length
+        received = 0
+        try:
+            with open(tmp_model, "wb") as out:
+                while remaining > 0:
+                    chunk = stream.read(min(65536, remaining))
+                    if not chunk:
+                        break
+                    out.write(chunk)
+                    received += len(chunk)
+                    remaining -= len(chunk)
+            if received != content_length:
+                raise ValueError("模型文件上传不完整，请重试")
+            with self._lock:
+                self._stop_worker_locked()
+                os.replace(tmp_model, self.model_path)
+        finally:
+            if tmp_model.exists():
+                tmp_model.unlink(missing_ok=True)
+        return self.get_status()
+
+    def import_local_model(self, path_str: str) -> dict[str, Any]:
+        """Import an `.onnx` model file from an authorized local NAS path."""
+        ok, err, src = validate_custom_path(path_str)
+        if not ok or src is None:
+            raise ValueError(err or "路径不合法")
+        if not src.exists() or not src.is_file():
+            raise ValueError(f"找不到模型文件: {src}")
+        if src.suffix.lower() != ".onnx":
+            raise ValueError("仅支持导入 .onnx 格式模型文件")
+        sz = src.stat().st_size
+        if sz < MIN_MODEL_BYTES or sz > MAX_MODEL_BYTES:
+            raise ValueError("模型文件大小需在 100 KB ~ 150 MB 之间")
+
+        self.model_dir.mkdir(parents=True, exist_ok=True)
+        tmp_model = self.model_path.with_suffix(".import.tmp")
+        try:
+            shutil.copyfile(src, tmp_model)
+            with self._lock:
+                self._stop_worker_locked()
+                os.replace(tmp_model, self.model_path)
+        finally:
+            if tmp_model.exists():
+                tmp_model.unlink(missing_ok=True)
+        return self.get_status()
+
+    def uninstall(self) -> dict[str, Any]:
+        """Stop any active AI worker and remove ai-venv and downloaded/uploaded models."""
+        with self._lock:
+            self._stop_worker_locked()
+            freed = _dir_size_bytes(self.venv_dir) + _dir_size_bytes(self.model_dir)
+            shutil.rmtree(self.venv_dir, ignore_errors=True)
+            shutil.rmtree(self.model_dir, ignore_errors=True)
+            self._install_log = []
+            self._install_error = ""
+        return {"uninstalled": True, "freed_bytes": freed}
+
     def _ensure_worker_locked(self) -> subprocess.Popen[str]:
         if not self.is_ready():
-            raise RuntimeError("AI 引擎尚未安装完成")
+            raise RuntimeError("AI 运行时或 ONNX 模型尚未就绪")
         if self._proc is not None and self._proc.poll() is None:
             return self._proc
 
