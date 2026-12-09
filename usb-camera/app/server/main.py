@@ -30,7 +30,7 @@ from storage import StorageManager, resolve_safe_child, test_custom_path
 from stream_manager import StreamManager
 
 WS_MAGIC_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
-APP_VERSION = "2.0.0"
+APP_VERSION = "2.0.1"
 
 MIME_OVERRIDES = {
     ".html": "text/html; charset=utf-8",
@@ -174,7 +174,7 @@ class CameraHTTPHandler(BaseHTTPRequestHandler):
         except Exception:
             return {}
 
-    def _serve_static(self, rel_path: str) -> None:
+    def _serve_static(self, rel_path: str, head_only: bool = False) -> None:
         if rel_path in ("/", ""):
             rel_path = "/index.html"
         cleaned = rel_path.lstrip("/")
@@ -195,9 +195,25 @@ class CameraHTTPHandler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", mime)
         self.send_header("Content-Length", str(len(data)))
-        self.send_header("Cache-Control", "no-cache" if target.suffix in (".html", ".js", ".css") else "public, max-age=300")
+        if target.suffix in (".html", ".js", ".css"):
+            self.send_header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
+            self.send_header("Pragma", "no-cache")
+            self.send_header("Expires", "0")
+        else:
+            self.send_header("Cache-Control", "public, max-age=300")
         self.end_headers()
-        self.wfile.write(data)
+        if not head_only:
+            self.wfile.write(data)
+
+    def do_HEAD(self) -> None:
+        path, _ = self._strip_prefix(self.path)
+        if path.startswith("/api/"):
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            return
+        self._serve_static(path, head_only=True)
 
     def _serve_file_with_range(self, filepath: Path, content_type: str, download_name: str | None = None) -> None:
         if not filepath.exists() or not filepath.is_file():

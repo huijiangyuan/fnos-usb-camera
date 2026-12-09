@@ -172,6 +172,7 @@ code {
 .app-main {
   flex: 1;
   min-width: 0;
+  min-height: 0;
   display: flex;
   flex-direction: column;
   overflow: hidden;
@@ -483,6 +484,8 @@ code {
   position: relative;
   width: 100%;
   height: 100%;
+  min-width: 0;
+  min-height: 0;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -495,6 +498,8 @@ code {
   display: flex;
   align-items: center;
   justify-content: center;
+  min-width: 0;
+  min-height: 0;
   max-width: 100%;
   max-height: 100%;
   transition: transform 0.2s ease;
@@ -1939,6 +1944,8 @@ dialog.lightbox-dialog {
     width: 100%;
     height: auto;
     min-height: 56px;
+    flex-shrink: 0;
+    z-index: 30;
     flex-direction: row;
     padding: 6px 8px calc(6px + env(safe-area-inset-bottom));
     border-right: none;
@@ -1953,7 +1960,8 @@ dialog.lightbox-dialog {
     gap: 4px;
   }
   .rail-btn {
-    padding: 6px 8px;
+    min-height: 44px;
+    padding: 4px 6px;
     font-size: 11px;
   }
 
@@ -2020,18 +2028,28 @@ dialog.lightbox-dialog {
   .cinema-viewport {
     width: 100%;
     height: auto;
-    min-height: 200px;
+    min-height: 190px;
     aspect-ratio: 16 / 9;
+    overflow: hidden;
     border-radius: var(--radius-md) var(--radius-md) 0 0;
   }
+  .stage-transform-wrap {
+    width: 100%;
+    height: auto;
+    max-height: 52dvh;
+    min-width: 0;
+  }
   #liveCanvas {
+    width: 100%;
+    height: auto;
     max-width: 100%;
     max-height: 52dvh;
+    object-fit: contain;
   }
   .hud-top {
-    top: 8px;
-    left: 8px;
-    right: 8px;
+    top: 6px;
+    left: 6px;
+    right: 6px;
     flex-wrap: wrap;
     gap: 6px;
   }
@@ -2143,6 +2161,7 @@ dialog.lightbox-dialog {
 
   /* Settings View */
   .settings-nav {
+    flex-shrink: 0;
     padding: 6px;
     gap: 6px;
     -webkit-overflow-scrolling: touch;

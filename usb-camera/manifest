@@ -1,5 +1,5 @@
 appname               = usb-camera
-version               = 2.0.0
+version               = 2.0.1
 display_name          = USB摄像头
 desc                  = 直接管理和控制插在飞牛 NAS 主机上的 USB 摄像头：支持热插拔自动识别、按需拉流（平时 0 占用）、分辨率帧率切换、镜像旋转全屏、一键抓拍、MP4 本地录像、移动侦测录像与时间轴回放，全面兼容内网与 FN Connect 访问。
 source                = thirdparty
