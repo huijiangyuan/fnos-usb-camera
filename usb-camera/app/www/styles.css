@@ -2158,6 +2158,78 @@ dialog.lightbox-dialog {
 .toast.err { border-left: 3px solid var(--danger); }
 .toast.warn { border-left: 3px solid var(--warning); }
 
+/* V3 Alert Notification Settings */
+.notify-channel-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.quiet-hours-row {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+}
+
+.quiet-hours-row[hidden] {
+  display: none;
+}
+
+.notify-history-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.notify-hist-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  font-size: 12px;
+}
+
+.notify-hist-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.notify-hist-top {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.notify-hist-msg {
+  color: var(--text-muted);
+  word-break: break-word;
+}
+
+.notify-badge-ok {
+  color: #6ee7b7;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.notify-badge-fail {
+  color: #fca5a5;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
 /* Responsive Narrow Screens */
 @media (max-width: 1120px) {
   .recent-drawer {

@@ -228,9 +228,9 @@
     try {
       const data = await apiJson("/api/status");
       state.statusPayload = data;
-      $("railVersion").textContent = `v${data.version || "2.0.5"}`;
-      if ($("mobileVerBadge")) $("mobileVerBadge").textContent = `v${data.version || "2.0.5"}`;
-      $("aboutVersion").textContent = `v${data.version || "2.0.5"}`;
+      $("railVersion").textContent = `v${data.version || "2.1.0"}`;
+      if ($("mobileVerBadge")) $("mobileVerBadge").textContent = `v${data.version || "2.1.0"}`;
+      $("aboutVersion").textContent = `v${data.version || "2.1.0"}`;
       $("aboutFfmpeg").textContent = data.ffmpeg_exists ? data.ffmpeg_bin : `缺失: ${data.ffmpeg_bin}`;
       $("aboutEncoder").textContent = data.active_encoder?.gpu_name || data.hw_encoder || "libx264";
       $("aboutUser").textContent = data.user?.username || "admin";
@@ -1501,6 +1501,75 @@
     $("inpRtspPass").value = st.rtsp_password || "";
     $("wrapRtspAuthFields").hidden = !st.rtsp_auth_enabled;
     renderRtspStatus(data.rtsp || {});
+
+    // 6. V3 Active Alert Push
+    $("chkNotifyEnabled").checked = Boolean(st.notify_enabled);
+    const nEvents = Array.isArray(st.notify_events) ? st.notify_events : ["ai_person", "ai_pet", "motion"];
+    $("chkNotifyPerson").checked = nEvents.includes("ai_person");
+    $("chkNotifyPet").checked = nEvents.includes("ai_pet");
+    $("chkNotifyMotion").checked = nEvents.includes("motion");
+    $("numNotifyCooldown").value = st.notify_cooldown_sec ?? 60;
+    $("chkNotifyAttachImage").checked = st.notify_attach_image !== false;
+    $("chkNotifyQuietEnabled").checked = Boolean(st.notify_quiet_enabled);
+    $("inpQuietStart").value = st.notify_quiet_start || "23:00";
+    $("inpQuietEnd").value = st.notify_quiet_end || "07:00";
+    $("wrapQuietHours").hidden = !st.notify_quiet_enabled;
+    $("chkWecomEnabled").checked = Boolean(st.notify_wecom_enabled);
+    $("inpWecomWebhook").value = st.notify_wecom_webhook || "";
+    $("chkFeishuEnabled").checked = Boolean(st.notify_feishu_enabled);
+    $("inpFeishuWebhook").value = st.notify_feishu_webhook || "";
+    $("inpFeishuSecret").value = st.notify_feishu_secret || "";
+    renderNotifyStatus(data.notify || {});
+  }
+
+  function renderNotifyStatus(notify) {
+    const badge = $("notifyStatsBadge");
+    if (badge) {
+      const quietText = notify?.quiet_active ? " · 静默中" : "";
+      badge.textContent = `成功 ${notify?.sent_count ?? 0} · 失败 ${notify?.failed_count ?? 0}${quietText}`;
+      badge.className = notify?.enabled ? "status-badge ready" : "status-badge";
+    }
+    const list = $("notifyHistoryList");
+    if (!list) return;
+    list.innerHTML = "";
+    const items = notify?.history || [];
+    if (items.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "muted small";
+      empty.textContent = "暂无报警推送记录";
+      list.appendChild(empty);
+      return;
+    }
+    items.forEach((it) => {
+      const row = document.createElement("div");
+      row.className = "notify-hist-item";
+
+      const meta = document.createElement("div");
+      meta.className = "notify-hist-meta";
+
+      const top = document.createElement("div");
+      top.className = "notify-hist-top";
+      const chEl = document.createElement("strong");
+      chEl.textContent = it.channel_label || it.channel || "-";
+      const evEl = document.createElement("span");
+      evEl.textContent = `${it.event_label || it.event || "-"} · ${it.camera_name || "USB 摄像头"}`;
+      const tmEl = document.createElement("span");
+      tmEl.className = "muted";
+      tmEl.textContent = it.time_str || "";
+      top.append(chEl, evEl, tmEl);
+
+      const msgEl = document.createElement("div");
+      msgEl.className = "notify-hist-msg";
+      msgEl.textContent = it.message || "";
+      meta.append(top, msgEl);
+
+      const resEl = document.createElement("span");
+      resEl.className = it.ok ? "notify-badge-ok" : "notify-badge-fail";
+      resEl.textContent = it.ok ? (it.image_sent ? "成功 (含图)" : "成功") : "失败";
+
+      row.append(meta, resEl);
+      list.appendChild(row);
+    });
   }
 
   function populateDirSelect(sel, locs, activeId) {
@@ -2517,6 +2586,87 @@
         toast(`保存失败: ${err.message}`, "err");
       }
     });
+
+    // Settings Section 6: V3 Active Alert Push
+    const wireSecretToggle = (btnId, inpId) => {
+      const btn = $(btnId);
+      const inp = $(inpId);
+      if (!btn || !inp) return;
+      btn.addEventListener("click", () => {
+        const showing = inp.type === "text";
+        inp.type = showing ? "password" : "text";
+        btn.textContent = showing ? "显示" : "隐藏";
+      });
+    };
+    wireSecretToggle("btnToggleWecomVis", "inpWecomWebhook");
+    wireSecretToggle("btnToggleFeishuVis", "inpFeishuWebhook");
+    wireSecretToggle("btnToggleFeishuSecretVis", "inpFeishuSecret");
+
+    $("chkNotifyQuietEnabled").addEventListener("change", (e) => {
+      $("wrapQuietHours").hidden = !e.target.checked;
+    });
+
+    const collectNotifyPatch = () => {
+      const events = [];
+      if ($("chkNotifyPerson").checked) events.push("ai_person");
+      if ($("chkNotifyPet").checked) events.push("ai_pet");
+      if ($("chkNotifyMotion").checked) events.push("motion");
+      return {
+        notify_enabled: $("chkNotifyEnabled").checked,
+        notify_events: events,
+        notify_cooldown_sec: Number($("numNotifyCooldown").value || 60),
+        notify_attach_image: $("chkNotifyAttachImage").checked,
+        notify_quiet_enabled: $("chkNotifyQuietEnabled").checked,
+        notify_quiet_start: $("inpQuietStart").value || "23:00",
+        notify_quiet_end: $("inpQuietEnd").value || "07:00",
+        notify_wecom_enabled: $("chkWecomEnabled").checked,
+        notify_wecom_webhook: $("inpWecomWebhook").value.trim(),
+        notify_feishu_enabled: $("chkFeishuEnabled").checked,
+        notify_feishu_webhook: $("inpFeishuWebhook").value.trim(),
+        notify_feishu_secret: $("inpFeishuSecret").value.trim(),
+      };
+    };
+
+    $("btnSaveNotify").addEventListener("click", async () => {
+      try {
+        await saveSettingsPatch(collectNotifyPatch());
+        toast("报警推送设置已保存");
+        await loadStatus(true);
+      } catch (err) {
+        toast(`保存失败: ${err.message}`, "err");
+      }
+    });
+
+    const runNotifyTest = async (channel, btnEl) => {
+      const origText = btnEl.textContent;
+      btnEl.disabled = true;
+      btnEl.textContent = "发送中...";
+      try {
+        const res = await apiJson("/api/notify/test", {
+          method: "POST",
+          body: JSON.stringify({
+            channel,
+            device: state.selectedDevice || "",
+            attach_image: $("chkNotifyAttachImage").checked,
+            wecom_webhook: $("inpWecomWebhook").value.trim(),
+            feishu_webhook: $("inpFeishuWebhook").value.trim(),
+            feishu_secret: $("inpFeishuSecret").value.trim(),
+          }),
+        });
+        if (res.notify) renderNotifyStatus(res.notify);
+        const msg = (res.results || []).map((r) => r.message).filter(Boolean).join("；") || "测试消息已发送";
+        toast(msg, "ok");
+      } catch (err) {
+        toast(`测试失败: ${err.message}`, "err");
+        loadStatus(false);
+      } finally {
+        btnEl.disabled = false;
+        btnEl.textContent = origText;
+      }
+    };
+    $("btnTestWecom").addEventListener("click", (e) => runNotifyTest("wecom", e.currentTarget));
+    $("btnTestFeishu").addEventListener("click", (e) => runNotifyTest("feishu", e.currentTarget));
+    $("btnRefreshNotify").addEventListener("click", () => loadStatus(true));
 
     // Native Dialogs
     const dlgConfirm = $("dlgConfirm");

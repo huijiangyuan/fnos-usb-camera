@@ -30,7 +30,7 @@ from storage import StorageManager, resolve_safe_child, test_custom_path
 from stream_manager import StreamManager
 
 WS_MAGIC_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
-APP_VERSION = "2.0.5"
+APP_VERSION = "2.1.0"
 
 MIME_OVERRIDES = {
     ".html": "text/html; charset=utf-8",
@@ -289,6 +289,7 @@ class CameraHTTPHandler(BaseHTTPRequestHandler):
             "gpus": self.ctx.streams.gpu_manager.get_gpus(refresh=False),
             "ai": self.ctx.streams.ai_manager.get_status(),
             "rtsp": self.ctx.streams.rtsp_manager.get_status(settings, cams),
+            "notify": self.ctx.streams.notifier.get_status(settings),
             "quota_stats": self.ctx.storage.get_quota_stats(),
             "runtime": self.ctx.streams.status_summary(),
             "settings": settings,
@@ -619,6 +620,48 @@ class CameraHTTPHandler(BaseHTTPRequestHandler):
             cams = self.ctx.streams.get_cameras(force=True).get("cameras", [])
             self.ctx.streams.rtsp_manager.sync(settings, cams, force_restart=True)
             self._send_json({"ok": True, **self.ctx.streams.rtsp_manager.get_status(settings, cams)})
+            return
+
+        if path == "/api/notify/test":
+            settings = self.ctx.storage.get_settings()
+            channel = str(body.get("channel") or "all")
+            attach_image = bool(body.get("attach_image", True))
+            cams = self.ctx.streams.get_cameras(force=False).get("cameras", [])
+            dev = str(body.get("device") or (cams[0]["device"] if cams else ""))
+            cam_obj = next((c for c in cams if c["device"] == dev), cams[0] if cams else None)
+            cam_name = cam_obj["name"] if cam_obj else "USB 摄像头"
+
+            jpeg_bytes: bytes | None = None
+            if attach_image and dev:
+                sess = self.ctx.streams.get_session(dev)
+                if sess and sess._running and sess.latest_frame:
+                    jpeg_bytes = sess.latest_frame
+                else:
+                    try:
+                        snap = self.ctx.streams.capture_snapshot(dev, save_to_nas=False)
+                        jpeg_bytes = snap.get("bytes")
+                    except Exception:
+                        jpeg_bytes = None
+
+            res = self.ctx.streams.notifier.send_test(
+                settings,
+                channel=channel,
+                wecom_webhook=str(body.get("wecom_webhook") or ""),
+                feishu_webhook=str(body.get("feishu_webhook") or ""),
+                feishu_secret=str(body.get("feishu_secret") or ""),
+                attach_image=attach_image,
+                jpeg_bytes=jpeg_bytes,
+                camera_name=cam_name,
+                device=dev,
+            )
+            payload = {
+                "ok": res["ok"],
+                "results": res["results"],
+                "notify": self.ctx.streams.notifier.get_status(settings),
+            }
+            if not res["ok"]:
+                payload["error"] = "；".join(r["message"] for r in res["results"] if not r["ok"]) or "推送测试失败"
+            self._send_json(payload, status=200 if res["ok"] else 400)
             return
 
         self._send_error_json(404, f"Unknown API endpoint: {path}")

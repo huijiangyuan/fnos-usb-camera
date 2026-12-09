@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta name="color-scheme" content="dark" />
   <title>USB 摄像头 - 飞牛 NAS 监控控制台</title>
-  <link rel="stylesheet" href="styles.css?v=2.0.5" />
+  <link rel="stylesheet" href="styles.css?v=2.1.0" />
 </head>
 <body>
   <div class="app-shell">
@@ -48,7 +48,7 @@
       </nav>
 
       <div class="rail-footer">
-        <span class="ver-chip" id="railVersion">v2.0.5</span>
+        <span class="ver-chip" id="railVersion">v2.1.0</span>
       </div>
     </aside>
 
@@ -70,7 +70,7 @@
         </div>
 
         <div class="ctx-right">
-          <span class="mobile-ver" id="mobileVerBadge">v2.0.5</span>
+          <span class="mobile-ver" id="mobileVerBadge">v2.1.0</span>
           <span class="runtime-pill is-idle" id="pillRuntime">待机 · 0% 占用</span>
           <button class="btn btn-ghost btn-sm" id="btnDrawerToggle" title="展开/收起今日动态">
             今日动态 <span class="badge-count" id="recentCountBadge">0</span>
@@ -463,6 +463,7 @@
             <button class="snav-btn" data-section="motion">移动侦测与区域</button>
             <button class="snav-btn" data-section="ai">AI 人形 / 宠物识别</button>
             <button class="snav-btn" data-section="rtsp">USB 转 RTSP 推流</button>
+            <button class="snav-btn" data-section="notify">报警推送</button>
             <button class="snav-btn" data-section="about">关于与规划</button>
           </aside>
 
@@ -974,7 +975,143 @@
               </div>
             </section>
 
-            <!-- Section 6: About & V3 Roadmap -->
+            <!-- Section 6: V3 Active Alert Push (WeCom & Feishu) -->
+            <section class="settings-panel card" id="sec-notify" hidden>
+              <div class="panel-head">
+                <div>
+                  <h2>主动报警推送 (企业微信 / 飞书)</h2>
+                  <p class="muted small">当触发移动侦测或 AI 识别到人形/宠物时，主动通过机器人 Webhook 发送告警通知。</p>
+                </div>
+                <button class="btn btn-primary" id="btnSaveNotify">保存推送设置</button>
+              </div>
+
+              <div class="setting-group">
+                <div class="setting-row">
+                  <div>
+                    <div class="setting-title">开启主动报警推送总开关</div>
+                    <div class="muted small">建议同时开启「后台持续侦测（仅画质分析）」以便关闭网页后仍能接收告警。</div>
+                  </div>
+                  <label class="switch">
+                    <input type="checkbox" id="chkNotifyEnabled" />
+                    <span class="slider"></span>
+                  </label>
+                </div>
+
+                <div class="field-block">
+                  <label class="field-caption">触发推送的事件类型</label>
+                  <div class="check-pills">
+                    <label class="inline-check"><input type="checkbox" id="chkNotifyPerson" /> AI 检测到人形</label>
+                    <label class="inline-check"><input type="checkbox" id="chkNotifyPet" /> AI 检测到宠物</label>
+                    <label class="inline-check"><input type="checkbox" id="chkNotifyMotion" /> 触发移动侦测</label>
+                  </div>
+                </div>
+
+                <div class="grid-2col">
+                  <div class="field-block">
+                    <label for="numNotifyCooldown">同一摄像头推送冷却 (秒)</label>
+                    <input type="number" id="numNotifyCooldown" min="10" max="3600" value="60" />
+                  </div>
+                  <div class="setting-row" style="padding: 8px 0;">
+                    <div>
+                      <div class="setting-title">附带现场抓拍图（企业微信）</div>
+                      <div class="muted small">触发时追加一张最新 JPEG 现场画面</div>
+                    </div>
+                    <label class="switch">
+                      <input type="checkbox" id="chkNotifyAttachImage" />
+                      <span class="slider"></span>
+                    </label>
+                  </div>
+                </div>
+
+                <div class="setting-row">
+                  <div>
+                    <div class="setting-title">启用静默时段（免打扰）</div>
+                    <div class="muted small">静默窗口内只正常录像不发推送，支持跨午夜（例如 23:00 至 07:00）。</div>
+                  </div>
+                  <label class="switch">
+                    <input type="checkbox" id="chkNotifyQuietEnabled" />
+                    <span class="slider"></span>
+                  </label>
+                </div>
+
+                <div class="quiet-hours-row" id="wrapQuietHours" hidden>
+                  <div class="field-block">
+                    <label for="inpQuietStart">静默开始时间</label>
+                    <input type="time" id="inpQuietStart" value="23:00" />
+                  </div>
+                  <div class="field-block">
+                    <label for="inpQuietEnd">静默结束时间</label>
+                    <input type="time" id="inpQuietEnd" value="07:00" />
+                  </div>
+                </div>
+              </div>
+
+              <div class="setting-group">
+                <div class="notify-channel-head">
+                  <div>
+                    <div class="setting-title">企业微信群机器人</div>
+                    <div class="muted small">支持 Markdown 告警消息，并在支持抓拍时追加现场图片（上限 2MB）。</div>
+                  </div>
+                  <div class="status-card-actions">
+                    <button class="btn btn-secondary btn-sm" id="btnTestWecom">发送企业微信测试</button>
+                    <label class="switch">
+                      <input type="checkbox" id="chkWecomEnabled" />
+                      <span class="slider"></span>
+                    </label>
+                  </div>
+                </div>
+                <div class="field-block">
+                  <label for="inpWecomWebhook">企业微信 Webhook 地址</label>
+                  <div class="input-action-row">
+                    <input type="password" id="inpWecomWebhook" autocomplete="off" placeholder="https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=..." />
+                    <button class="btn btn-ghost btn-sm" id="btnToggleWecomVis" type="button">显示</button>
+                  </div>
+                </div>
+              </div>
+
+              <div class="setting-group">
+                <div class="notify-channel-head">
+                  <div>
+                    <div class="setting-title">飞书自定义机器人</div>
+                    <div class="muted small">发送结构化告警交互卡片，并支持可选 HMAC 签名校验。</div>
+                  </div>
+                  <div class="status-card-actions">
+                    <button class="btn btn-secondary btn-sm" id="btnTestFeishu">发送飞书测试</button>
+                    <label class="switch">
+                      <input type="checkbox" id="chkFeishuEnabled" />
+                      <span class="slider"></span>
+                    </label>
+                  </div>
+                </div>
+                <div class="field-block">
+                  <label for="inpFeishuWebhook">飞书 Webhook 地址</label>
+                  <div class="input-action-row">
+                    <input type="password" id="inpFeishuWebhook" autocomplete="off" placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/..." />
+                    <button class="btn btn-ghost btn-sm" id="btnToggleFeishuVis" type="button">显示</button>
+                  </div>
+                </div>
+                <div class="field-block">
+                  <label for="inpFeishuSecret">飞书签名校验密钥（可选，未开启签名校验可留空）</label>
+                  <div class="input-action-row">
+                    <input type="password" id="inpFeishuSecret" autocomplete="off" placeholder="选填：机器人安全设置中的签名密钥" />
+                    <button class="btn btn-ghost btn-sm" id="btnToggleFeishuSecretVis" type="button">显示</button>
+                  </div>
+                </div>
+              </div>
+
+              <div class="setting-group">
+                <div class="row-between">
+                  <div class="row-between" style="gap: 10px;">
+                    <span class="setting-title">最近推送记录</span>
+                    <span class="status-badge" id="notifyStatsBadge">成功 0 · 失败 0</span>
+                  </div>
+                  <button class="btn btn-ghost btn-sm" id="btnRefreshNotify">刷新记录</button>
+                </div>
+                <div class="notify-history-list" id="notifyHistoryList"></div>
+              </div>
+            </section>
+
+            <!-- Section 7: About & Roadmap -->
             <section class="settings-panel card" id="sec-about" hidden>
               <div class="panel-head">
                 <div>
@@ -991,9 +1128,9 @@
               </div>
 
               <div class="roadmap-box">
-                <h3>后续 V3 规划：主动报警推送</h3>
+                <h3>V3 后续路线规划</h3>
                 <p class="muted small">
-                  在移动侦测与 AI 人形/宠物识别稳定运行的基础上，下一阶段将补齐自定义 Webhook、飞书机器人、企业微信及邮件附图告警推送，并支持静默时段与推送冷却策略。
+                  已上线企业微信图文与飞书机器人主动报警推送（含冷却与静默时段控制）；后续将按需扩展自定义 Webhook 模板及邮件附图告警通道。
                 </p>
               </div>
             </section>
@@ -1025,6 +1162,6 @@
   </dialog>
 
   <div class="toast-container" id="toastContainer"></div>
-  <script src="app.js?v=2.0.5"></script>
+  <script src="app.js?v=2.1.0"></script>
 </body>
 </html>

@@ -15,6 +15,7 @@ from typing import Any, Callable
 
 from ai_detector import AiManager
 from gpu_manager import GpuManager
+from notifier import AlertNotifier
 from recorder import MotionDetector, MotionSampler, Mp4Recorder
 from rtsp_manager import RtspManager
 from storage import StorageManager
@@ -80,6 +81,7 @@ class CameraSession:
         storage: StorageManager,
         encoder_resolver: Callable[[], dict[str, Any]],
         ai_manager: AiManager,
+        notifier: AlertNotifier | None = None,
         on_recording_saved: Callable[[dict[str, Any]], None] | None = None,
         fmt: str = "mjpeg",
         width: int = 1280,
@@ -92,6 +94,7 @@ class CameraSession:
         self.storage = storage
         self.encoder_resolver = encoder_resolver
         self.ai_manager = ai_manager
+        self.notifier = notifier
         self.on_recording_saved = on_recording_saved
 
         self.fmt = fmt or "mjpeg"
@@ -688,6 +691,7 @@ class CameraSession:
 
     def _on_ai_result(self, res: dict[str, Any], gen: int) -> None:
         now = time.time()
+        notify_evt: tuple[bytes, str, str, str] | None = None
         with self._lock:
             if gen != self._gen or not self._running or not self.ai_enabled:
                 return
@@ -718,11 +722,30 @@ class CameraSession:
                     self._recorder.add_ai_detections(tags, detections)
                     self._broadcast_event_locked({"type": "state", "data": self.status_dict()})
 
+                if self.notifier is not None:
+                    ev_kind = "ai_person" if "person" in tags else "ai_pet"
+                    names = " / ".join("人形" if t == "person" else "宠物" for t in tags)
+                    max_score = max((float(d.get("score", 0.0)) for d in detections), default=0.0)
+                    conf_text = f"（最高置信度 {int(round(max_score * 100))}%）" if max_score > 0 else ""
+                    notify_evt = (self.latest_frame, self.camera_name, ev_kind, f"识别目标: {names}{conf_text}")
+
             self._broadcast_event_locked({"type": "ai_detections", "data": self._last_ai_result})
+
+        if notify_evt is not None and self.notifier is not None:
+            snap, cam_name, ev_kind, detail = notify_evt
+            self.notifier.dispatch_event(
+                self.storage.get_settings(),
+                device=self.device,
+                camera_name=cam_name,
+                event_kind=ev_kind,
+                detail=detail,
+                jpeg_bytes=snap,
+            )
 
     def _handle_motion_frame(self, gray: bytes, gen: int) -> None:
         now = time.time()
         frame_for_ai: bytes = b""
+        motion_notify: tuple[bytes, str, float] | None = None
         with self._lock:
             if gen != self._gen or not self.motion_enabled:
                 return
@@ -732,6 +755,8 @@ class CameraSession:
                 self._last_motion_ts = now
                 if self.ai_enabled and self.ai_manager.is_ready():
                     frame_for_ai = self.latest_frame
+                if self.notifier is not None:
+                    motion_notify = (self.latest_frame, self.camera_name, float(res.get("changed_ratio", 0.0)))
                 if not self._recorder and not self.manual_recording and now >= self._auto_record_suppress_until:
                     if not (self.ai_enabled and self.ai_filter_mode == "filter_record" and self.ai_manager.is_ready()):
                         loc = self.storage.get_active_record_dir()
@@ -750,6 +775,16 @@ class CameraSession:
             self._check_motion_clip_timers_locked(now)
             self._broadcast_event_locked({"type": "motion", "data": res})
 
+        if motion_notify is not None and self.notifier is not None:
+            snap, cam_name, ratio = motion_notify
+            self.notifier.dispatch_event(
+                self.storage.get_settings(),
+                device=self.device,
+                camera_name=cam_name,
+                event_kind="motion",
+                detail=f"画面变化占比 {ratio}%",
+                jpeg_bytes=snap,
+            )
         if frame_for_ai:
             self._maybe_dispatch_ai(frame_for_ai, gen, now, min_interval=0.85)
 
@@ -834,6 +869,7 @@ class StreamManager:
         self.ffmpeg_bin = ffmpeg_bin
         self.gpu_manager = GpuManager(ffmpeg_bin=self.ffmpeg_bin)
         self.ai_manager = AiManager(data_var=self.storage.data_var)
+        self.notifier = AlertNotifier()
         self.rtsp_manager = RtspManager(
             data_var=self.storage.data_var,
             socket_path=socket_path,
@@ -902,6 +938,7 @@ class StreamManager:
                 storage=self.storage,
                 encoder_resolver=self.active_encoder,
                 ai_manager=self.ai_manager,
+                notifier=self.notifier,
                 on_recording_saved=self._on_recording_saved,
                 fmt=fmt or rec["format"],
                 width=int(width or rec["width"]),

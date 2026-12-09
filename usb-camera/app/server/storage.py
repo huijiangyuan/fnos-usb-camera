@@ -254,6 +254,19 @@ class StorageManager:
             "preferred_width": 1280,
             "preferred_height": 720,
             "preferred_fps": 30,
+            # Active Alert Push V3
+            "notify_enabled": False,
+            "notify_events": ["ai_person", "ai_pet", "motion"],
+            "notify_cooldown_sec": 60,
+            "notify_attach_image": True,
+            "notify_quiet_enabled": False,
+            "notify_quiet_start": "23:00",
+            "notify_quiet_end": "07:00",
+            "notify_wecom_enabled": False,
+            "notify_wecom_webhook": "",
+            "notify_feishu_enabled": False,
+            "notify_feishu_webhook": "",
+            "notify_feishu_secret": "",
         }
 
     def _load_settings(self) -> dict[str, Any]:
@@ -269,6 +282,11 @@ class StorageManager:
         defaults["motion_roi_mask"] = _normalize_roi_mask(defaults.get("motion_roi_mask"))
         defaults["motion_roi_polygons"] = _normalize_roi_polygons(defaults.get("motion_roi_polygons"))
         defaults["motion_roi_invert"] = bool(defaults.get("motion_roi_invert", False))
+        from notifier import normalize_hhmm, normalize_notify_events
+
+        defaults["notify_events"] = normalize_notify_events(defaults.get("notify_events"))
+        defaults["notify_quiet_start"] = normalize_hhmm(defaults.get("notify_quiet_start"), "23:00")
+        defaults["notify_quiet_end"] = normalize_hhmm(defaults.get("notify_quiet_end"), "07:00")
         return defaults
 
     def get_settings(self) -> dict[str, Any]:
@@ -304,6 +322,21 @@ class StorageManager:
                 self._settings["ai_filter_mode"] = "tag_only"
             if not isinstance(self._settings.get("ai_targets"), list):
                 self._settings["ai_targets"] = ["person", "pet"]
+
+            from notifier import normalize_hhmm, normalize_notify_events
+
+            self._settings["notify_enabled"] = bool(self._settings.get("notify_enabled", False))
+            self._settings["notify_events"] = normalize_notify_events(self._settings.get("notify_events"))
+            self._settings["notify_cooldown_sec"] = max(10, min(3600, int(self._settings.get("notify_cooldown_sec", 60))))
+            self._settings["notify_attach_image"] = bool(self._settings.get("notify_attach_image", True))
+            self._settings["notify_quiet_enabled"] = bool(self._settings.get("notify_quiet_enabled", False))
+            self._settings["notify_quiet_start"] = normalize_hhmm(self._settings.get("notify_quiet_start"), "23:00")
+            self._settings["notify_quiet_end"] = normalize_hhmm(self._settings.get("notify_quiet_end"), "07:00")
+            self._settings["notify_wecom_enabled"] = bool(self._settings.get("notify_wecom_enabled", False))
+            self._settings["notify_wecom_webhook"] = str(self._settings.get("notify_wecom_webhook") or "").strip()
+            self._settings["notify_feishu_enabled"] = bool(self._settings.get("notify_feishu_enabled", False))
+            self._settings["notify_feishu_webhook"] = str(self._settings.get("notify_feishu_webhook") or "").strip()
+            self._settings["notify_feishu_secret"] = str(self._settings.get("notify_feishu_secret") or "").strip()
 
             tmp = self.settings_file.with_suffix(".tmp")
             with open(tmp, "w", encoding="utf-8") as fh:

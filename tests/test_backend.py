@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 import ctypes
+import datetime as dt
+import hashlib
+import base64
+import hmac
 import io
 import sys
 import tempfile
@@ -18,6 +22,7 @@ sys.path.insert(0, str(SERVER_DIR))
 import ai_detector  # noqa: E402
 import gpu_manager  # noqa: E402
 import main as srv_main  # noqa: E402
+import notifier  # noqa: E402
 import recorder  # noqa: E402
 import rtsp_manager  # noqa: E402
 import storage  # noqa: E402
@@ -947,6 +952,147 @@ class TestRecordingAndMultiClient(unittest.TestCase):
         self.assertEqual(s2["session_id"], s3["session_id"])
         self.assertLess(s1["state_seq"], s2["state_seq"])
         self.assertLess(s2["state_seq"], s3["state_seq"])
+
+
+class TestAlertNotifier(unittest.TestCase):
+    def test_validate_webhook_urls(self) -> None:
+        self.assertTrue(notifier.validate_wecom_url("https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=TEST_KEY_ONLY")[0])
+        self.assertFalse(notifier.validate_wecom_url("http://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=TEST_KEY_ONLY")[0])
+        self.assertFalse(notifier.validate_wecom_url("https://qyapi.weixin.qq.com/cgi-bin/webhook/send")[0])
+        self.assertFalse(notifier.validate_wecom_url("https://example.com/cgi-bin/webhook/send?key=TEST_KEY_ONLY")[0])
+
+        self.assertTrue(notifier.validate_feishu_url("https://open.feishu.cn/open-apis/bot/v2/hook/TEST_HOOK_ONLY")[0])
+        self.assertTrue(notifier.validate_feishu_url("https://open.larksuite.com/open-apis/bot/v2/hook/TEST_HOOK_ONLY")[0])
+        self.assertFalse(notifier.validate_feishu_url("https://open.feishu.cn/open-apis/bot/v2/hook/")[0])
+        self.assertFalse(notifier.validate_feishu_url("https://evil.example/open-apis/bot/v2/hook/TEST_HOOK_ONLY")[0])
+
+    def test_quiet_hours_same_day_and_cross_midnight(self) -> None:
+        st_off = {"notify_quiet_enabled": False, "notify_quiet_start": "23:00", "notify_quiet_end": "07:00"}
+        self.assertFalse(notifier.is_in_quiet_hours(st_off, now_dt=dt.datetime(2026, 12, 9, 23, 30)))
+
+        st_night = {"notify_quiet_enabled": True, "notify_quiet_start": "23:00", "notify_quiet_end": "07:00"}
+        self.assertTrue(notifier.is_in_quiet_hours(st_night, now_dt=dt.datetime(2026, 12, 9, 23, 0)))
+        self.assertTrue(notifier.is_in_quiet_hours(st_night, now_dt=dt.datetime(2026, 12, 10, 2, 15)))
+        self.assertFalse(notifier.is_in_quiet_hours(st_night, now_dt=dt.datetime(2026, 12, 10, 7, 0)))
+        self.assertFalse(notifier.is_in_quiet_hours(st_night, now_dt=dt.datetime(2026, 12, 9, 14, 0)))
+
+        st_day = {"notify_quiet_enabled": True, "notify_quiet_start": "12:00", "notify_quiet_end": "14:00"}
+        self.assertTrue(notifier.is_in_quiet_hours(st_day, now_dt=dt.datetime(2026, 12, 9, 12, 30)))
+        self.assertFalse(notifier.is_in_quiet_hours(st_day, now_dt=dt.datetime(2026, 12, 9, 14, 0)))
+
+    def test_sign_feishu_matches_official_hmac_sha256(self) -> None:
+        ts = "1700000000"
+        sec = "my_test_secret"
+        expected = base64.b64encode(
+            hmac.new(f"{ts}\n{sec}".encode("utf-8"), digestmod=hashlib.sha256).digest()
+        ).decode("utf-8")
+        self.assertEqual(notifier.sign_feishu(ts, sec), expected)
+
+    def test_send_wecom_markdown_and_image_and_size_limit(self) -> None:
+        calls = []
+
+        def fake_post(url, payload, timeout=10.0):
+            calls.append((url, payload))
+            return True, {"errcode": 0, "errmsg": "ok"}, ""
+
+        jpeg = b"\xff\xd8\xff\xe0MOCKJPEG\xff\xd9"
+        url = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=TEST_KEY_ONLY"
+        with mock.patch.object(notifier, "_post_json", side_effect=fake_post):
+            res = notifier.send_wecom(url, "告警标题", ["- 测试行"], jpeg_bytes=jpeg)
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["image_sent"])
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0][1]["msgtype"], "markdown")
+        self.assertEqual(calls[1][1]["msgtype"], "image")
+        self.assertEqual(calls[1][1]["image"]["md5"], hashlib.md5(jpeg).hexdigest())
+
+        # Skip image > 2MB
+        calls.clear()
+        oversized = b"\xff\xd8" + (b"x" * (notifier.MAX_WECOM_IMAGE_BYTES + 10))
+        with mock.patch.object(notifier, "_post_json", side_effect=fake_post):
+            res2 = notifier.send_wecom(url, "告警标题", ["- 测试行"], jpeg_bytes=oversized)
+        self.assertTrue(res2["ok"])
+        self.assertFalse(res2["image_sent"])
+        self.assertEqual(len(calls), 1)
+
+        # Error message must NOT leak webhook key
+        with mock.patch.object(notifier, "_post_json", return_value=(False, None, "连接 qyapi.weixin.qq.com 失败")):
+            res_err = notifier.send_wecom(url, "告警", ["- x"])
+        self.assertFalse(res_err["ok"])
+        self.assertNotIn("TEST_KEY_ONLY", res_err["message"])
+
+    def test_send_feishu_interactive_card_with_signature(self) -> None:
+        captured = {}
+
+        def fake_post(url, payload, timeout=10.0):
+            captured["url"] = url
+            captured["payload"] = payload
+            return True, {"code": 0, "msg": "success"}, ""
+
+        url = "https://open.feishu.cn/open-apis/bot/v2/hook/TEST_HOOK_ONLY"
+        with (
+            mock.patch.object(notifier, "_post_json", side_effect=fake_post),
+            mock.patch("notifier.time.time", return_value=1700000123.0),
+        ):
+            res = notifier.send_feishu(url, "sec123", "监控告警", ["- 目标: 人形"])
+        self.assertTrue(res["ok"])
+        self.assertEqual(captured["payload"]["msg_type"], "interactive")
+        self.assertEqual(captured["payload"]["timestamp"], "1700000123")
+        self.assertEqual(captured["payload"]["sign"], notifier.sign_feishu("1700000123", "sec123"))
+
+    def test_cooldown_and_motion_to_ai_upgrade(self) -> None:
+        n = notifier.AlertNotifier()
+        st = {
+            "notify_enabled": True,
+            "notify_events": ["ai_person", "ai_pet", "motion"],
+            "notify_cooldown_sec": 60,
+            "notify_quiet_enabled": False,
+            "notify_wecom_enabled": True,
+            "notify_wecom_webhook": "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=TEST_KEY_ONLY",
+        }
+        self.assertTrue(n.should_dispatch(st, "/dev/video0", "motion", now=100.0))
+        # Repeat motion within 60s blocked
+        self.assertFalse(n.should_dispatch(st, "/dev/video0", "motion", now=105.0))
+        # Upgrade motion -> ai_person within 60s allowed ONCE
+        self.assertTrue(n.should_dispatch(st, "/dev/video0", "ai_person", now=106.0))
+        # Subsequent ai_person within cooldown blocked
+        self.assertFalse(n.should_dispatch(st, "/dev/video0", "ai_person", now=120.0))
+        # After cooldown passes, allowed again
+        self.assertTrue(n.should_dispatch(st, "/dev/video0", "ai_person", now=170.0))
+
+    def test_session_on_ai_result_dispatches_notifier(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        st = storage.StorageManager(etc_dir=tmp.name, data_var=tmp.name, share_paths="", accessible_paths="")
+        st.update_settings({"ai_enabled": True, "motion_enabled": False, "notify_enabled": True})
+        n = notifier.AlertNotifier()
+        sess = stream_manager.CameraSession(
+            device="/dev/video0",
+            camera_name="MockCam",
+            ffmpeg_bin="/usr/bin/ffmpeg",
+            storage=st,
+            encoder_resolver=lambda: {"encoder": "libx264", "device": ""},
+            ai_manager=ai_detector.AiManager(data_var=Path(tmp.name)),
+            notifier=n,
+        )
+        sess._running = True
+        sess._gen = 1
+        sess.latest_frame = b"\xff\xd8MOCK\xff\xd9"
+
+        det_res = {"detections": [{"tag": "person", "label": "人形", "score": 0.91, "bbox": [0.1, 0.1, 0.5, 0.8]}], "tags": ["person"], "ms": 12}
+        fake_proc = mock.MagicMock()
+        fake_proc.stdin = mock.MagicMock()
+        fake_proc.poll.return_value = 0
+        with (
+            mock.patch("recorder.subprocess.Popen", return_value=fake_proc),
+            mock.patch.object(n, "dispatch_event", return_value=True) as disp_mock,
+        ):
+            sess._on_ai_result(det_res, 1)
+        if sess._recorder:
+            sess._recorder.stop()
+        disp_mock.assert_called_once()
+        self.assertEqual(disp_mock.call_args.kwargs["event_kind"], "ai_person")
+        self.assertEqual(disp_mock.call_args.kwargs["jpeg_bytes"], b"\xff\xd8MOCK\xff\xd9")
 
 
 if __name__ == "__main__":
