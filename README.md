@@ -1,6 +1,24 @@
 # 飞牛 fnOS 原生应用：USB 摄像头（usb-camera）
 
-基于飞牛 NAS 系统内置 **Python 3.11** 与 **`/usr/bin/ffmpeg`** 开发的零外部依赖原生监控与管理应用（当前版本 **v2.0.0**）。注册为飞牛桌面 `iframe` 应用并通过统一网关（`/app/usb-camera` + `app.sock`）同时兼容局域网与 FN Connect 访问。
+基于飞牛 NAS 系统内置 **Python 3.11** 与 **`/usr/bin/ffmpeg`** 开发的零外部依赖原生监控与管理应用（当前版本 **v2.1.0**）。注册为飞牛桌面 `iframe` 应用并通过统一网关（`/app/usb-camera` + `app.sock`）同时兼容局域网与 FN Connect 访问。
+
+## 界面预览
+
+### 实时监控控制台（桌面端）
+
+![实时监控控制台](docs/img/realtime.png)
+
+### 时间轴回放与二级设置
+
+| 统一时间轴与图库 | 二级系统设置中心 |
+| :---: | :---: |
+| ![统一时间轴与图库](docs/img/timeline.png) | ![二级系统设置](docs/img/setting.png) |
+
+### 移动端（飞牛 App）适配与横屏全屏
+
+<p align="center">
+  <img src="docs/img/app.png" alt="移动端飞牛 App 适配界面" width="320" />
+</p>
 
 ## 核心特性
 
@@ -14,6 +32,7 @@
 - **移动侦测 V2**：基于 `-lowres 3` 2fps 灰度通道极低负载检测（带 3 秒内存预录），支持**自定义多边形 / 矩形框选 ROI 区域**（可切换「警戒区」或「屏蔽区」）与**开关灯全局光照突变抑制**。
 - **按需 AI 人形/宠物识别**：包内**不预置**任何推理库或模型，支持按需安装隔离 `onnxruntime` 运行时，并通过**自定义 URL 下载 / 浏览器上传本地 `.onnx` / NAS 本地路径导入**加载 `YOLOv8n` 模型；支持「仅打标」与「仅目标触发录像」及一键卸载清理。
 - **USB 转 RTSP / WebRTC 推流 (go2rtc)**：按需下载轻量单文件 **go2rtc**（约 6 MB），通过 `exec:` 桥接 `app.sock` 同时输出标准 **RTSP** 与 **WebRTC** 低延迟流，无客户端拉流 0 占用，支持账号密码鉴权与一键卸载。
+- **主动报警推送（V3）**：支持移动侦测与 AI 人形/宠物识别触发后通过**企业微信机器人**（Markdown + 2MB 内现场抓拍附图）和**飞书机器人**（交互式告警卡片 + 可选 HMAC-SHA256 签名）实时推送，内置冷却防抖与跨午夜静默时段。
 
 ## 目录结构
 
@@ -25,7 +44,7 @@
 │   ├── cmd/                    # 生命周期启停与回调脚本
 │   ├── wizard/                 # 安装/升级向导
 │   └── app/
-│       ├── server/             # Python 3.11 HTTP/WebSocket 后端、AI、RTSP、GPU 与存储模块
+│       ├── server/             # Python 3.11 HTTP/WebSocket 后端、AI、RTSP、推送、GPU 与存储模块
 │       ├── www/                # 暗色 NVR 监控台前端 (HTML/CSS/JS)
 │       └── ui/                 # 桌面图标与应用注册配置
 ├── scripts/
@@ -34,6 +53,7 @@
 ├── tests/
 │   └── test_backend.py         # 后端模块单元测试
 ├── docs/
+│   ├── img/                    # README 桌面端与移动端展示截图
 │   └── ROADMAP.md              # 功能演进与 V3 规划
 └── .github/workflows/ci.yml    # GitHub Actions 自动化检查
 ```
