@@ -62,12 +62,25 @@
     roiRectStart: null,
     roiRectEnd: null,
     roiInvertDraft: false,
+    mobileFsActive: false,
+    fsHudVisible: true,
+    fsHudTimer: null,
     aiPollTimer: null,
     rtspPollTimer: null,
     confirmCallback: null,
   };
 
   const $ = (id) => document.getElementById(id);
+
+  function setBtnLabel(btn, text) {
+    if (!btn) return;
+    const span = btn.querySelector(".dock-label");
+    if (span) {
+      span.textContent = text;
+    } else {
+      btn.textContent = text;
+    }
+  }
 
   function toast(msg, kind = "ok") {
     const box = $("toastContainer");
@@ -200,9 +213,9 @@
     try {
       const data = await apiJson("/api/status");
       state.statusPayload = data;
-      $("railVersion").textContent = `v${data.version || "2.0.2"}`;
-      if ($("mobileVerBadge")) $("mobileVerBadge").textContent = `v${data.version || "2.0.2"}`;
-      $("aboutVersion").textContent = `v${data.version || "2.0.2"}`;
+      $("railVersion").textContent = `v${data.version || "2.0.3"}`;
+      if ($("mobileVerBadge")) $("mobileVerBadge").textContent = `v${data.version || "2.0.3"}`;
+      $("aboutVersion").textContent = `v${data.version || "2.0.3"}`;
       $("aboutFfmpeg").textContent = data.ffmpeg_exists ? data.ffmpeg_bin : `缺失: ${data.ffmpeg_bin}`;
       $("aboutEncoder").textContent = data.active_encoder?.gpu_name || data.hw_encoder || "libx264";
       $("aboutUser").textContent = data.user?.username || "admin";
@@ -242,10 +255,14 @@
   function updateLiveDockFromSettings(statusData) {
     const st = statusData?.settings || {};
     const aiReady = Boolean(statusData?.ai?.ready);
-    $("btnQuickMotion").classList.toggle("active", Boolean(st.motion_enabled));
+    const motionOn = Boolean(st.motion_enabled);
+    const aiOn = Boolean(st.ai_enabled) && aiReady;
+    $("btnQuickMotion").classList.toggle("active", motionOn);
+    if ($("btnFsMotion")) $("btnFsMotion").classList.toggle("active", motionOn);
     const btnAi = $("btnQuickAi");
-    btnAi.classList.toggle("active", Boolean(st.ai_enabled) && aiReady);
+    btnAi.classList.toggle("active", aiOn);
     btnAi.title = aiReady ? "快速开关 AI 人形/宠物识别" : "需先在「系统设置 → AI 识别」一键安装引擎";
+    if ($("btnFsAi")) $("btnFsAi").classList.toggle("active", aiOn);
   }
 
   async function scanCameras(force = false) {
@@ -321,6 +338,7 @@
     $("selCamera").value = device;
     const cam = currentCameraObj();
     if (!cam) return;
+    if ($("fsCamName")) $("fsCamName").textContent = cam.name || "USB 摄像头";
 
     const pref = state.statusPayload?.settings || {};
     const rec = cam.recommended || { format: "mjpeg", width: 1280, height: 720, fps: 30 };
@@ -400,7 +418,10 @@
   }
 
   function updateQualityHudText() {
-    $("hudQualityText").textContent = `${(state.selectedFormat || "MJPG").toUpperCase()} · ${state.selectedWidth}×${state.selectedHeight} · ${state.selectedFps}fps`;
+    const text = window.innerWidth <= 768
+      ? `${state.selectedWidth}×${state.selectedHeight} · ${state.selectedFps}fps`
+      : `${(state.selectedFormat || "MJPG").toUpperCase()} · ${state.selectedWidth}×${state.selectedHeight} · ${state.selectedFps}fps`;
+    $("hudQualityText").textContent = text;
   }
 
   // ---- WebSocket Live Stream + Canvas Overlay ----
@@ -627,25 +648,41 @@
     const rec = sess.recording;
     const recBadge = $("hudRecBadge");
     const recBtn = $("btnRecordToggle");
+    const fsRecBadge = $("fsRecBadge");
+    const fsRecBtn = $("btnFsRec");
     const dock = $("hudDock");
 
     if (rec) {
       recBadge.hidden = false;
       recBtn.classList.add("recording");
-      recBtn.textContent = "■ 停止录像";
+      setBtnLabel(recBtn, "停止录像");
+      if (fsRecBadge) fsRecBadge.hidden = false;
+      if (fsRecBtn) {
+        fsRecBtn.classList.add("recording");
+        setBtnLabel(fsRecBtn, "停止");
+      }
       dock.classList.add("pinned");
       if (!state.recTickTimer) {
         state.recTickTimer = setInterval(() => {
           const s = state.sessionState?.recording;
           if (!s) return;
-          $("hudRecTimer").textContent = formatDuration(Date.now() / 1000 - s.start_ts);
+          const durText = formatDuration(Date.now() / 1000 - s.start_ts);
+          $("hudRecTimer").textContent = durText;
+          if ($("fsRecTimer")) $("fsRecTimer").textContent = durText;
         }, 500);
       }
-      $("hudRecTimer").textContent = formatDuration(rec.duration || 0);
+      const initDur = formatDuration(rec.duration || 0);
+      $("hudRecTimer").textContent = initDur;
+      if ($("fsRecTimer")) $("fsRecTimer").textContent = initDur;
     } else {
       recBadge.hidden = true;
       recBtn.classList.remove("recording");
-      recBtn.textContent = "● 录像";
+      setBtnLabel(recBtn, "录像");
+      if (fsRecBadge) fsRecBadge.hidden = true;
+      if (fsRecBtn) {
+        fsRecBtn.classList.remove("recording");
+        setBtnLabel(fsRecBtn, "录像");
+      }
       dock.classList.remove("pinned");
       if (state.recTickTimer) {
         clearInterval(state.recTickTimer);
@@ -658,19 +695,31 @@
 
   function syncAlertBadge(motionData, aiData) {
     const badge = $("hudAlertBadge");
+    const fsBadge = $("fsAlertBadge");
     const aiTags = aiData?.tags || [];
     if (aiTags.length > 0) {
       const names = aiTags.map((t) => (t === "person" ? "人形" : "宠物")).join(" / ");
-      badge.textContent = `AI 识别: ${names}`;
+      const msg = `AI 识别: ${names}`;
+      badge.textContent = msg;
       badge.hidden = false;
+      if (fsBadge) {
+        fsBadge.textContent = msg;
+        fsBadge.hidden = false;
+      }
       return;
     }
     if (motionData?.triggered) {
-      badge.textContent = `移动侦测 (${motionData.changed_ratio}%)`;
+      const msg = `移动侦测 (${motionData.changed_ratio}%)`;
+      badge.textContent = msg;
       badge.hidden = false;
+      if (fsBadge) {
+        fsBadge.textContent = msg;
+        fsBadge.hidden = false;
+      }
       return;
     }
     badge.hidden = true;
+    if (fsBadge) fsBadge.hidden = true;
   }
 
   // ---- Live Actions ----
@@ -816,7 +865,9 @@
   function setPaused(paused) {
     state.paused = paused;
     $("pausedMask").hidden = !paused;
-    $("btnTogglePreview").textContent = paused ? "恢复" : "待机";
+    const toggleBtn = $("btnTogglePreview");
+    setBtnLabel(toggleBtn, paused ? "恢复" : "待机");
+    toggleBtn.classList.toggle("active", paused);
     if (paused) {
       disconnectWs();
       setTimeout(() => loadStatus(false), 2800);
@@ -825,13 +876,98 @@
     }
   }
 
-  function toggleFullscreen() {
-    const target = $("stageContainer");
-    if (!document.fullscreenElement) {
-      target.requestFullscreen?.().catch(() => {});
-    } else {
-      document.exitFullscreen?.().catch(() => {});
+  function isCompactViewport() {
+    return window.innerWidth <= 900 || window.innerHeight <= 520;
+  }
+
+  function syncMobileFsGeometry() {
+    const stage = $("stageContainer");
+    if (!stage) return;
+    if (!state.mobileFsActive) {
+      stage.classList.remove("mobile-fs-rotated");
+      stage.style.removeProperty("--fs-vw");
+      stage.style.removeProperty("--fs-vh");
+      return;
     }
+    const vw = window.innerWidth || document.documentElement.clientWidth || 390;
+    const vh = window.innerHeight || document.documentElement.clientHeight || 844;
+    stage.style.setProperty("--fs-vw", `${vw}px`);
+    stage.style.setProperty("--fs-vh", `${vh}px`);
+    stage.classList.toggle("mobile-fs-rotated", vh > vw);
+  }
+
+  function showMobileFsHud(autoHide = true) {
+    const hud = $("mobileFsHud");
+    if (!hud) return;
+    state.fsHudVisible = true;
+    hud.classList.remove("hud-faded");
+    if (state.fsHudTimer) {
+      clearTimeout(state.fsHudTimer);
+      state.fsHudTimer = null;
+    }
+    if (autoHide && state.mobileFsActive) {
+      state.fsHudTimer = setTimeout(() => {
+        state.fsHudVisible = false;
+        hud.classList.add("hud-faded");
+      }, 4000);
+    }
+  }
+
+  function enterMobileLandscapeFs() {
+    const stage = $("stageContainer");
+    if (!stage) return;
+    state.mobileFsActive = true;
+    stage.classList.add("mobile-fs-active");
+    document.body.classList.add("mobile-fs-lock");
+    syncMobileFsGeometry();
+    const hud = $("mobileFsHud");
+    if (hud) hud.hidden = false;
+    const cam = currentCameraObj();
+    if (cam && $("fsCamName")) $("fsCamName").textContent = cam.name || "USB 摄像头";
+    try {
+      screen.orientation?.lock?.("landscape")?.catch?.(() => {});
+    } catch (_e) {}
+    showMobileFsHud(true);
+  }
+
+  function exitMobileLandscapeFs() {
+    const stage = $("stageContainer");
+    state.mobileFsActive = false;
+    if (state.fsHudTimer) {
+      clearTimeout(state.fsHudTimer);
+      state.fsHudTimer = null;
+    }
+    if (stage) {
+      stage.classList.remove("mobile-fs-active", "mobile-fs-rotated");
+      stage.style.removeProperty("--fs-vw");
+      stage.style.removeProperty("--fs-vh");
+    }
+    document.body.classList.remove("mobile-fs-lock");
+    const hud = $("mobileFsHud");
+    if (hud) {
+      hud.hidden = true;
+      hud.classList.remove("hud-faded");
+    }
+    try {
+      screen.orientation?.unlock?.();
+    } catch (_e) {}
+  }
+
+  function toggleFullscreen() {
+    if (state.mobileFsActive) {
+      exitMobileLandscapeFs();
+      return;
+    }
+    if (document.fullscreenElement) {
+      document.exitFullscreen?.().catch(() => {});
+      return;
+    }
+    if (isCompactViewport()) {
+      enterMobileLandscapeFs();
+      return;
+    }
+    const target = $("stageContainer");
+    target.requestFullscreen?.().catch(() => enterMobileLandscapeFs());
   }
 
   // ---- Recent Events Drawer ----
@@ -1696,6 +1832,52 @@
     $("btnTogglePreview").addEventListener("click", () => setPaused(!state.paused));
     $("btnResumePreview").addEventListener("click", () => setPaused(false));
     $("btnFullscreen").addEventListener("click", toggleFullscreen);
+    if ($("btnVideoFs")) $("btnVideoFs").addEventListener("click", toggleFullscreen);
+    if ($("btnExitMobileFs")) $("btnExitMobileFs").addEventListener("click", exitMobileLandscapeFs);
+    if ($("btnFsSnap")) {
+      $("btnFsSnap").addEventListener("click", () => {
+        showMobileFsHud(true);
+        takeSnapshotSave();
+      });
+    }
+    if ($("btnFsRec")) {
+      $("btnFsRec").addEventListener("click", () => {
+        showMobileFsHud(true);
+        toggleManualRecord();
+      });
+    }
+    if ($("btnFsMotion")) {
+      $("btnFsMotion").addEventListener("click", () => {
+        showMobileFsHud(true);
+        quickToggleMotion();
+      });
+    }
+    if ($("btnFsAi")) {
+      $("btnFsAi").addEventListener("click", () => {
+        showMobileFsHud(true);
+        quickToggleAi();
+      });
+    }
+    $("liveViewport").addEventListener("click", (e) => {
+      if (!state.mobileFsActive) return;
+      if (e.target.closest(".mobile-fs-top") || e.target.closest(".mobile-fs-bottom")) return;
+      if (state.fsHudVisible) {
+        state.fsHudVisible = false;
+        $("mobileFsHud").classList.add("hud-faded");
+        clearTimeout(state.fsHudTimer);
+      } else {
+        showMobileFsHud(true);
+      }
+    });
+    const onViewportResize = () => {
+      updateQualityHudText();
+      if (state.mobileFsActive) syncMobileFsGeometry();
+    };
+    window.addEventListener("resize", onViewportResize);
+    window.addEventListener("orientationchange", onViewportResize);
+    window.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && state.mobileFsActive) exitMobileLandscapeFs();
+    });
 
     // Recent Drawer
     $("btnDrawerToggle").addEventListener("click", () => {

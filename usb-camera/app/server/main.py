@@ -30,7 +30,7 @@ from storage import StorageManager, resolve_safe_child, test_custom_path
 from stream_manager import StreamManager
 
 WS_MAGIC_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
-APP_VERSION = "2.0.2"
+APP_VERSION = "2.0.3"
 
 MIME_OVERRIDES = {
     ".html": "text/html; charset=utf-8",
