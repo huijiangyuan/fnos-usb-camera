@@ -55,7 +55,9 @@
 ├── docs/
 │   ├── img/                    # README 桌面端与移动端展示截图
 │   └── ROADMAP.md              # 功能演进与 V3 规划
-└── .github/workflows/ci.yml    # GitHub Actions 自动化检查
+└── .github/workflows/
+    ├── ci.yml                  # GitHub Actions 自动化检查（PR / 推送）
+    └── release.yml             # GitHub Actions 自动打包 .fpk 并发布 Release
 ```
 
 ## 快速开始
@@ -90,6 +92,20 @@ python3 -m unittest discover -s tests -v
 node --check usb-camera/app/www/app.js
 bash -n scripts/deploy_nas.sh
 ```
+
+## 自动构建与发布（GitHub Actions）
+
+- **推送到 `main`**：自动运行全部检查，并用官方 `fnpack`（固定版本，`--nosign` 无签名）打包 `.fpk`，产物在该次 Actions 运行的 Artifacts 中下载（保留 90 天）。
+- **发布新版本**：先把 `usb-camera/manifest` 中的 `version` 改为新版本号并推送，再打同名标签，例如版本 `2.1.0` 对应标签 `v2.1.0`：
+
+```bash
+git tag v2.1.0
+git push origin v2.1.0
+```
+
+标签与 manifest 版本不一致时构建会直接失败。成功后自动创建 GitHub Release，附带 `usb-camera-v<版本>.fpk` 与其 `.sha256` 校验文件。
+
+> 无签名包仅供手动安装测试，不能提交飞牛官方商店上架；开发者签名证书就绪后，再切换为签名打包。
 
 ## 开源协议
 
