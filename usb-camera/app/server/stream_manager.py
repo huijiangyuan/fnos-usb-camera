@@ -540,7 +540,8 @@ class CameraSession:
     def _on_frame(self, frame: bytes, gen: int) -> None:
         now = time.time()
         sampler: MotionSampler | None = None
-        should_ai_overlay = False
+        should_dispatch_ai = False
+        ai_min_interval = 0.85
         with self._lock:
             if gen != self._gen:
                 return
@@ -568,19 +569,24 @@ class CameraSession:
             if self._viewers:
                 self._broadcast_frame_locked(frame)
             sampler = self._motion_sampler
-            should_ai_overlay = (
-                self.ai_enabled
-                and not self.motion_enabled
-                and bool(self._viewers)
-                and self.ai_overlay_enabled
-                and self.ai_manager.is_ready()
-            )
+            if self.ai_enabled and self.ai_manager.is_ready():
+                if self._recorder is not None and self._recorder.trigger in ("motion", "ai"):
+                    # Keep-alive polling while auto-recording so stationary targets remain tracked
+                    should_dispatch_ai = True
+                    ai_min_interval = 1.2
+                elif not self.motion_enabled:
+                    if bool(self._viewers) or self.motion_background_armed:
+                        should_dispatch_ai = True
+                        ai_min_interval = 1.0 if self._viewers else 1.5
+                elif bool(self._viewers) and self.ai_overlay_enabled and (now - self._last_ai_hit_ts) < 5.0:
+                    should_dispatch_ai = True
+                    ai_min_interval = 1.0
             self._frame_cond.notify_all()
 
         if sampler is not None:
             sampler.submit_frame(frame)
-        if should_ai_overlay:
-            self._maybe_dispatch_ai(frame, gen, now)
+        if should_dispatch_ai:
+            self._maybe_dispatch_ai(frame, gen, now, min_interval=ai_min_interval)
 
     def _read_stderr_loop(self, proc: subprocess.Popen[bytes], gen: int) -> None:
         stderr = proc.stderr
@@ -596,13 +602,13 @@ class CameraSession:
         except Exception:
             pass
 
-    def _maybe_dispatch_ai(self, jpeg_bytes: bytes, gen: int, now: float) -> None:
+    def _maybe_dispatch_ai(self, jpeg_bytes: bytes, gen: int, now: float, min_interval: float = 0.85) -> None:
         with self._lock:
             if (
                 not self.ai_enabled
                 or not jpeg_bytes
                 or self._ai_inflight
-                or (now - self._last_ai_dispatch_ts) < 0.85
+                or (now - self._last_ai_dispatch_ts) < min_interval
                 or not self.ai_manager.is_ready()
             ):
                 return
@@ -638,7 +644,7 @@ class CameraSession:
                 self._last_ai_hit_ts = now
                 if self._recorder:
                     self._recorder.add_ai_detections(tags, detections)
-                elif not self.manual_recording and self.ai_filter_mode == "filter_record":
+                elif not self.manual_recording and (self.ai_filter_mode == "filter_record" or not self.motion_enabled):
                     loc = self.storage.get_active_record_dir()
                     self._recorder = Mp4Recorder(
                         ffmpeg_bin=self.ffmpeg_bin,
@@ -681,22 +687,24 @@ class CameraSession:
                             encoder_cfg=self.encoder_resolver(),
                         )
                         self._broadcast_event_locked({"type": "state", "data": self.status_dict()})
-            elif self.ai_enabled and self._viewers and self.ai_overlay_enabled and self.ai_manager.is_ready():
-                # Keep overlay fresh for viewers if already hit recently
-                if (now - self._last_ai_hit_ts) < 3.0:
-                    frame_for_ai = self.latest_frame
 
             self._check_motion_clip_timers_locked(now)
             self._broadcast_event_locked({"type": "motion", "data": res})
 
         if frame_for_ai:
-            self._maybe_dispatch_ai(frame_for_ai, gen, now)
+            self._maybe_dispatch_ai(frame_for_ai, gen, now, min_interval=0.85)
 
     def _check_motion_clip_timers_locked(self, now: float) -> None:
         rec = self._recorder
         if not rec or rec.trigger not in ("motion", "ai"):
             return
-        last_activity = self._last_ai_hit_ts if rec.trigger == "ai" else self._last_motion_ts
+        if rec.trigger == "ai":
+            last_activity = self._last_ai_hit_ts
+        elif self.ai_enabled and self._last_ai_hit_ts >= rec.start_ts:
+            last_activity = max(self._last_motion_ts, self._last_ai_hit_ts)
+        else:
+            last_activity = self._last_motion_ts
+
         if (now - last_activity) >= self.motion_cooldown_sec:
             finished = self._stop_recorder_locked()
             self._broadcast_event_locked({"type": "state", "data": self.status_dict()})
@@ -716,6 +724,11 @@ class CameraSession:
                 storage=self.storage,
                 encoder_cfg=self.encoder_resolver(),
             )
+            if self.ai_enabled and (now - self._last_ai_hit_ts) <= self.motion_cooldown_sec and self._last_ai_result.get("tags"):
+                self._recorder.add_ai_detections(
+                    list(self._last_ai_result["tags"]),
+                    list(self._last_ai_result.get("detections") or []),
+                )
             self._broadcast_event_locked({"type": "state", "data": self.status_dict()})
             if finished:
                 self._broadcast_event_locked({"type": "record_saved", "data": finished})

@@ -574,5 +574,180 @@ class TestOptimizationLogic(unittest.TestCase):
         self.assertEqual(captured, [f1, f2, f3])
 
 
+class TestAiContinuousRecording(unittest.TestCase):
+    def _make_session(self, tmp_dir: Path, **setting_overrides):
+        st = storage.StorageManager(
+            etc_dir=str(tmp_dir),
+            data_var=str(tmp_dir),
+            share_paths="",
+            accessible_paths="",
+        )
+        st.update_settings(setting_overrides)
+        ai_mgr = ai_detector.AiManager(data_var=tmp_dir)
+        sess = stream_manager.CameraSession(
+            device="/dev/video0",
+            camera_name="MockCam",
+            ffmpeg_bin="/usr/bin/ffmpeg",
+            storage=st,
+            encoder_resolver=lambda: {"encoder": "libx264", "device": ""},
+            ai_manager=ai_mgr,
+        )
+        sess._running = True
+        sess._gen = 1
+        return sess, ai_mgr
+
+    def _fake_popen(self):
+        fake_proc = mock.MagicMock()
+        fake_proc.stdin = mock.MagicMock()
+        fake_proc.poll.return_value = 0
+        return fake_proc
+
+    def test_filter_record_keeps_recording_while_person_stays_stationary_headless(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        sess, ai_mgr = self._make_session(
+            Path(tmp.name),
+            motion_enabled=True,
+            ai_enabled=True,
+            ai_filter_mode="filter_record",
+            motion_cooldown_sec=10,
+            motion_max_clip_sec=120,
+        )
+        det_res = {"detections": [{"tag": "person", "label": "人形", "score": 0.9, "bbox": [0.1, 0.1, 0.5, 0.9]}], "tags": ["person"], "ms": 20}
+        empty_res = {"detections": [], "tags": [], "ms": 18}
+
+        with (
+            mock.patch.object(ai_mgr, "is_ready", return_value=True),
+            mock.patch("recorder.subprocess.Popen", return_value=self._fake_popen()),
+            mock.patch("stream_manager.time.time", return_value=100.0),
+        ):
+            # Initial AI detection starts trigger="ai" recorder
+            sess._on_ai_result(det_res, 1)
+            self.assertIsNotNone(sess._recorder)
+            self.assertEqual(sess._recorder.trigger, "ai")
+            sess._recorder.start_ts = 100.0
+
+        # Headless keep-alive polling as person sits still (no motion, 0 viewers)
+        for t in (106.0, 112.0, 118.0):
+            with (
+                mock.patch.object(ai_mgr, "is_ready", return_value=True),
+                mock.patch("stream_manager.time.time", return_value=t),
+                mock.patch.object(sess, "_maybe_dispatch_ai") as disp_mock,
+            ):
+                sess._on_frame(b"\xff\xd8f\xff\xd9", 1)
+                disp_mock.assert_called_once()
+                self.assertEqual(disp_mock.call_args.kwargs.get("min_interval"), 1.2)
+                sess._on_ai_result(det_res, 1)
+            self.assertIsNotNone(sess._recorder, f"Recorder unexpectedly stopped at t={t}")
+
+        # Person leaves at t=120 -> empty detections should NOT refresh _last_ai_hit_ts
+        with (
+            mock.patch.object(ai_mgr, "is_ready", return_value=True),
+            mock.patch("stream_manager.time.time", return_value=120.0),
+        ):
+            sess._on_ai_result(empty_res, 1)
+            self.assertEqual(sess._last_ai_hit_ts, 118.0)
+
+        # At t=129 (11s after last hit t=118 > 10s cooldown), recorder stops cleanly
+        with sess._lock:
+            sess._check_motion_clip_timers_locked(129.0)
+        self.assertIsNone(sess._recorder)
+
+    def test_tag_only_motion_clip_extended_by_ai_presence(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        sess, ai_mgr = self._make_session(
+            Path(tmp.name),
+            motion_enabled=True,
+            ai_enabled=True,
+            ai_filter_mode="tag_only",
+            motion_cooldown_sec=10,
+            motion_max_clip_sec=120,
+        )
+        det_res = {"detections": [{"tag": "person", "label": "人形", "score": 0.88, "bbox": [0.2, 0.2, 0.6, 0.8]}], "tags": ["person"], "ms": 20}
+
+        with (
+            mock.patch.object(ai_mgr, "is_ready", return_value=True),
+            mock.patch("recorder.subprocess.Popen", return_value=self._fake_popen()),
+        ):
+            loc = sess.storage.get_active_record_dir()
+            sess._recorder = recorder.Mp4Recorder(
+                ffmpeg_bin="/usr/bin/ffmpeg",
+                device="/dev/video0",
+                camera_name="MockCam",
+                trigger="motion",
+                loc=loc,
+                storage=sess.storage,
+                encoder_cfg={"encoder": "libx264", "device": ""},
+            )
+            sess._recorder.start_ts = 100.0
+            sess._last_motion_ts = 100.0
+
+            with mock.patch("stream_manager.time.time", return_value=101.0):
+                sess._on_ai_result(det_res, 1)
+            with mock.patch("stream_manager.time.time", return_value=108.0):
+                sess._on_ai_result(det_res, 1)
+
+            # At t=112 (12s after last motion, 4s after last AI hit) clip must STILL run
+            with sess._lock:
+                sess._check_motion_clip_timers_locked(112.0)
+            self.assertIsNotNone(sess._recorder)
+
+            # At t=119 (11s after last AI hit t=108) clip stops
+            with sess._lock:
+                sess._check_motion_clip_timers_locked(119.0)
+            self.assertIsNone(sess._recorder)
+
+    def test_no_idle_ai_dispatch_when_empty_and_not_recording(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        sess, ai_mgr = self._make_session(
+            Path(tmp.name),
+            motion_enabled=True,
+            ai_enabled=True,
+        )
+        with (
+            mock.patch.object(ai_mgr, "is_ready", return_value=True),
+            mock.patch.object(sess, "_maybe_dispatch_ai") as disp_mock,
+        ):
+            sess._on_frame(b"\xff\xd8f\xff\xd9", 1)
+            disp_mock.assert_not_called()
+
+    def test_rollover_preserves_active_ai_tags(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        sess, _ai_mgr = self._make_session(
+            Path(tmp.name),
+            motion_enabled=True,
+            ai_enabled=True,
+            motion_cooldown_sec=10,
+            motion_max_clip_sec=30,
+        )
+        with mock.patch("recorder.subprocess.Popen", return_value=self._fake_popen()):
+            loc = sess.storage.get_active_record_dir()
+            rec = recorder.Mp4Recorder(
+                ffmpeg_bin="/usr/bin/ffmpeg",
+                device="/dev/video0",
+                camera_name="MockCam",
+                trigger="ai",
+                loc=loc,
+                storage=sess.storage,
+                encoder_cfg={"encoder": "libx264", "device": ""},
+            )
+            rec.start_ts = 100.0
+            rec.add_ai_detections(["person"], [{"tag": "person", "label": "人形", "score": 0.92}])
+            sess._recorder = rec
+            sess._last_ai_hit_ts = 128.0
+            sess._last_ai_result = {"tags": ["person"], "detections": [{"tag": "person", "score": 0.92}], "ms": 20}
+
+            with sess._lock:
+                sess._check_motion_clip_timers_locked(131.0)
+
+            self.assertIsNotNone(sess._recorder)
+            self.assertIsNot(sess._recorder, rec)
+            self.assertIn("person", sess._recorder._ai_tags)
+            sess._recorder.stop()
+
+
 if __name__ == "__main__":
     unittest.main()
