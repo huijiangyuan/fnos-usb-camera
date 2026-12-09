@@ -30,7 +30,7 @@ from storage import StorageManager, resolve_safe_child, test_custom_path
 from stream_manager import StreamManager
 
 WS_MAGIC_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
-APP_VERSION = "2.0.3"
+APP_VERSION = "2.0.4"
 
 MIME_OVERRIDES = {
     ".html": "text/html; charset=utf-8",
@@ -468,7 +468,11 @@ class CameraHTTPHandler(BaseHTTPRequestHandler):
                 except Exception as exc:
                     self._send_error_json(400, str(exc))
                     return
-            state = sess.switch_profile(fmt, width, height, fps)
+            try:
+                state = sess.switch_profile(fmt, width, height, fps)
+            except RuntimeError as exc:
+                self._send_error_json(409, str(exc))
+                return
             self._send_json({"ok": True, "session": state})
             return
 
@@ -508,10 +512,10 @@ class CameraHTTPHandler(BaseHTTPRequestHandler):
             device = str(body.get("device") or "")
             sess = self.ctx.streams.get_session(device)
             if not sess:
-                self._send_json({"ok": True, "saved": None, "session": None})
+                self._send_json({"ok": True, "stopped": False, "finalizing": False, "saved": None, "session": None})
                 return
-            saved = sess.stop_manual_recording()
-            self._send_json({"ok": True, "saved": saved, "session": sess.status_dict()})
+            res = sess.stop_manual_recording(stop_any=bool(body.get("stop_any", True)))
+            self._send_json({"ok": True, "saved": None, **res})
             return
 
         if path == "/api/settings" or path == "/api/motion/config":
@@ -537,8 +541,11 @@ class CameraHTTPHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/storage/prune":
+            active: set[str] = set()
             with self.ctx.streams._lock:
-                active = {fn for fn in (s.active_recording_filename() for s in self.ctx.streams._sessions.values()) if fn}
+                sessions = list(self.ctx.streams._sessions.values())
+            for s in sessions:
+                active.update(s.active_recording_filenames())
             res = self.ctx.storage.enforce_quota(active_filenames=active, force=True)
             self._send_json({"ok": True, **res, "quota_stats": self.ctx.storage.get_quota_stats()})
             return

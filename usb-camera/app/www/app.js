@@ -65,6 +65,7 @@
     mobileFsActive: false,
     fsHudVisible: true,
     fsHudTimer: null,
+    recordPending: false,
     aiPollTimer: null,
     rtspPollTimer: null,
     confirmCallback: null,
@@ -80,6 +81,18 @@
     } else {
       btn.textContent = text;
     }
+  }
+
+  function setRecordBusy(busy, label = "") {
+    state.recordPending = busy;
+    [$("btnRecordToggle"), $("btnFsRec")].forEach((btn) => {
+      if (!btn) return;
+      btn.classList.toggle("is-busy", busy);
+      btn.disabled = busy;
+      if (busy && label) {
+        setBtnLabel(btn, label);
+      }
+    });
   }
 
   function toast(msg, kind = "ok") {
@@ -213,9 +226,9 @@
     try {
       const data = await apiJson("/api/status");
       state.statusPayload = data;
-      $("railVersion").textContent = `v${data.version || "2.0.3"}`;
-      if ($("mobileVerBadge")) $("mobileVerBadge").textContent = `v${data.version || "2.0.3"}`;
-      $("aboutVersion").textContent = `v${data.version || "2.0.3"}`;
+      $("railVersion").textContent = `v${data.version || "2.0.4"}`;
+      if ($("mobileVerBadge")) $("mobileVerBadge").textContent = `v${data.version || "2.0.4"}`;
+      $("aboutVersion").textContent = `v${data.version || "2.0.4"}`;
       $("aboutFfmpeg").textContent = data.ffmpeg_exists ? data.ffmpeg_bin : `缺失: ${data.ffmpeg_bin}`;
       $("aboutEncoder").textContent = data.active_encoder?.gpu_name || data.hw_encoder || "libx264";
       $("aboutUser").textContent = data.user?.username || "admin";
@@ -638,6 +651,40 @@
 
   function syncHudFromSession(sess) {
     if (!sess) return;
+    if (
+      sess.running &&
+      sess.width &&
+      sess.height &&
+      sess.fps &&
+      (sess.format !== state.selectedFormat ||
+        Number(sess.width) !== Number(state.selectedWidth) ||
+        Number(sess.height) !== Number(state.selectedHeight) ||
+        Number(sess.fps) !== Number(state.selectedFps))
+    ) {
+      state.selectedFormat = sess.format || state.selectedFormat;
+      state.selectedWidth = Number(sess.width);
+      state.selectedHeight = Number(sess.height);
+      state.selectedFps = Number(sess.fps);
+      const cam = currentCameraObj();
+      if (cam) {
+        populateProfileSelectors(cam);
+      }
+      updateQualityHudText();
+    }
+
+    if (typeof sess.motion_enabled === "boolean") {
+      if (state.statusPayload?.settings) state.statusPayload.settings.motion_enabled = sess.motion_enabled;
+      $("btnQuickMotion").classList.toggle("active", sess.motion_enabled);
+      if ($("btnFsMotion")) $("btnFsMotion").classList.toggle("active", sess.motion_enabled);
+    }
+    if (typeof sess.ai_enabled === "boolean") {
+      if (state.statusPayload?.settings) state.statusPayload.settings.ai_enabled = sess.ai_enabled;
+      const aiReady = state.statusPayload ? Boolean(state.statusPayload?.ai?.ready) : true;
+      const aiOn = sess.ai_enabled && aiReady;
+      $("btnQuickAi").classList.toggle("active", aiOn);
+      if ($("btnFsAi")) $("btnFsAi").classList.toggle("active", aiOn);
+    }
+
     if (state.statusPayload) {
       updateRuntimePill({
         ...state.statusPayload,
@@ -653,13 +700,18 @@
     const dock = $("hudDock");
 
     if (rec) {
+      const recTag = rec.trigger === "ai" ? "AI REC" : rec.trigger === "motion" ? "侦测 REC" : "REC";
+      if ($("hudRecTag")) $("hudRecTag").textContent = recTag;
+      if ($("fsRecTag")) $("fsRecTag").textContent = recTag;
       recBadge.hidden = false;
-      recBtn.classList.add("recording");
-      setBtnLabel(recBtn, "停止录像");
       if (fsRecBadge) fsRecBadge.hidden = false;
-      if (fsRecBtn) {
-        fsRecBtn.classList.add("recording");
-        setBtnLabel(fsRecBtn, "停止");
+      if (!state.recordPending) {
+        recBtn.classList.add("recording");
+        setBtnLabel(recBtn, "停止录像");
+        if (fsRecBtn) {
+          fsRecBtn.classList.add("recording");
+          setBtnLabel(fsRecBtn, "停止");
+        }
       }
       dock.classList.add("pinned");
       if (!state.recTickTimer) {
@@ -671,17 +723,19 @@
           if ($("fsRecTimer")) $("fsRecTimer").textContent = durText;
         }, 500);
       }
-      const initDur = formatDuration(rec.duration || 0);
+      const initDur = formatDuration(rec.elapsed_sec ?? rec.duration ?? 0);
       $("hudRecTimer").textContent = initDur;
       if ($("fsRecTimer")) $("fsRecTimer").textContent = initDur;
     } else {
       recBadge.hidden = true;
-      recBtn.classList.remove("recording");
-      setBtnLabel(recBtn, "录像");
       if (fsRecBadge) fsRecBadge.hidden = true;
-      if (fsRecBtn) {
-        fsRecBtn.classList.remove("recording");
-        setBtnLabel(fsRecBtn, "录像");
+      if (!state.recordPending) {
+        recBtn.classList.remove("recording");
+        setBtnLabel(recBtn, "录像");
+        if (fsRecBtn) {
+          fsRecBtn.classList.remove("recording");
+          setBtnLabel(fsRecBtn, "录像");
+        }
       }
       dock.classList.remove("pinned");
       if (state.recTickTimer) {
@@ -725,24 +779,36 @@
   // ---- Live Actions ----
   async function applyProfileChange() {
     if (!state.selectedDevice) return;
-    state.selectedFormat = $("selFormat").value;
-    const [w, h] = ($("selResolution").value || "1280x720").split("x").map(Number);
-    state.selectedWidth = w;
-    state.selectedHeight = h;
-    state.selectedFps = Number($("selFps").value || 30);
-    updateQualityHudText();
+    const prevFmt = state.selectedFormat;
+    const prevW = state.selectedWidth;
+    const prevH = state.selectedHeight;
+    const prevFps = state.selectedFps;
+
+    const nextFmt = $("selFormat").value;
+    const [nextW, nextH] = ($("selResolution").value || "1280x720").split("x").map(Number);
+    const nextFps = Number($("selFps").value || 30);
 
     try {
-      await apiJson("/api/camera/switch-profile", {
+      const res = await apiJson("/api/camera/switch-profile", {
         method: "POST",
         body: JSON.stringify({
           device: state.selectedDevice,
-          format: state.selectedFormat,
-          width: state.selectedWidth,
-          height: state.selectedHeight,
-          fps: state.selectedFps,
+          format: nextFmt,
+          width: nextW,
+          height: nextH,
+          fps: nextFps,
         }),
       });
+      state.selectedFormat = nextFmt;
+      state.selectedWidth = nextW;
+      state.selectedHeight = nextH;
+      state.selectedFps = nextFps;
+      if (res.session) {
+        state.sessionState = res.session;
+        syncHudFromSession(res.session);
+      }
+      updateQualityHudText();
+
       await apiJson("/api/settings", {
         method: "POST",
         body: JSON.stringify({
@@ -755,9 +821,18 @@
       });
       const popEl = $("popoverQuality");
       if (popEl) popEl.hidden = true;
-      connectWs();
+      if (!state.ws || state.ws.readyState !== WebSocket.OPEN) {
+        connectWs();
+      }
       toast(`已切换规格: ${state.selectedWidth}×${state.selectedHeight} @ ${state.selectedFps}fps`);
     } catch (err) {
+      state.selectedFormat = prevFmt;
+      state.selectedWidth = prevW;
+      state.selectedHeight = prevH;
+      state.selectedFps = prevFps;
+      const cam = currentCameraObj();
+      if (cam) populateProfileSelectors(cam);
+      updateQualityHudText();
       toast(`切换规格失败: ${err.message}`, "err");
     }
   }
@@ -803,18 +878,29 @@
   }
 
   async function toggleManualRecord() {
-    if (!state.selectedDevice) return;
-    const isManualRec = Boolean(state.sessionState?.manual_recording);
+    if (!state.selectedDevice || state.recordPending) return;
+    const isRecording = Boolean(state.sessionState?.recording || state.sessionState?.manual_recording);
+    setRecordBusy(true, isRecording ? "停止中..." : "启动中...");
     try {
-      if (isManualRec) {
+      if (isRecording) {
         const res = await apiJson("/api/record/stop", {
           method: "POST",
-          body: JSON.stringify({ device: state.selectedDevice }),
+          body: JSON.stringify({ device: state.selectedDevice, stop_any: true }),
         });
-        toast(`录像已保存: ${res.saved?.filename || "完成"}`);
-        loadRecentEvents();
+        if (res.session) {
+          state.sessionState = res.session;
+          syncHudFromSession(res.session);
+        }
+        if (res.finalizing) {
+          toast("已停止录像，正在后台保存 MP4...");
+        } else if (res.saved?.filename) {
+          toast(`录像已保存: ${res.saved.filename}`);
+          loadRecentEvents();
+        } else {
+          toast("当前未在录像");
+        }
       } else {
-        await apiJson("/api/record/start", {
+        const res = await apiJson("/api/record/start", {
           method: "POST",
           body: JSON.stringify({
             device: state.selectedDevice,
@@ -824,11 +910,18 @@
             fps: state.selectedFps,
           }),
         });
+        if (res.session) {
+          state.sessionState = res.session;
+          syncHudFromSession(res.session);
+        }
         toast("开始手动录像");
       }
-      await loadStatus(false);
+      loadStatus(false);
     } catch (err) {
       toast(`录像操作失败: ${err.message}`, "err");
+    } finally {
+      setRecordBusy(false);
+      if (state.sessionState) syncHudFromSession(state.sessionState);
     }
   }
 

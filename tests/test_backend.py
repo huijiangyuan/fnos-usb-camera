@@ -6,6 +6,7 @@ import ctypes
 import io
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -747,6 +748,178 @@ class TestAiContinuousRecording(unittest.TestCase):
             self.assertIsNot(sess._recorder, rec)
             self.assertIn("person", sess._recorder._ai_tags)
             sess._recorder.stop()
+
+
+class TestRecordingAndMultiClient(unittest.TestCase):
+    def _make_session(self, tmp_dir: Path, **setting_overrides):
+        st = storage.StorageManager(
+            etc_dir=str(tmp_dir),
+            data_var=str(tmp_dir),
+            share_paths="",
+            accessible_paths="",
+        )
+        st.update_settings(setting_overrides)
+        ai_mgr = ai_detector.AiManager(data_var=tmp_dir)
+        sess = stream_manager.CameraSession(
+            device="/dev/video0",
+            camera_name="MockCam",
+            ffmpeg_bin="/usr/bin/ffmpeg",
+            storage=st,
+            encoder_resolver=lambda: {"encoder": "libx264", "device": ""},
+            ai_manager=ai_mgr,
+            fmt="mjpeg",
+            width=1280,
+            height=720,
+            fps=30,
+        )
+        sess._running = True
+        sess._gen = 1
+        return sess, ai_mgr
+
+    def _fake_popen(self):
+        fake_proc = mock.MagicMock()
+        fake_proc.stdin = mock.MagicMock()
+        fake_proc.poll.return_value = 0
+        return fake_proc
+
+    def test_stop_any_detaches_ai_clip_and_suppresses_retrigger(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        sess, ai_mgr = self._make_session(
+            Path(tmp.name),
+            motion_enabled=True,
+            ai_enabled=True,
+            ai_filter_mode="filter_record",
+            motion_cooldown_sec=10,
+        )
+        ch = stream_manager.ViewerChannel("v1")
+        sess._viewers["v1"] = ch
+
+        with mock.patch("recorder.subprocess.Popen", return_value=self._fake_popen()):
+            rec = recorder.Mp4Recorder(
+                ffmpeg_bin="/usr/bin/ffmpeg",
+                device="/dev/video0",
+                camera_name="MockCam",
+                trigger="ai",
+                loc=sess.storage.get_active_record_dir(),
+                storage=sess.storage,
+                encoder_cfg={"encoder": "libx264", "device": ""},
+            )
+            sess._recorder = rec
+            fake_meta = {"filename": rec.filename, "trigger": "ai", "duration": 4.2}
+            saved_done = threading.Event()
+
+            def fake_stop():
+                saved_done.set()
+                return fake_meta
+
+            with mock.patch.object(rec, "stop", side_effect=fake_stop):
+                res = sess.stop_manual_recording(stop_any=True)
+                self.assertTrue(res["stopped"])
+                self.assertTrue(res["finalizing"])
+                self.assertEqual(res["trigger"], "ai")
+                self.assertIsNone(sess._recorder)
+                self.assertIsNone(res["session"]["recording"])
+                self.assertTrue(saved_done.wait(timeout=1.5))
+
+            # Give daemon thread a tiny moment to discard & broadcast
+            deadline = time.time() + 1.0
+            events = []
+            while time.time() < deadline:
+                while not ch.events.empty():
+                    events.append(ch.events.get_nowait())
+                if any(ev.get("type") == "record_saved" for ev in events):
+                    break
+                time.sleep(0.02)
+
+            self.assertTrue(any(ev.get("type") == "record_saved" and ev.get("data", {}).get("filename") == rec.filename for ev in events))
+            self.assertNotIn(rec.filename, sess.active_recording_filenames())
+
+            # Auto AI trigger within suppression window must NOT start a new recorder
+            det_res = {"detections": [{"tag": "person", "label": "人形", "score": 0.9, "bbox": [0.1, 0.1, 0.5, 0.9]}], "tags": ["person"], "ms": 15}
+            with (
+                mock.patch.object(ai_mgr, "is_ready", return_value=True),
+                mock.patch("stream_manager.time.time", return_value=sess._auto_record_suppress_until - 1.0),
+            ):
+                sess._on_ai_result(det_res, 1)
+                self.assertIsNone(sess._recorder)
+
+    def test_stop_recording_does_not_hold_session_lock(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        sess, _ai_mgr = self._make_session(Path(tmp.name))
+
+        with mock.patch("recorder.subprocess.Popen", return_value=self._fake_popen()):
+            rec = recorder.Mp4Recorder(
+                ffmpeg_bin="/usr/bin/ffmpeg",
+                device="/dev/video0",
+                camera_name="MockCam",
+                trigger="manual",
+                loc=sess.storage.get_active_record_dir(),
+                storage=sess.storage,
+                encoder_cfg={"encoder": "libx264", "device": ""},
+            )
+            sess._recorder = rec
+            sess.manual_recording = True
+            entered_stop = threading.Event()
+            allow_finish = threading.Event()
+
+            def blocking_stop():
+                entered_stop.set()
+                allow_finish.wait(timeout=2.0)
+                return None
+
+            with mock.patch.object(rec, "stop", side_effect=blocking_stop):
+                res = sess.stop_manual_recording(stop_any=True)
+                self.assertTrue(res["stopped"])
+                self.assertIn(rec.filename, sess.active_recording_filenames())
+                self.assertTrue(entered_stop.wait(timeout=1.5))
+
+                # Session lock must NOT be held while rec.stop() blocks
+                acquired = sess._lock.acquire(blocking=False)
+                self.assertTrue(acquired, "sess._lock remained held during Mp4Recorder.stop()")
+                if acquired:
+                    sess._lock.release()
+                allow_finish.set()
+
+    def test_second_viewer_adopts_running_profile_without_restart(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        sess, _ai_mgr = self._make_session(Path(tmp.name))
+        ch1 = stream_manager.ViewerChannel("v1")
+        sess._viewers["v1"] = ch1
+
+        with mock.patch.object(sess, "_restart_pipeline_locked") as restart_mock:
+            ch2 = sess.add_viewer("v2", fmt="yuyv", width=640, height=480, fps=15)
+
+        restart_mock.assert_not_called()
+        self.assertEqual(sess.fmt, "mjpeg")
+        self.assertEqual(sess.width, 1280)
+        self.assertEqual(sess.height, 720)
+        self.assertEqual(sess.fps, 30)
+        ev = ch2.events.get_nowait()
+        self.assertEqual(ev["type"], "state")
+        self.assertEqual(ev["data"]["width"], 1280)
+        self.assertEqual(ev["data"]["fps"], 30)
+
+    def test_switch_profile_blocked_while_recording(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        sess, _ai_mgr = self._make_session(Path(tmp.name))
+        with mock.patch("recorder.subprocess.Popen", return_value=self._fake_popen()):
+            rec = recorder.Mp4Recorder(
+                ffmpeg_bin="/usr/bin/ffmpeg",
+                device="/dev/video0",
+                camera_name="MockCam",
+                trigger="manual",
+                loc=sess.storage.get_active_record_dir(),
+                storage=sess.storage,
+                encoder_cfg={"encoder": "libx264", "device": ""},
+            )
+            sess._recorder = rec
+            with self.assertRaises(RuntimeError):
+                sess.switch_profile("mjpeg", 640, 480, 15)
+            rec.stop()
 
 
 if __name__ == "__main__":

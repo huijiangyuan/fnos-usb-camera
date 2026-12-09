@@ -118,6 +118,8 @@ class CameraSession:
 
         self.manual_recording = False
         self._recorder: Mp4Recorder | None = None
+        self._auto_record_suppress_until: float = 0.0
+        self._closing_recorders: set[str] = set()
 
         settings = self.storage.get_settings()
         self.motion_enabled = bool(settings.get("motion_enabled", False))
@@ -181,25 +183,19 @@ class CameraSession:
         with self._lock:
             self._cancel_idle_timer()
             ch = ViewerChannel(viewer_id)
-            profile_changed = (
-                (fmt and fmt != self.fmt)
-                or (width and int(width) != self.width)
-                or (height and int(height) != self.height)
-                or (fps and int(fps) != self.fps)
-            )
-            if fmt:
-                self.fmt = fmt
-            if width:
-                self.width = int(width)
-            if height:
-                self.height = int(height)
-            if fps:
-                self.fps = int(fps)
+            has_active_session = self._running or bool(self._viewers) or (self._recorder is not None)
+            if not has_active_session:
+                if fmt:
+                    self.fmt = fmt
+                if width:
+                    self.width = int(width)
+                if height:
+                    self.height = int(height)
+                if fps:
+                    self.fps = int(fps)
 
             self._viewers[viewer_id] = ch
-            if profile_changed and self._running:
-                self._restart_pipeline_locked()
-            elif not self._running:
+            if not self._running:
                 self._start_pipeline_locked()
 
             if self.latest_frame and (time.time() - self.latest_frame_ts) < 2.0:
@@ -217,10 +213,17 @@ class CameraSession:
 
     def switch_profile(self, fmt: str, width: int, height: int, fps: int) -> dict[str, Any]:
         with self._lock:
+            if self._recorder is not None:
+                raise RuntimeError("当前正在录像，请先停止录像后再切换分辨率或帧率")
+            width_i = int(width)
+            height_i = int(height)
+            fps_i = int(fps)
+            if self._running and fmt == self.fmt and width_i == self.width and height_i == self.height and fps_i == self.fps:
+                return self.status_dict()
             self.fmt = fmt
-            self.width = int(width)
-            self.height = int(height)
-            self.fps = int(fps)
+            self.width = width_i
+            self.height = height_i
+            self.fps = fps_i
             if self._running:
                 self._restart_pipeline_locked()
             elif self.should_run():
@@ -272,14 +275,39 @@ class CameraSession:
             self._broadcast_event_locked({"type": "state", "data": self.status_dict()})
             return self.status_dict()
 
-    def start_manual_recording(self) -> dict[str, Any]:
+    def active_recording_filenames(self) -> set[str]:
         with self._lock:
+            names = set(self._closing_recorders)
+            if self._recorder is not None:
+                names.add(self._recorder.filename)
+            return names
+
+    def _finalize_recorder_async(self, rec: Mp4Recorder, broadcast_saved: bool = True) -> None:
+        finished: dict[str, Any] | None = None
+        try:
+            finished = rec.stop()
+        finally:
+            with self._lock:
+                self._closing_recorders.discard(rec.filename)
+        if finished:
+            if self.on_recording_saved:
+                self.on_recording_saved(finished)
+            if broadcast_saved:
+                with self._lock:
+                    self._broadcast_event_locked({"type": "record_saved", "data": finished})
+
+    def start_manual_recording(self) -> dict[str, Any]:
+        old_rec: Mp4Recorder | None = None
+        with self._lock:
+            self._auto_record_suppress_until = 0.0
             self._cancel_idle_timer()
             self.manual_recording = True
             if not self._running:
                 self._start_pipeline_locked()
             if self._recorder and self._recorder.trigger in ("motion", "ai"):
-                self._stop_recorder_locked()
+                old_rec = self._recorder
+                self._recorder = None
+                self._closing_recorders.add(old_rec.filename)
             if not self._recorder:
                 loc = self.storage.get_active_record_dir()
                 self._recorder = Mp4Recorder(
@@ -291,19 +319,39 @@ class CameraSession:
                     storage=self.storage,
                     encoder_cfg=self.encoder_resolver(),
                 )
-            self._broadcast_event_locked({"type": "state", "data": self.status_dict()})
-            return self.status_dict()
+            state = self.status_dict()
+            self._broadcast_event_locked({"type": "state", "data": state})
+        if old_rec is not None:
+            threading.Thread(target=self._finalize_recorder_async, args=(old_rec, True), daemon=True).start()
+        return state
 
-    def stop_manual_recording(self) -> dict[str, Any] | None:
-        finished: dict[str, Any] | None = None
+    def stop_manual_recording(self, stop_any: bool = True) -> dict[str, Any]:
+        rec_to_close: Mp4Recorder | None = None
+        trigger: str | None = None
+        filename: str | None = None
         with self._lock:
             self.manual_recording = False
-            if self._recorder and self._recorder.trigger == "manual":
-                finished = self._stop_recorder_locked()
-            self._broadcast_event_locked({"type": "state", "data": self.status_dict()})
+            if self._recorder and (stop_any or self._recorder.trigger == "manual"):
+                rec_to_close = self._recorder
+                trigger = rec_to_close.trigger
+                filename = rec_to_close.filename
+                self._recorder = None
+                self._closing_recorders.add(filename)
+                if trigger in ("motion", "ai"):
+                    self._auto_record_suppress_until = time.time() + max(8.0, float(self.motion_cooldown_sec))
+            session_state = self.status_dict()
+            self._broadcast_event_locked({"type": "state", "data": session_state})
             if not self.should_run():
                 self._schedule_idle_stop(2.0)
-        return finished
+        if rec_to_close is not None:
+            threading.Thread(target=self._finalize_recorder_async, args=(rec_to_close, True), daemon=True).start()
+        return {
+            "stopped": rec_to_close is not None,
+            "finalizing": rec_to_close is not None,
+            "filename": filename,
+            "trigger": trigger,
+            "session": session_state,
+        }
 
     def stop_all(self) -> None:
         with self._lock:
@@ -644,7 +692,7 @@ class CameraSession:
                 self._last_ai_hit_ts = now
                 if self._recorder:
                     self._recorder.add_ai_detections(tags, detections)
-                elif not self.manual_recording and (self.ai_filter_mode == "filter_record" or not self.motion_enabled):
+                elif not self.manual_recording and now >= self._auto_record_suppress_until and (self.ai_filter_mode == "filter_record" or not self.motion_enabled):
                     loc = self.storage.get_active_record_dir()
                     self._recorder = Mp4Recorder(
                         ffmpeg_bin=self.ffmpeg_bin,
@@ -673,7 +721,7 @@ class CameraSession:
                 self._last_motion_ts = now
                 if self.ai_enabled and self.ai_manager.is_ready():
                     frame_for_ai = self.latest_frame
-                if not self._recorder and not self.manual_recording:
+                if not self._recorder and not self.manual_recording and now >= self._auto_record_suppress_until:
                     if not (self.ai_enabled and self.ai_filter_mode == "filter_record" and self.ai_manager.is_ready()):
                         loc = self.storage.get_active_record_dir()
                         self._recorder = Mp4Recorder(
@@ -789,8 +837,11 @@ class StreamManager:
         return self.gpu_manager.resolve(self.storage.get_settings(), refresh=refresh_gpu)
 
     def _on_recording_saved(self, _entry: dict[str, Any]) -> None:
+        active: set[str] = set()
         with self._lock:
-            active = {fn for fn in (s.active_recording_filename() for s in self._sessions.values()) if fn}
+            sessions = list(self._sessions.values())
+        for s in sessions:
+            active.update(s.active_recording_filenames())
         self.storage.enforce_quota(active_filenames=active)
 
     def get_cameras(self, force: bool = False) -> dict[str, Any]:

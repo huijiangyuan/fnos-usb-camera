@@ -750,6 +750,11 @@ code {
   opacity: 0;
 }
 
+.mobile-fs-hud.hud-faded .mobile-fs-top,
+.mobile-fs-hud.hud-faded .mobile-fs-bottom {
+  pointer-events: none;
+}
+
 .mobile-fs-top {
   pointer-events: auto;
   display: flex;
@@ -821,16 +826,35 @@ code {
   color: #dbeafe;
 }
 
-.fs-hud-btn.fs-rec-btn {
-  background: rgba(239, 68, 68, 0.22);
-  border-color: rgba(239, 68, 68, 0.45);
-  color: #fecaca;
-}
-
 .fs-hud-btn.fs-rec-btn.recording {
   background: #dc2626;
   border-color: #ef4444;
   color: #fff;
+}
+
+.rec-icon-dot {
+  color: #ef4444;
+}
+
+.rec-icon-stop {
+  display: none;
+}
+
+.dock-rec.recording .rec-icon-dot,
+.fs-rec-btn.recording .rec-icon-dot {
+  display: none;
+}
+
+.dock-rec.recording .rec-icon-stop,
+.fs-rec-btn.recording .rec-icon-stop {
+  display: block;
+  color: #fff;
+}
+
+.dock-btn.is-busy,
+.fs-hud-btn.is-busy {
+  opacity: 0.65;
+  pointer-events: none;
 }
 
 body.mobile-fs-lock {
@@ -981,12 +1005,6 @@ body.mobile-fs-lock {
   background: rgba(59, 130, 246, 0.28);
   border-color: rgba(96, 165, 250, 0.5);
   color: #bfdbfe;
-}
-
-.dock-rec {
-  background: rgba(239, 68, 68, 0.22);
-  border-color: rgba(239, 68, 68, 0.45);
-  color: #fecaca;
 }
 
 .dock-rec.recording {
@@ -2339,11 +2357,6 @@ dialog.lightbox-dialog {
     border-color: var(--border);
     font-size: 12px;
     font-weight: 500;
-  }
-  .dock-btn-primary.dock-rec {
-    background: rgba(239, 68, 68, 0.14);
-    border-color: rgba(239, 68, 68, 0.38);
-    color: #fecaca;
   }
   .dock-btn-primary.dock-rec.recording {
     background: #dc2626;
