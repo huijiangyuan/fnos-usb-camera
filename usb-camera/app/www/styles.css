@@ -35,6 +35,8 @@ html, body {
   margin: 0;
   padding: 0;
   height: 100%;
+  overflow-x: hidden;
+  -webkit-text-size-adjust: 100%;
   background: var(--bg-root);
   color: var(--text);
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
@@ -67,6 +69,7 @@ code {
 .app-shell {
   display: flex;
   height: 100vh;
+  height: 100dvh;
   overflow: hidden;
 }
 
@@ -695,10 +698,27 @@ code {
   overflow-x: auto;
 }
 
-.cinema-viewport:hover .hud-dock,
+.cinema-stage:hover .hud-dock,
 .hud-dock:focus-within,
 .hud-dock.pinned {
   opacity: 1;
+}
+
+@media (hover: none) {
+  .hud-dock {
+    opacity: 1;
+  }
+}
+
+@supports not selector(:popover-open) {
+  .quality-popover:not(.fallback-open) {
+    display: none;
+  }
+  .quality-popover.fallback-open {
+    display: block;
+    position: fixed;
+    z-index: 45;
+  }
 }
 
 .dock-cluster {
@@ -1639,6 +1659,7 @@ code {
   height: 100%;
   cursor: crosshair;
   display: block;
+  touch-action: none;
 }
 
 /* AI & RTSP Cards */
@@ -1902,7 +1923,8 @@ dialog.lightbox-dialog {
   .snav-btn {
     white-space: nowrap;
   }
-  .grid-2col {
+  .grid-2col,
+  .grid-3col {
     grid-template-columns: 1fr;
   }
 }
@@ -1910,12 +1932,15 @@ dialog.lightbox-dialog {
 @media (max-width: 768px) {
   .app-shell {
     flex-direction: column-reverse;
+    height: 100vh;
+    height: 100dvh;
   }
   .nav-rail {
     width: 100%;
-    height: 58px;
+    height: auto;
+    min-height: 56px;
     flex-direction: row;
-    padding: 4px 10px;
+    padding: 6px 8px calc(6px + env(safe-area-inset-bottom));
     border-right: none;
     border-top: 1px solid var(--border);
   }
@@ -1925,12 +1950,248 @@ dialog.lightbox-dialog {
   .rail-nav {
     flex-direction: row;
     justify-content: space-around;
+    gap: 4px;
   }
   .rail-btn {
-    padding: 6px 10px;
+    padding: 6px 8px;
+    font-size: 11px;
+  }
+
+  /* Context Bar stacks into two clean compact rows */
+  .context-bar {
+    height: auto;
+    padding: 8px 10px;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .ctx-left {
+    width: 100%;
+    gap: 8px;
+  }
+  .cam-pill {
+    flex: 1;
+    min-width: 0;
+    max-width: none;
+    padding: 5px 10px;
+  }
+  .cam-pill select {
+    width: 100%;
+    max-width: none;
+    min-width: 0;
+    font-size: 13px;
+  }
+  .ctx-right {
+    width: 100%;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .runtime-pill {
+    max-width: 62%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    font-size: 11px;
+    padding: 4px 9px;
+  }
+
+  /* Live View */
+  .view-pane {
+    padding: 8px;
+  }
+  #view-live {
+    overflow-y: auto;
+    overflow-x: hidden;
+    padding: 8px;
+    -webkit-overflow-scrolling: touch;
+  }
+  .live-layout {
+    flex-direction: column;
+    height: auto;
+    gap: 10px;
+  }
+  .cinema-stage {
+    flex: none;
+    flex-direction: column;
+    align-items: stretch;
+    justify-content: flex-start;
+    overflow: visible;
+    background: var(--bg-surface);
+    border-radius: var(--radius-md);
+  }
+  .cinema-viewport {
+    width: 100%;
+    height: auto;
+    min-height: 200px;
+    aspect-ratio: 16 / 9;
+    border-radius: var(--radius-md) var(--radius-md) 0 0;
+  }
+  #liveCanvas {
+    max-width: 100%;
+    max-height: 52dvh;
+  }
+  .hud-top {
+    top: 8px;
+    left: 8px;
+    right: 8px;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .hud-pill {
+    padding: 4px 9px;
+    font-size: 11px;
+  }
+  .hud-dock {
+    position: static;
+    transform: none;
+    opacity: 1;
+    max-width: none;
+    width: 100%;
+    border-radius: 0 0 var(--radius-md) var(--radius-md);
+    border: none;
+    border-top: 1px solid var(--border);
+    background: var(--bg-surface);
+    box-shadow: none;
+    padding: 10px 8px;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 6px;
+    overflow: visible;
+  }
+  .dock-divider {
+    display: none;
+  }
+  .dock-cluster {
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 6px;
+  }
+  .dock-btn {
+    padding: 7px 11px;
+    min-height: 34px;
+    font-size: 12px;
+    background: var(--bg-elevated);
+    border-color: var(--border);
+  }
+  .recent-drawer {
+    position: fixed;
+    inset: 10px 10px calc(68px + env(safe-area-inset-bottom)) 10px;
+    width: auto;
+    z-index: 35;
   }
   .quality-popover {
-    left: 16px;
-    top: 64px;
+    position: fixed;
+    left: 12px;
+    right: 12px;
+    top: 96px;
+    width: auto;
+    max-width: 360px;
+    z-index: 45;
+  }
+
+  /* Timeline View */
+  .tl-toolbar {
+    padding: 10px;
+    gap: 8px;
+  }
+  .tl-filters-left {
+    width: 100%;
+    gap: 8px;
+  }
+  .field-inline {
+    flex: 1 1 130px;
+    min-width: 0;
+  }
+  .field-inline select {
+    width: 100%;
+    min-width: 0;
+  }
+  .tag-filter-bar {
+    width: 100%;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    padding-bottom: 2px;
+    -webkit-overflow-scrolling: touch;
+  }
+  .tag-pill {
+    flex-shrink: 0;
+    padding: 4px 9px;
+    font-size: 11px;
+  }
+  .viewer-stage {
+    min-height: 200px;
+    max-height: 44dvh;
+  }
+  #playbackVideo, #viewerPhotoImg {
+    max-height: 42dvh;
+  }
+  .viewer-meta-bar {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+    padding: 10px;
+  }
+  .viewer-meta-actions {
+    justify-content: flex-start;
+    gap: 6px;
+  }
+  .tl-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+  }
+  .tl-card-thumb {
+    height: 94px;
+  }
+
+  /* Settings View */
+  .settings-nav {
+    padding: 6px;
+    gap: 6px;
+    -webkit-overflow-scrolling: touch;
+  }
+  .snav-btn {
+    flex-shrink: 0;
+    padding: 8px 11px;
+    font-size: 12px;
+  }
+  .settings-panel {
+    padding: 12px;
+  }
+  .panel-head {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+  }
+  .setting-row,
+  .status-card-row {
+    flex-wrap: wrap;
+    align-items: flex-start;
+    gap: 10px;
+  }
+  .status-card-actions {
+    flex-wrap: wrap;
+  }
+  .input-action-row {
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .input-action-row input {
+    flex: 1 1 180px;
+    min-width: 0;
+    width: 100%;
+  }
+  .rtsp-url-row {
+    flex-wrap: wrap;
+  }
+  .rtsp-url-row code {
+    max-width: 100%;
+    white-space: normal;
+    word-break: break-all;
+  }
+  .data-table {
+    min-width: 460px;
+  }
+  .toast-container {
+    left: 12px;
+    right: 12px;
+    top: 10px;
   }
 }

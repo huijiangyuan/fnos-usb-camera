@@ -258,10 +258,12 @@
       if (state.cameras.length === 0) {
         $("emptyState").hidden = false;
         $("liveViewport").hidden = true;
+        $("hudDock").hidden = true;
         disconnectWs();
       } else {
         $("emptyState").hidden = true;
         $("liveViewport").hidden = false;
+        $("hudDock").hidden = false;
         const stillExists = state.cameras.some((c) => c.device === state.selectedDevice);
         if (!stillExists) {
           const pref = state.statusPayload?.settings?.preferred_device;
@@ -701,7 +703,12 @@
           preferred_fps: state.selectedFps,
         }),
       });
-      $("popoverQuality")?.hidePopover?.();
+      const popEl = $("popoverQuality");
+      if (popEl?.hidePopover) {
+        try { popEl.hidePopover(); } catch (_e) {}
+      } else {
+        popEl?.classList.remove("fallback-open");
+      }
       connectWs();
       toast(`已切换规格: ${state.selectedWidth}×${state.selectedHeight} @ ${state.selectedFps}fps`);
     } catch (err) {
@@ -1403,6 +1410,10 @@
     $("roiZoneSummary").textContent = cnt === 0
       ? "当前: 全屏侦测 (0 个自定义区域)"
       : `当前: ${modeLabel}模式 · 已绘制 ${cnt} 个区域`;
+    const finishBtn = $("btnRoiFinishPoly");
+    if (finishBtn) {
+      finishBtn.hidden = !(state.roiDrawMode === "poly" && state.roiCurrentPoly.length >= 3);
+    }
   }
 
   function normCanvasPoint(canvas, clientX, clientY) {
@@ -1621,7 +1632,22 @@
     $("btnRescanEmpty").addEventListener("click", () => scanCameras(true));
     $("btnGoTimelineEmpty").addEventListener("click", () => switchTab("timeline"));
 
-    // Quality Popover
+    // Quality Popover (+ fallback for WebViews without native Popover API)
+    const supportsPopover = "popover" in HTMLElement.prototype;
+    if (!supportsPopover) {
+      const pop = $("popoverQuality");
+      const trig = $("btnQualityTrigger");
+      trig.addEventListener("click", (e) => {
+        e.stopPropagation();
+        pop.classList.toggle("fallback-open");
+      });
+      document.addEventListener("click", (e) => {
+        if (pop.classList.contains("fallback-open") && !pop.contains(e.target) && e.target !== trig) {
+          pop.classList.remove("fallback-open");
+        }
+      });
+    }
+
     $("selFormat").addEventListener("change", () => {
       state.selectedFormat = $("selFormat").value;
       const cam = currentCameraObj();
@@ -1899,12 +1925,13 @@
     });
 
     const roiCanvas = $("roiDrawCanvas");
-    roiCanvas.addEventListener("mousedown", (e) => {
-      if (e.button !== 0) return;
+    roiCanvas.addEventListener("pointerdown", (e) => {
+      if (e.button && e.button !== 0) return;
       const pt = normCanvasPoint(roiCanvas, e.clientX, e.clientY);
       if (state.roiDrawMode === "rect") {
         state.roiRectStart = pt;
         state.roiRectEnd = pt;
+        roiCanvas.setPointerCapture?.(e.pointerId);
         renderRoiCanvas();
         return;
       }
@@ -1912,7 +1939,7 @@
       if (state.roiCurrentPoly.length >= 3) {
         const s0 = state.roiCurrentPoly[0];
         const dist = Math.hypot(pt[0] - s0[0], pt[1] - s0[1]);
-        if (dist < 0.03) {
+        if (dist < 0.04) {
           commitCurrentPoly();
           return;
         }
@@ -1921,18 +1948,18 @@
       renderRoiCanvas();
     });
 
-    roiCanvas.addEventListener("mousemove", (e) => {
+    roiCanvas.addEventListener("pointermove", (e) => {
       const pt = normCanvasPoint(roiCanvas, e.clientX, e.clientY);
       if (state.roiDrawMode === "rect" && state.roiRectStart) {
         state.roiRectEnd = pt;
         renderRoiCanvas();
-      } else if (state.roiDrawMode === "poly" && state.roiCurrentPoly.length > 0) {
+      } else if (state.roiDrawMode === "poly" && state.roiCurrentPoly.length > 0 && e.pointerType !== "touch") {
         state.roiHoverPt = pt;
         renderRoiCanvas();
       }
     });
 
-    window.addEventListener("mouseup", () => {
+    const finishRectDrag = () => {
       if (state.roiDrawMode === "rect" && state.roiRectStart && state.roiRectEnd) {
         const x1 = Math.min(state.roiRectStart[0], state.roiRectEnd[0]);
         const y1 = Math.min(state.roiRectStart[1], state.roiRectEnd[1]);
@@ -1949,12 +1976,21 @@
         state.roiRectEnd = null;
         renderRoiCanvas();
       }
-    });
+    };
+    window.addEventListener("pointerup", finishRectDrag);
+    window.addEventListener("pointercancel", finishRectDrag);
 
     roiCanvas.addEventListener("dblclick", (e) => {
       e.preventDefault();
       if (state.roiDrawMode === "poly" && state.roiCurrentPoly.length >= 3) {
         commitCurrentPoly();
+      }
+    });
+
+    $("btnRoiFinishPoly").addEventListener("click", commitCurrentPoly);
+    window.addEventListener("resize", () => {
+      if (state.activeTab === "settings" && state.activeSettingSection === "motion") {
+        renderRoiCanvas();
       }
     });
 

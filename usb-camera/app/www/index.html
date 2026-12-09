@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta name="color-scheme" content="dark" />
   <title>USB 摄像头 - 飞牛 NAS 监控控制台</title>
   <link rel="stylesheet" href="styles.css" />
@@ -149,33 +149,33 @@
                   <button class="btn btn-primary" id="btnResumePreview">恢复实时监控</button>
                 </div>
               </div>
+            </div>
 
-              <!-- Auto-Fading Floating Bottom Control Dock -->
-              <div class="hud-dock" id="hudDock">
-                <div class="dock-cluster">
-                  <button class="dock-btn" id="btnFlipH" title="水平镜像">镜像</button>
-                  <button class="dock-btn" id="btnFlipV" title="垂直翻转">翻转</button>
-                  <button class="dock-btn" id="btnRotate" title="顺时针旋转 90°">旋转</button>
-                  <button class="dock-btn" id="btnResetView" title="重置视角">重置</button>
-                  <button class="dock-btn" id="btnRoiPreview" title="叠加显示移动侦测 ROI 区域">ROI区</button>
-                </div>
+            <!-- Auto-Fading Floating Bottom Control Dock (stacks cleanly below video on mobile) -->
+            <div class="hud-dock" id="hudDock" hidden>
+              <div class="dock-cluster">
+                <button class="dock-btn" id="btnFlipH" title="水平镜像">镜像</button>
+                <button class="dock-btn" id="btnFlipV" title="垂直翻转">翻转</button>
+                <button class="dock-btn" id="btnRotate" title="顺时针旋转 90°">旋转</button>
+                <button class="dock-btn" id="btnResetView" title="重置视角">重置</button>
+                <button class="dock-btn" id="btnRoiPreview" title="叠加显示移动侦测 ROI 区域">ROI区</button>
+              </div>
 
-                <div class="dock-divider"></div>
+              <div class="dock-divider"></div>
 
-                <div class="dock-cluster">
-                  <button class="dock-btn" id="btnSnapSave" title="抓拍并保存到 NAS（自动进入时间轴）">📸 抓拍</button>
-                  <button class="dock-btn" id="btnSnapDownload" title="抓拍并下载到当前设备">⬇ 下载</button>
-                  <button class="dock-btn dock-rec" id="btnRecordToggle" title="开始或停止手动录像">● 录像</button>
-                </div>
+              <div class="dock-cluster">
+                <button class="dock-btn" id="btnSnapSave" title="抓拍并保存到 NAS（自动进入时间轴）">📸 抓拍</button>
+                <button class="dock-btn" id="btnSnapDownload" title="抓拍并下载到当前设备">⬇ 下载</button>
+                <button class="dock-btn dock-rec" id="btnRecordToggle" title="开始或停止手动录像">● 录像</button>
+              </div>
 
-                <div class="dock-divider"></div>
+              <div class="dock-divider"></div>
 
-                <div class="dock-cluster">
-                  <button class="dock-btn" id="btnQuickMotion" title="快速开关移动侦测">侦测</button>
-                  <button class="dock-btn" id="btnQuickAi" title="快速开关 AI 人形/宠物识别">AI识别</button>
-                  <button class="dock-btn" id="btnTogglePreview" title="进入待机释放采集进程">待机</button>
-                  <button class="dock-btn" id="btnFullscreen" title="切换全屏">全屏</button>
-                </div>
+              <div class="dock-cluster">
+                <button class="dock-btn" id="btnQuickMotion" title="快速开关移动侦测">侦测</button>
+                <button class="dock-btn" id="btnQuickAi" title="快速开关 AI 人形/宠物识别">AI识别</button>
+                <button class="dock-btn" id="btnTogglePreview" title="进入待机释放采集进程">待机</button>
+                <button class="dock-btn" id="btnFullscreen" title="切换全屏">全屏</button>
               </div>
             </div>
           </section>
@@ -583,6 +583,7 @@
                   <div class="roi-tools">
                     <button class="btn btn-secondary btn-sm active" id="btnRoiModePoly">多边形绘制</button>
                     <button class="btn btn-ghost btn-sm" id="btnRoiModeRect">矩形框选</button>
+                    <button class="btn btn-primary btn-sm" id="btnRoiFinishPoly" hidden>闭合区域</button>
                     <button class="btn btn-ghost btn-sm" id="btnRoiUndoPt">撤销点</button>
                     <button class="btn btn-ghost btn-sm" id="btnRoiDelLast">删最后一区</button>
                     <button class="btn btn-ghost btn-sm" id="btnRoiClear">清空全屏</button>
