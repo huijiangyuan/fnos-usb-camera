@@ -42,6 +42,8 @@
     drawingFrame: false,
     pendingFrameBlob: null,
     sessionState: null,
+    lastSessionId: "",
+    lastStateSeq: 0,
     aiDetections: [],
     recTickTimer: null,
     // Timeline
@@ -226,15 +228,19 @@
     try {
       const data = await apiJson("/api/status");
       state.statusPayload = data;
-      $("railVersion").textContent = `v${data.version || "2.0.4"}`;
-      if ($("mobileVerBadge")) $("mobileVerBadge").textContent = `v${data.version || "2.0.4"}`;
-      $("aboutVersion").textContent = `v${data.version || "2.0.4"}`;
+      $("railVersion").textContent = `v${data.version || "2.0.5"}`;
+      if ($("mobileVerBadge")) $("mobileVerBadge").textContent = `v${data.version || "2.0.5"}`;
+      $("aboutVersion").textContent = `v${data.version || "2.0.5"}`;
       $("aboutFfmpeg").textContent = data.ffmpeg_exists ? data.ffmpeg_bin : `缺失: ${data.ffmpeg_bin}`;
       $("aboutEncoder").textContent = data.active_encoder?.gpu_name || data.hw_encoder || "libx264";
       $("aboutUser").textContent = data.user?.username || "admin";
 
       updateRuntimePill(data);
       updateLiveDockFromSettings(data);
+      const curSess = Array.isArray(data.runtime?.sessions)
+        ? data.runtime.sessions.find((s) => s.device === state.selectedDevice)
+        : null;
+      if (curSess) applySessionState(curSess);
 
       if (syncForms) {
         renderAllSettings(data);
@@ -347,6 +353,11 @@
   }
 
   function selectCamera(device, autoConnect = true) {
+    if (state.selectedDevice !== device) {
+      state.sessionState = null;
+      state.lastSessionId = "";
+      state.lastStateSeq = 0;
+    }
     state.selectedDevice = device;
     $("selCamera").value = device;
     const cam = currentCameraObj();
@@ -462,6 +473,7 @@
     };
 
     ws.onmessage = (ev) => {
+      if (state.ws !== ws) return;
       if (typeof ev.data === "string") {
         try {
           const msg = JSON.parse(ev.data);
@@ -632,8 +644,7 @@
 
   function handleWsEvent(msg) {
     if (msg.type === "state") {
-      state.sessionState = msg.data;
-      syncHudFromSession(msg.data);
+      applySessionState(msg.data);
     } else if (msg.type === "motion") {
       syncAlertBadge(msg.data, state.sessionState?.ai);
     } else if (msg.type === "ai_detections") {
@@ -647,6 +658,24 @@
     } else if (msg.type === "error") {
       toast(msg.message || "流错误", "err");
     }
+  }
+
+  function applySessionState(sess) {
+    if (!sess) return false;
+    if (sess.device && state.selectedDevice && sess.device !== state.selectedDevice) {
+      return false;
+    }
+    if (sess.session_id && state.lastSessionId && sess.session_id !== state.lastSessionId) {
+      state.lastStateSeq = 0;
+    }
+    if (typeof sess.state_seq === "number" && sess.state_seq < state.lastStateSeq) {
+      return false;
+    }
+    if (sess.session_id) state.lastSessionId = sess.session_id;
+    if (typeof sess.state_seq === "number") state.lastStateSeq = sess.state_seq;
+    state.sessionState = sess;
+    syncHudFromSession(sess);
+    return true;
   }
 
   function syncHudFromSession(sess) {
@@ -804,8 +833,7 @@
       state.selectedHeight = nextH;
       state.selectedFps = nextFps;
       if (res.session) {
-        state.sessionState = res.session;
-        syncHudFromSession(res.session);
+        applySessionState(res.session);
       }
       updateQualityHudText();
 
@@ -888,8 +916,7 @@
           body: JSON.stringify({ device: state.selectedDevice, stop_any: true }),
         });
         if (res.session) {
-          state.sessionState = res.session;
-          syncHudFromSession(res.session);
+          applySessionState(res.session);
         }
         if (res.finalizing) {
           toast("已停止录像，正在后台保存 MP4...");
@@ -911,8 +938,7 @@
           }),
         });
         if (res.session) {
-          state.sessionState = res.session;
-          syncHudFromSession(res.session);
+          applySessionState(res.session);
         }
         toast("开始手动录像");
       }

@@ -8,6 +8,7 @@ import queue
 import subprocess
 import threading
 import time
+import uuid
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
@@ -29,7 +30,8 @@ class ViewerChannel:
     def __init__(self, viewer_id: str) -> None:
         self.viewer_id = viewer_id
         self.frames: queue.Queue[bytes] = queue.Queue(maxsize=2)
-        self.events: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=32)
+        self._ev_lock = threading.Lock()
+        self._events: collections.deque[dict[str, Any]] = collections.deque(maxlen=32)
         self.closed = threading.Event()
 
     def push_frame(self, frame: bytes) -> None:
@@ -50,14 +52,21 @@ class ViewerChannel:
     def push_event(self, event: dict[str, Any]) -> None:
         if self.closed.is_set():
             return
-        try:
-            self.events.put_nowait(event)
-        except queue.Full:
-            try:
-                self.events.get_nowait()
-                self.events.put_nowait(event)
-            except queue.Empty:
-                pass
+        ev_type = event.get("type")
+        with self._ev_lock:
+            if ev_type == "state":
+                kept = [ev for ev in self._events if ev.get("type") != "state"]
+                self._events.clear()
+                self._events.extend(kept)
+            self._events.append(event)
+
+    def pop_events(self) -> list[dict[str, Any]]:
+        with self._ev_lock:
+            if not self._events:
+                return []
+            items = list(self._events)
+            self._events.clear()
+            return items
 
 
 class CameraSession:
@@ -120,6 +129,8 @@ class CameraSession:
         self._recorder: Mp4Recorder | None = None
         self._auto_record_suppress_until: float = 0.0
         self._closing_recorders: set[str] = set()
+        self.session_id: str = uuid.uuid4().hex[:12]
+        self._state_seq: int = 0
 
         settings = self.storage.get_settings()
         self.motion_enabled = bool(settings.get("motion_enabled", False))
@@ -782,27 +793,32 @@ class CameraSession:
                 self._broadcast_event_locked({"type": "record_saved", "data": finished})
 
     def status_dict(self) -> dict[str, Any]:
-        return {
-            "device": self.device,
-            "camera_name": self.camera_name,
-            "running": self._running,
-            "pid": self._proc.pid if (self._proc and self._proc.poll() is None) else None,
-            "viewers": len(self._viewers),
-            "format": self.fmt,
-            "width": self.width,
-            "height": self.height,
-            "fps": self.fps,
-            "current_fps": self.current_fps,
-            "manual_recording": self.manual_recording,
-            "motion_enabled": self.motion_enabled,
-            "motion_background_armed": self.motion_background_armed,
-            "motion": self._last_motion_event,
-            "ai_enabled": self.ai_enabled,
-            "ai": self._last_ai_result,
-            "encoder": self.encoder_resolver().get("encoder", "libx264"),
-            "recording": self._recorder.status_dict() if self._recorder else None,
-            "last_error": self.last_error,
-        }
+        with self._lock:
+            self._state_seq += 1
+            return {
+                "session_id": self.session_id,
+                "state_seq": self._state_seq,
+                "state_ts": round(time.time(), 3),
+                "device": self.device,
+                "camera_name": self.camera_name,
+                "running": self._running,
+                "pid": self._proc.pid if (self._proc and self._proc.poll() is None) else None,
+                "viewers": len(self._viewers),
+                "format": self.fmt,
+                "width": self.width,
+                "height": self.height,
+                "fps": self.fps,
+                "current_fps": self.current_fps,
+                "manual_recording": self.manual_recording,
+                "motion_enabled": self.motion_enabled,
+                "motion_background_armed": self.motion_background_armed,
+                "motion": self._last_motion_event,
+                "ai_enabled": self.ai_enabled,
+                "ai": self._last_ai_result,
+                "encoder": self.encoder_resolver().get("encoder", "libx264"),
+                "recording": self._recorder.status_dict() if self._recorder else None,
+                "last_error": self.last_error,
+            }
 
 
 class StreamManager:

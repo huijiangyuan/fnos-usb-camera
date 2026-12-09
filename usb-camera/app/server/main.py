@@ -30,7 +30,7 @@ from storage import StorageManager, resolve_safe_child, test_custom_path
 from stream_manager import StreamManager
 
 WS_MAGIC_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
-APP_VERSION = "2.0.4"
+APP_VERSION = "2.0.5"
 
 MIME_OVERRIDES = {
     ".html": "text/html; charset=utf-8",
@@ -777,11 +777,7 @@ class CameraHTTPHandler(BaseHTTPRequestHandler):
         try:
             last_keepalive = time.time()
             while not ch.closed.is_set():
-                while True:
-                    try:
-                        ev = ch.events.get_nowait()
-                    except queue.Empty:
-                        break
+                for ev in ch.pop_events():
                     if not ws_send(0x1, json.dumps(ev, ensure_ascii=False).encode("utf-8")):
                         ch.closed.set()
                         break

@@ -826,8 +826,7 @@ class TestRecordingAndMultiClient(unittest.TestCase):
             deadline = time.time() + 1.0
             events = []
             while time.time() < deadline:
-                while not ch.events.empty():
-                    events.append(ch.events.get_nowait())
+                events.extend(ch.pop_events())
                 if any(ev.get("type") == "record_saved" for ev in events):
                     break
                 time.sleep(0.02)
@@ -897,7 +896,7 @@ class TestRecordingAndMultiClient(unittest.TestCase):
         self.assertEqual(sess.width, 1280)
         self.assertEqual(sess.height, 720)
         self.assertEqual(sess.fps, 30)
-        ev = ch2.events.get_nowait()
+        ev = ch2.pop_events()[0]
         self.assertEqual(ev["type"], "state")
         self.assertEqual(ev["data"]["width"], 1280)
         self.assertEqual(ev["data"]["fps"], 30)
@@ -920,6 +919,34 @@ class TestRecordingAndMultiClient(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 sess.switch_profile("mjpeg", 640, 480, 15)
             rec.stop()
+
+    def test_viewer_channel_coalesces_stale_state_events(self) -> None:
+        ch = stream_manager.ViewerChannel("v1")
+        ch.push_event({"type": "state", "data": {"state_seq": 1}})
+        ch.push_event({"type": "state", "data": {"state_seq": 2}})
+        ch.push_event({"type": "record_saved", "data": {"filename": "a.mp4"}})
+        ch.push_event({"type": "state", "data": {"state_seq": 3}})
+        events = ch.pop_events()
+        self.assertEqual(len(events), 2)
+        self.assertEqual(events[0]["type"], "record_saved")
+        self.assertEqual(events[1]["type"], "state")
+        self.assertEqual(events[1]["data"]["state_seq"], 3)
+        self.assertEqual(ch.pop_events(), [])
+
+    def test_status_dict_emits_monotonic_state_seq_and_stable_session_id(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        sess, _ai_mgr = self._make_session(Path(tmp.name))
+        s1 = sess.status_dict()
+        with mock.patch("recorder.subprocess.Popen", return_value=self._fake_popen()):
+            s2 = sess.start_manual_recording()
+            res = sess.stop_manual_recording(stop_any=True)
+            s3 = res["session"]
+        self.assertTrue(s1["session_id"])
+        self.assertEqual(s1["session_id"], s2["session_id"])
+        self.assertEqual(s2["session_id"], s3["session_id"])
+        self.assertLess(s1["state_seq"], s2["state_seq"])
+        self.assertLess(s2["state_seq"], s3["state_seq"])
 
 
 if __name__ == "__main__":
