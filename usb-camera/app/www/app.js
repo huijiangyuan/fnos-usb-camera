@@ -200,8 +200,9 @@
     try {
       const data = await apiJson("/api/status");
       state.statusPayload = data;
-      $("railVersion").textContent = `v${data.version || "2.0.0"}`;
-      $("aboutVersion").textContent = `v${data.version || "2.0.0"}`;
+      $("railVersion").textContent = `v${data.version || "2.0.2"}`;
+      if ($("mobileVerBadge")) $("mobileVerBadge").textContent = `v${data.version || "2.0.2"}`;
+      $("aboutVersion").textContent = `v${data.version || "2.0.2"}`;
       $("aboutFfmpeg").textContent = data.ffmpeg_exists ? data.ffmpeg_bin : `缺失: ${data.ffmpeg_bin}`;
       $("aboutEncoder").textContent = data.active_encoder?.gpu_name || data.hw_encoder || "libx264";
       $("aboutUser").textContent = data.user?.username || "admin";
@@ -704,11 +705,7 @@
         }),
       });
       const popEl = $("popoverQuality");
-      if (popEl?.hidePopover) {
-        try { popEl.hidePopover(); } catch (_e) {}
-      } else {
-        popEl?.classList.remove("fallback-open");
-      }
+      if (popEl) popEl.hidden = true;
       connectWs();
       toast(`已切换规格: ${state.selectedWidth}×${state.selectedHeight} @ ${state.selectedFps}fps`);
     } catch (err) {
@@ -1632,21 +1629,21 @@
     $("btnRescanEmpty").addEventListener("click", () => scanCameras(true));
     $("btnGoTimelineEmpty").addEventListener("click", () => switchTab("timeline"));
 
-    // Quality Popover (+ fallback for WebViews without native Popover API)
-    const supportsPopover = "popover" in HTMLElement.prototype;
-    if (!supportsPopover) {
-      const pop = $("popoverQuality");
-      const trig = $("btnQualityTrigger");
-      trig.addEventListener("click", (e) => {
-        e.stopPropagation();
-        pop.classList.toggle("fallback-open");
-      });
-      document.addEventListener("click", (e) => {
-        if (pop.classList.contains("fallback-open") && !pop.contains(e.target) && e.target !== trig) {
-          pop.classList.remove("fallback-open");
-        }
-      });
-    }
+    // Universal Quality Popover Toggle (safe on all mobile WebViews)
+    const pop = $("popoverQuality");
+    const trig = $("btnQualityTrigger");
+    trig.addEventListener("click", (e) => {
+      e.stopPropagation();
+      pop.hidden = !pop.hidden;
+    });
+    document.addEventListener("click", (e) => {
+      if (!pop.hidden && !pop.contains(e.target) && !trig.contains(e.target)) {
+        pop.hidden = true;
+      }
+    });
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && !pop.hidden) pop.hidden = true;
+    });
 
     $("selFormat").addEventListener("change", () => {
       state.selectedFormat = $("selFormat").value;

@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta name="color-scheme" content="dark" />
   <title>USB 摄像头 - 飞牛 NAS 监控控制台</title>
-  <link rel="stylesheet" href="styles.css?v=2.0.1" />
+  <link rel="stylesheet" href="styles.css?v=2.0.2" />
 </head>
 <body>
   <div class="app-shell">
@@ -48,7 +48,7 @@
       </nav>
 
       <div class="rail-footer">
-        <span class="ver-chip" id="railVersion">v2.0.1</span>
+        <span class="ver-chip" id="railVersion">v2.0.2</span>
       </div>
     </aside>
 
@@ -70,6 +70,7 @@
         </div>
 
         <div class="ctx-right">
+          <span class="mobile-ver" id="mobileVerBadge">v2.0.2</span>
           <span class="runtime-pill is-idle" id="pillRuntime">待机 · 0% 占用</span>
           <button class="btn btn-ghost btn-sm" id="btnDrawerToggle" title="展开/收起今日动态">
             今日动态 <span class="badge-count" id="recentCountBadge">0</span>
@@ -105,7 +106,7 @@
               <!-- Glassmorphic Top HUD -->
               <div class="hud-top">
                 <div class="hud-group">
-                  <button class="hud-pill hud-btn" id="btnQualityTrigger" popovertarget="popoverQuality" title="调整格式、分辨率与帧率">
+                  <button class="hud-pill hud-btn" id="btnQualityTrigger" title="调整格式、分辨率与帧率">
                     <span id="hudQualityText">MJPG · 1280×720 · 30fps</span>
                     <span class="caret">▾</span>
                   </button>
@@ -121,8 +122,8 @@
                 </div>
               </div>
 
-              <!-- Native Popover: Stream Quality Selector -->
-              <div id="popoverQuality" popover="auto" class="quality-popover">
+              <!-- Stream Quality Selector Panel -->
+              <div id="popoverQuality" class="quality-popover" hidden>
                 <div class="pop-header">画质与采集规格</div>
                 <div class="pop-field">
                   <label for="selFormat">编码格式</label>
@@ -879,6 +880,6 @@
   </dialog>
 
   <div class="toast-container" id="toastContainer"></div>
-  <script src="app.js?v=2.0.1"></script>
+  <script src="app.js?v=2.0.2"></script>
 </body>
 </html>

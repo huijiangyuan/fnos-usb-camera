@@ -30,7 +30,7 @@ from storage import StorageManager, resolve_safe_child, test_custom_path
 from stream_manager import StreamManager
 
 WS_MAGIC_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
-APP_VERSION = "2.0.1"
+APP_VERSION = "2.0.2"
 
 MIME_OVERRIDES = {
     ".html": "text/html; charset=utf-8",
@@ -301,6 +301,17 @@ class CameraHTTPHandler(BaseHTTPRequestHandler):
         }
 
     def do_GET(self) -> None:
+        raw_parsed = urllib.parse.urlsplit(self.path)
+        prefix = self.ctx.gateway_prefix
+        if prefix and raw_parsed.path == prefix:
+            location = f"{prefix}/" + (f"?{raw_parsed.query}" if raw_parsed.query else "")
+            self.send_response(302)
+            self.send_header("Location", location)
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+
         path, qs = self._strip_prefix(self.path)
 
         if path == "/ws/stream" or self.headers.get("Upgrade", "").lower() == "websocket":
