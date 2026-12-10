@@ -1,7 +1,7 @@
 appname               = usb-camera
 version               = 2.2.0
 display_name          = USB摄像头
-desc                  = 直接管理和控制插在飞牛 NAS 主机上的 USB 摄像头：支持热插拔自动识别、按需拉流（平时 0 占用）、分辨率帧率切换、镜像旋转全屏、一键抓拍、MP4 本地录像、移动侦测录像与时间轴回放，全面兼容内网与 FN Connect 访问。
+desc                  = 直接管理和控制插在飞牛 NAS 主机上的 USB 摄像头：支持 V4L2 热插拔识别、按需拉流（平时 0 占用）、多显卡硬编、自定义定时 ROI 移动侦测、按需 AI 人形/宠物识别、统一时间轴回放、go2rtc RTSP/WebRTC 推流、企业微信/飞书报警推送与可选访问密码锁，兼容内网与 FN Connect 访问。
 source                = thirdparty
 platform              = all
 maintainer            = liqinglin
@@ -12,4 +12,4 @@ desktop_applaunchname = usb-camera.Application
 ctl_stop              = true
 checkport             = false
 disable_authorization_path = false
-changelog             = V2.0.0 产品化重塑与第二阶段高级功能：全新监控台与二级设置页、自定义同目录兼容存储与循环配额清理、抓拍与录像融合时间轴及标签筛选、核显/独显/CPU 加速策略可选、自定义多边形/矩形 ROI 与光照突变抑制、用户自主模型管理 AI 人形/宠物识别、go2rtc USB 转 RTSP/WebRTC 按需推流。
+changelog             = v2.2.0：新增移动侦测分时段布防计划与可选应用访问密码隐私锁；延续暗色 NVR 监控台、统一时间轴与图库、核显/独显/CPU 多策略加速、自定义 ROI 移动侦测与持续录制、按需 AI 人形/宠物识别、go2rtc RTSP/WebRTC 推流及企业微信/飞书报警推送。
