@@ -1,0 +1,46 @@
+{
+  "schema_version": "2",
+  "source_info": {
+    "name": "huijiangyuan 的飞牛应用源",
+    "author": "huijiangyuan",
+    "homepage": "https://github.com/huijiangyuan/fnos-usb-camera",
+    "description": "方案二测试版：fnpack.json 直接放在 fnos-usb-camera 仓库根目录（仓库名不带 fndepot），相对路径已按本仓库结构调整。"
+  },
+  "apps": {
+    "usb-camera": {
+      "display_name": "USB摄像头",
+      "desc": "直接管理和控制插在飞牛 NAS 主机上的 USB 摄像头：支持热插拔自动识别、按需拉流（平时 0 占用）、分辨率帧率切换、镜像旋转全屏、一键抓拍、MP4 本地录像、移动侦测录像与时间轴回放，全面兼容内网与 FN Connect 访问。",
+      "platform": ["all"],
+      "categories": ["生活服务", "智能智控"],
+      "icon_url": "./usb-camera/ICON.PNG",
+      "preview_urls": [
+        "./docs/img/realtime.png",
+        "./docs/img/timeline.png",
+        "./docs/img/setting.png",
+        "./docs/img/app.png"
+      ],
+      "readme_url": "./README.md",
+      "bug_report_url": "https://github.com/huijiangyuan/fnos-usb-camera/issues",
+      "maintainer": "liqinglin",
+      "maintainer_url": "https://github.com/huijiangyuan/fnos-usb-camera",
+      "run_as": "package",
+      "install_type": "",
+      "is_docker": false,
+      "service_port": "",
+      "releases": {
+        "2.1.0": {
+          "changelog": "v2.1.0：暗色 NVR 监控台与二级设置、统一时间轴与图库、移动侦测 V2、按需 AI 人形/宠物识别、go2rtc RTSP/WebRTC 推流、企业微信/飞书报警推送。",
+          "updated_at": "2026-12-09T17:30:00+08:00",
+          "os_min_version": "1.1.3100",
+          "packages": {
+            "all": {
+              "download_url": "https://github.com/huijiangyuan/fnos-usb-camera/releases/download/v2.1.0/usb-camera-v2.1.0.fpk",
+              "sha256": "d5ed3473799621fc8341343be9766820160bfbcc024fed46847e8ed1c6f67ad3",
+              "size": 176668
+            }
+          }
+        }
+      }
+    }
+  }
+}
