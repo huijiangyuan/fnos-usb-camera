@@ -102,7 +102,7 @@ jobs:
             local raw_val="$1"
             local out_path="$2"
             local mode="$3"
-            if printf '%s' "$raw_val" | grep -q "-----BEGIN"; then
+            if [[ "$raw_val" == *"-----BEGIN"* ]]; then
               printf '%s\n' "$raw_val" > "$out_path"
             else
               printf '%s' "$raw_val" | tr -d '[:space:]' | base64 -d > "$out_path"
