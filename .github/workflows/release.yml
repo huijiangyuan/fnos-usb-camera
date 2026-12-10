@@ -4,9 +4,10 @@ name: Build & Release fpk
 # - push to main        -> verify + build .fpk, uploaded as a workflow artifact
 # - push a v* tag       -> verify + build .fpk, published as a GitHub Release
 # - manual Run workflow -> verify + build .fpk, uploaded as a workflow artifact
-# Packages are built unsigned (--nosign): installable manually for testing,
-# but not submittable to the fnOS app store until signed with a developer
-# certificate (account still under review as of 2026-12-09).
+# Dual-mode signing:
+# - When both secrets FNOS_DEVELOPER_KEY and FNOS_DEVELOPER_CERT are configured,
+#   fnpack signs the .fpk with your developer certificate (--key / --cert).
+# - Otherwise it safely falls back to --nosign for local testing builds.
 
 on:
   push:
@@ -83,22 +84,87 @@ jobs:
           sudo mv "$RUNNER_TEMP/fnpack" /usr/local/bin/fnpack
           fnpack --help || fnpack build --help
 
-      - name: Build unsigned .fpk package
+      - name: Build .fpk package
+        id: pack
+        env:
+          FNOS_DEVELOPER_KEY: ${{ secrets.FNOS_DEVELOPER_KEY }}
+          FNOS_DEVELOPER_CERT: ${{ secrets.FNOS_DEVELOPER_CERT }}
         run: |
           find usb-camera -type d -name '__pycache__' -exec rm -rf {} +
           find usb-camera -name '.DS_Store' -delete
           chmod +x usb-camera/cmd/*
-          fnpack build --nosign --directory usb-camera
+
+          KEY_FILE="$RUNNER_TEMP/developer.key"
+          CERT_FILE="$RUNNER_TEMP/developer.crt"
+          trap 'rm -f "$KEY_FILE" "$CERT_FILE"' EXIT
+
+          write_secret_file() {
+            local raw_val="$1"
+            local out_path="$2"
+            local mode="$3"
+            if printf '%s' "$raw_val" | grep -q "-----BEGIN"; then
+              printf '%s\n' "$raw_val" > "$out_path"
+            else
+              printf '%s' "$raw_val" | tr -d '[:space:]' | base64 -d > "$out_path"
+            fi
+            chmod "$mode" "$out_path"
+          }
+
+          VERSION="${{ steps.version.outputs.version }}"
+          SIGNED="false"
+
+          if [ -n "$FNOS_DEVELOPER_KEY" ] && [ -n "$FNOS_DEVELOPER_CERT" ]; then
+            write_secret_file "$FNOS_DEVELOPER_KEY" "$KEY_FILE" 600
+            write_secret_file "$FNOS_DEVELOPER_CERT" "$CERT_FILE" 644
+
+            KEY_PUB="$(openssl pkey -in "$KEY_FILE" -pubout | sha256sum | awk '{print $1}')"
+            CERT_PUB="$(openssl x509 -in "$CERT_FILE" -pubkey -noout | sha256sum | awk '{print $1}')"
+            if [ -z "$KEY_PUB" ] || [ "$KEY_PUB" != "$CERT_PUB" ]; then
+              echo "::error::FNOS_DEVELOPER_KEY and FNOS_DEVELOPER_CERT public keys do not match"
+              exit 1
+            fi
+
+            echo "Signing usb-camera.fpk with fnOS developer certificate..."
+            fnpack build --key "$KEY_FILE" --cert "$CERT_FILE" --directory usb-camera
+            SIGNED="true"
+          else
+            echo "::notice::FNOS_DEVELOPER_KEY or FNOS_DEVELOPER_CERT secret is not set; building unsigned (--nosign) .fpk."
+            fnpack build --nosign --directory usb-camera
+          fi
+
           if [ ! -f usb-camera.fpk ]; then
             echo "::error::fnpack did not produce usb-camera.fpk"
             ls -la
             exit 1
           fi
+
           mkdir -p dist
-          cp usb-camera.fpk "dist/usb-camera-v${{ steps.version.outputs.version }}.fpk"
-          cd dist
-          sha256sum "usb-camera-v${{ steps.version.outputs.version }}.fpk" > "usb-camera-v${{ steps.version.outputs.version }}.fpk.sha256"
-          ls -lh
+          cp usb-camera.fpk "dist/usb-camera-v${VERSION}.fpk"
+          (
+            cd dist
+            sha256sum "usb-camera-v${VERSION}.fpk" > "usb-camera-v${VERSION}.fpk.sha256"
+            ls -lh
+          )
+
+          echo "signed=${SIGNED}" >> "$GITHUB_OUTPUT"
+
+          if [ "$SIGNED" = "true" ]; then
+            printf '%s\n' \
+              "## usb-camera v${VERSION} (fnOS .fpk · 已签名)" \
+              "" \
+              "- 下载 \`usb-camera-v${VERSION}.fpk\`，可在飞牛 fnOS 应用中心直接安装并用于正式签名校验场景。" \
+              "- 该安装包已使用开发者证书（\`fnpack build --key --cert\`）完成签名。" \
+              "- 校验完整性：\`sha256sum -c usb-camera-v${VERSION}.fpk.sha256\`" \
+              > "$RUNNER_TEMP/release-body.md"
+          else
+            printf '%s\n' \
+              "## usb-camera v${VERSION} (fnOS .fpk · 无签名测试包)" \
+              "" \
+              "- 下载 \`usb-camera-v${VERSION}.fpk\` 并通过飞牛 fnOS 应用中心手动/本地安装。" \
+              "- 当前未配置 \`FNOS_DEVELOPER_KEY\` 与 \`FNOS_DEVELOPER_CERT\` Secrets，因此以 \`--nosign\` 构建，仅供本地测试安装。" \
+              "- 校验完整性：\`sha256sum -c usb-camera-v${VERSION}.fpk.sha256\`" \
+              > "$RUNNER_TEMP/release-body.md"
+          fi
 
       - name: Upload .fpk artifact
         uses: actions/upload-artifact@v4
@@ -117,9 +183,4 @@ jobs:
           files: |
             dist/usb-camera-v${{ steps.version.outputs.version }}.fpk
             dist/usb-camera-v${{ steps.version.outputs.version }}.fpk.sha256
-          body: |
-            ## usb-camera v${{ steps.version.outputs.version }} (fnOS .fpk)
-
-            - Download `usb-camera-v${{ steps.version.outputs.version }}.fpk` and install it in fnOS App Center via manual/local install.
-            - This package is **unsigned** (`fnpack build --nosign`): for manual installation and testing only, not for app-store submission.
-            - Verify integrity with the attached `.sha256` file: `sha256sum -c usb-camera-v${{ steps.version.outputs.version }}.fpk.sha256`
+          body_path: ${{ runner.temp }}/release-body.md

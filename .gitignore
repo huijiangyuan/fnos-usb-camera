@@ -12,3 +12,12 @@ venv/
 *.log
 *.pid
 *.tmp
+
+# Signing keys & certificates (never commit)
+developer.key
+developer.csr
+developer.crt
+*.key
+*.pem
+*.p12
+*.pfx
