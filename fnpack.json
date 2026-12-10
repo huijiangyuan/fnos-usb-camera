@@ -28,6 +28,18 @@
       "is_docker": false,
       "service_port": "",
       "releases": {
+        "2.2.1": {
+          "changelog": "v2.2.1：首个官方开发者证书正式签名发行版；包含 6 位数字 PIN 应用隐私锁（移动端数字键盘、每次打开/10分钟/30分钟等有效期策略）、移动侦测分时段布防计划及联动提示。",
+          "updated_at": "2026-12-10T16:53:23+08:00",
+          "os_min_version": "1.1.3100",
+          "packages": {
+            "all": {
+              "download_url": "https://github.com/huijiangyuan/fnos-usb-camera/releases/download/v2.2.1/usb-camera-v2.2.1.fpk",
+              "sha256": "db4d12367f47b2b6505ca4b438132bee386f155b88e4bfc7616d6db3c42e9342",
+              "size": 194760
+            }
+          }
+        },
         "2.2.0": {
           "changelog": "v2.2.0：新增移动侦测分时段布防计划与 6 位数字 PIN 应用隐私锁（支持移动端数字键盘、每次打开/10分钟/30分钟等有效期策略）；延续暗色 NVR 监控台、统一时间轴与图库、核显/独显/CPU 多策略加速、自定义 ROI 移动侦测、按需 AI 识别、go2rtc 推流及企业微信/飞书报警推送。",
           "updated_at": "2026-12-10T11:42:34+08:00",
