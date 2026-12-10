@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta name="color-scheme" content="dark" />
   <title>USB 摄像头 - 飞牛 NAS 监控控制台</title>
-  <link rel="stylesheet" href="styles.css?v=2.1.0" />
+  <link rel="stylesheet" href="styles.css?v=2.2.0" />
 </head>
 <body>
   <div class="app-shell">
@@ -48,7 +48,7 @@
       </nav>
 
       <div class="rail-footer">
-        <span class="ver-chip" id="railVersion">v2.1.0</span>
+        <span class="ver-chip" id="railVersion">v2.2.0</span>
       </div>
     </aside>
 
@@ -70,8 +70,9 @@
         </div>
 
         <div class="ctx-right">
-          <span class="mobile-ver" id="mobileVerBadge">v2.1.0</span>
+          <span class="mobile-ver" id="mobileVerBadge">v2.2.0</span>
           <span class="runtime-pill is-idle" id="pillRuntime">待机 · 0% 占用</span>
+          <button class="btn btn-ghost btn-sm" id="btnQuickLock" hidden title="立即锁定应用">锁定</button>
           <button class="btn btn-ghost btn-sm" id="btnDrawerToggle" title="展开/收起今日动态">
             今日动态 <span class="badge-count" id="recentCountBadge">0</span>
           </button>
@@ -464,6 +465,7 @@
             <button class="snav-btn" data-section="ai">AI 人形 / 宠物识别</button>
             <button class="snav-btn" data-section="rtsp">USB 转 RTSP 推流</button>
             <button class="snav-btn" data-section="notify">报警推送</button>
+            <button class="snav-btn" data-section="security">安全与隐私</button>
             <button class="snav-btn" data-section="about">关于与规划</button>
           </aside>
 
@@ -718,6 +720,53 @@
                     <label for="numMaxClip">单段侦测录像最大时长 (秒)</label>
                     <input type="number" id="numMaxClip" min="15" max="1800" value="120" />
                   </div>
+                </div>
+              </div>
+
+              <div class="setting-group">
+                <div class="setting-row">
+                  <div>
+                    <div class="setting-title">启用侦测布防时段（定时布防）</div>
+                    <div class="muted small">仅在设定的星期与时间窗口内触发移动侦测；开启后台布防时，窗口外自动释放采集进程以实现 0 占用。</div>
+                  </div>
+                  <label class="switch">
+                    <input type="checkbox" id="chkMotionScheduleEnabled" />
+                    <span class="slider"></span>
+                  </label>
+                </div>
+
+                <div class="schedule-box" id="wrapMotionSchedule" hidden>
+                  <div class="grid-2col">
+                    <div class="field-block">
+                      <label for="inpMotionStart">每日布防开始时间</label>
+                      <input type="time" id="inpMotionStart" value="08:00" />
+                    </div>
+                    <div class="field-block">
+                      <label for="inpMotionEnd">每日布防结束时间（支持跨午夜，如 22:00 - 07:00）</label>
+                      <input type="time" id="inpMotionEnd" value="22:00" />
+                    </div>
+                  </div>
+
+                  <div class="field-block">
+                    <div class="row-between">
+                      <label class="field-caption">生效星期</label>
+                      <div class="schedule-presets">
+                        <button type="button" class="btn btn-ghost btn-sm" id="btnSchedPresetAll">每天</button>
+                        <button type="button" class="btn btn-ghost btn-sm" id="btnSchedPresetWork">工作日</button>
+                        <button type="button" class="btn btn-ghost btn-sm" id="btnSchedPresetWeekend">周末</button>
+                      </div>
+                    </div>
+                    <div class="schedule-days-bar" id="motionDaysGroup">
+                      <label class="day-chip"><input type="checkbox" value="0" /><span>周一</span></label>
+                      <label class="day-chip"><input type="checkbox" value="1" /><span>周二</span></label>
+                      <label class="day-chip"><input type="checkbox" value="2" /><span>周三</span></label>
+                      <label class="day-chip"><input type="checkbox" value="3" /><span>周四</span></label>
+                      <label class="day-chip"><input type="checkbox" value="4" /><span>周五</span></label>
+                      <label class="day-chip"><input type="checkbox" value="5" /><span>周六</span></label>
+                      <label class="day-chip"><input type="checkbox" value="6" /><span>周日</span></label>
+                    </div>
+                  </div>
+                  <div class="muted small" id="motionScheduleHint">当前状态：全天候侦测</div>
                 </div>
               </div>
 
@@ -1111,7 +1160,110 @@
               </div>
             </section>
 
-            <!-- Section 7: About & Roadmap -->
+            <!-- Section 7: Security & Privacy Lock -->
+            <section class="settings-panel card" id="sec-security" hidden>
+              <div class="panel-head">
+                <div>
+                  <h2>安全与隐私保护</h2>
+                  <p class="muted small">可选启用应用访问密码：开启后打开网页、读取视频流/回放或调用 API 均需先通过密码解锁（不影响本机 go2rtc 内部桥接）。</p>
+                </div>
+              </div>
+
+              <div class="setting-group">
+                <div class="status-card-row">
+                  <div>
+                    <div class="setting-title">应用访问密码保护</div>
+                    <div class="muted small" id="secAuthDesc">当前未启用独立访问密码，进入应用直接访问监控台。</div>
+                  </div>
+                  <div class="status-card-actions">
+                    <span class="status-badge" id="secAuthBadge">未开启</span>
+                    <button class="btn btn-danger btn-sm" id="btnLockAllDevices" hidden>立即锁定全部设备</button>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Enable Password Form -->
+              <div class="setting-group" id="boxAuthEnable">
+                <div class="setting-title">开启访问密码保护</div>
+                <div class="grid-2col">
+                  <div class="field-block">
+                    <label for="inpAuthNewPass">设置访问密码（4 ~ 64 位）</label>
+                    <input type="password" id="inpAuthNewPass" autocomplete="new-password" placeholder="请输入 4~64 位访问密码" />
+                  </div>
+                  <div class="field-block">
+                    <label for="inpAuthConfirmPass">确认访问密码</label>
+                    <input type="password" id="inpAuthConfirmPass" autocomplete="new-password" placeholder="再次输入访问密码" />
+                  </div>
+                </div>
+                <div class="grid-2col">
+                  <div class="field-block">
+                    <label for="selAuthSessionHoursEnable">解锁会话有效期</label>
+                    <select id="selAuthSessionHoursEnable">
+                      <option value="1">1 小时</option>
+                      <option value="24" selected>24 小时（推荐）</option>
+                      <option value="168">7 天</option>
+                      <option value="720">30 天</option>
+                    </select>
+                  </div>
+                  <div class="field-block" style="justify-content: flex-end;">
+                    <button class="btn btn-primary" id="btnEnableAuth">开启密码保护</button>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Manage Enabled Password -->
+              <div id="boxAuthManage" hidden>
+                <div class="setting-group">
+                  <div class="row-between">
+                    <div>
+                      <div class="setting-title">解锁有效期策略</div>
+                      <div class="muted small">连续输错 5 次密码将自动锁定 60 秒以防止暴力破解。</div>
+                    </div>
+                  </div>
+                  <div class="input-action-row">
+                    <select id="selAuthSessionHours">
+                      <option value="1">1 小时</option>
+                      <option value="24">24 小时（推荐）</option>
+                      <option value="168">7 天</option>
+                      <option value="720">30 天</option>
+                    </select>
+                    <button class="btn btn-secondary btn-sm" id="btnUpdateAuthSession">保存有效期</button>
+                  </div>
+                </div>
+
+                <div class="setting-group">
+                  <div class="setting-title">修改访问密码</div>
+                  <div class="grid-3col">
+                    <div class="field-block">
+                      <label for="inpAuthCurPass">当前密码</label>
+                      <input type="password" id="inpAuthCurPass" autocomplete="current-password" placeholder="当前访问密码" />
+                    </div>
+                    <div class="field-block">
+                      <label for="inpAuthChangeNew">新密码（4 ~ 64 位）</label>
+                      <input type="password" id="inpAuthChangeNew" autocomplete="new-password" placeholder="输入新密码" />
+                    </div>
+                    <div class="field-block">
+                      <label for="inpAuthChangeConfirm">确认新密码</label>
+                      <input type="password" id="inpAuthChangeConfirm" autocomplete="new-password" placeholder="再次输入新密码" />
+                    </div>
+                  </div>
+                  <div>
+                    <button class="btn btn-primary btn-sm" id="btnChangeAuthPass">更新访问密码</button>
+                  </div>
+                </div>
+
+                <div class="setting-group">
+                  <div class="setting-title">关闭密码保护</div>
+                  <p class="muted small">验证当前密码后将关闭访问锁屏与接口鉴权限制。</p>
+                  <div class="input-action-row">
+                    <input type="password" id="inpAuthDisablePass" autocomplete="current-password" placeholder="输入当前密码确认关闭" />
+                    <button class="btn btn-danger btn-sm" id="btnDisableAuth">验证并关闭保护</button>
+                  </div>
+                </div>
+              </div>
+            </section>
+
+            <!-- Section 8: About & Roadmap -->
             <section class="settings-panel card" id="sec-about" hidden>
               <div class="panel-head">
                 <div>
@@ -1128,9 +1280,11 @@
               </div>
 
               <div class="roadmap-box">
-                <h3>V3 后续路线规划</h3>
+                <h3>下一期 V4 规划：Agent 智能访问与 Home Assistant 联动</h3>
                 <p class="muted small">
-                  已上线企业微信图文与飞书机器人主动报警推送（含冷却与静默时段控制）；后续将按需扩展自定义 Webhook 模板及邮件附图告警通道。
+                  在已完成 V3 报警推送、定时布防与隐私密码锁的基础上，下一阶段将规划：
+                  (1) <strong>AI Agent 访问能力</strong>（MCP / OpenAPI + 分级只读/布防 Token，支持 Agent 一键布防/撤防、查询时间轴事件与抓拍取图）；
+                  (2) <strong>Home Assistant 深度联动</strong>（MQTT Discovery 自动发现摄像头与侦测/AI 传感器、联动离家/回家自动布防及状态看板，详见仓库 <code>docs/ROADMAP.md</code>）。
                 </p>
               </div>
             </section>
@@ -1161,7 +1315,29 @@
     </div>
   </dialog>
 
+  <!-- Fullscreen Privacy Lock Overlay -->
+  <div class="auth-lock-overlay" id="authLockOverlay" hidden>
+    <div class="auth-lock-card card">
+      <div class="auth-lock-emblem" aria-hidden="true">
+        <svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+          <rect x="4" y="11" width="16" height="10" rx="2" />
+          <path d="M8 11V7a4 4 0 0 1 8 0v4" />
+        </svg>
+      </div>
+      <h2>USB 摄像头已启用隐私锁定</h2>
+      <p class="muted small auth-sub">请输入访问密码以进入实时监控、录像回放与系统设置</p>
+      <div class="field-block" style="width: 100%; text-align: left;">
+        <div class="input-action-row">
+          <input type="password" id="inpUnlockPassword" autocomplete="current-password" placeholder="输入访问密码" />
+          <button type="button" class="btn btn-ghost btn-sm" id="btnToggleUnlockVis">显示</button>
+        </div>
+      </div>
+      <div class="auth-error" id="authLockError" hidden></div>
+      <button class="btn btn-primary" id="btnUnlockApp" style="width: 100%; min-height: 40px;">解锁进入控制台</button>
+    </div>
+  </div>
+
   <div class="toast-container" id="toastContainer"></div>
-  <script src="app.js?v=2.1.0"></script>
+  <script src="app.js?v=2.2.0"></script>
 </body>
 </html>

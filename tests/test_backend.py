@@ -20,6 +20,7 @@ SERVER_DIR = Path(__file__).resolve().parent.parent / "usb-camera" / "app" / "se
 sys.path.insert(0, str(SERVER_DIR))
 
 import ai_detector  # noqa: E402
+import auth_manager  # noqa: E402
 import gpu_manager  # noqa: E402
 import main as srv_main  # noqa: E402
 import notifier  # noqa: E402
@@ -1093,6 +1094,122 @@ class TestAlertNotifier(unittest.TestCase):
         disp_mock.assert_called_once()
         self.assertEqual(disp_mock.call_args.kwargs["event_kind"], "ai_person")
         self.assertEqual(disp_mock.call_args.kwargs["jpeg_bytes"], b"\xff\xd8MOCK\xff\xd9")
+
+
+class TestMotionScheduleAndAuth(unittest.TestCase):
+    def test_is_in_motion_schedule_same_day_cross_midnight_and_weekdays(self) -> None:
+        # Disabled -> always active
+        self.assertTrue(storage.is_in_motion_schedule({"motion_schedule_enabled": False}, now_dt=dt.datetime(2026, 12, 10, 3, 0)))
+
+        # Same-day window on Thursday (weekday=3)
+        st_day = {
+            "motion_schedule_enabled": True,
+            "motion_schedule_start": "09:00",
+            "motion_schedule_end": "18:00",
+            "motion_schedule_days": [0, 1, 2, 3, 4],  # Mon..Fri
+        }
+        self.assertTrue(storage.is_in_motion_schedule(st_day, now_dt=dt.datetime(2026, 12, 10, 10, 0)))  # Thu inside
+        self.assertFalse(storage.is_in_motion_schedule(st_day, now_dt=dt.datetime(2026, 12, 10, 18, 0)))  # Thu boundary end
+        self.assertFalse(storage.is_in_motion_schedule(st_day, now_dt=dt.datetime(2026, 12, 12, 10, 0)))  # Sat outside days
+
+        # Cross-midnight window on Friday only (22:00 Fri -> 07:00 Sat morning)
+        st_night = {
+            "motion_schedule_enabled": True,
+            "motion_schedule_start": "22:00",
+            "motion_schedule_end": "07:00",
+            "motion_schedule_days": [4],  # Friday
+        }
+        self.assertTrue(storage.is_in_motion_schedule(st_night, now_dt=dt.datetime(2026, 12, 11, 23, 30)))  # Fri night
+        self.assertTrue(storage.is_in_motion_schedule(st_night, now_dt=dt.datetime(2026, 12, 12, 5, 0)))   # Sat 05:00 spillover from Fri
+        self.assertFalse(storage.is_in_motion_schedule(st_night, now_dt=dt.datetime(2026, 12, 12, 7, 0)))  # Sat 07:00 ended
+        self.assertFalse(storage.is_in_motion_schedule(st_night, now_dt=dt.datetime(2026, 12, 12, 23, 0))) # Sat night not armed
+
+        # Empty days -> always False
+        self.assertFalse(
+            storage.is_in_motion_schedule(
+                {"motion_schedule_enabled": True, "motion_schedule_start": "00:00", "motion_schedule_end": "23:59", "motion_schedule_days": []},
+                now_dt=dt.datetime(2026, 12, 10, 12, 0),
+            )
+        )
+
+    def test_session_skips_motion_outside_schedule_and_idle_should_run(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        st = storage.StorageManager(etc_dir=tmp.name, data_var=tmp.name, share_paths="", accessible_paths="")
+        st.update_settings(
+            {
+                "motion_enabled": True,
+                "motion_background_armed": True,
+                "motion_schedule_enabled": True,
+                "motion_schedule_start": "08:00",
+                "motion_schedule_end": "20:00",
+                "motion_schedule_days": [0, 1, 2, 3, 4],
+            }
+        )
+        n = notifier.AlertNotifier()
+        sess = stream_manager.CameraSession(
+            device="/dev/video0",
+            camera_name="MockCam",
+            ffmpeg_bin="/usr/bin/ffmpeg",
+            storage=st,
+            encoder_resolver=lambda: {"encoder": "libx264", "device": ""},
+            ai_manager=ai_detector.AiManager(data_var=Path(tmp.name)),
+            notifier=n,
+        )
+        sess._running = True
+        sess._gen = 1
+
+        with mock.patch.object(sess, "is_motion_schedule_active", return_value=False):
+            self.assertFalse(sess.should_run())
+            with mock.patch.object(n, "dispatch_event") as disp_mock:
+                sess._handle_motion_frame(b"\x80" * (16 * 12), 1)
+            disp_mock.assert_not_called()
+            self.assertIsNone(sess._recorder)
+            self.assertTrue(sess._last_motion_event.get("outside_schedule"))
+
+    def test_auth_manager_password_tokens_versioning_and_rate_limit(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        am = auth_manager.AuthManager(data_var=Path(tmp.name))
+
+        pw_hash = auth_manager.hash_password("nas-secret-123")
+        self.assertTrue(pw_hash.startswith("pbkdf2_sha256$"))
+        self.assertTrue(auth_manager.verify_password("nas-secret-123", pw_hash))
+        self.assertFalse(auth_manager.verify_password("wrong-pass", pw_hash))
+
+        tok, max_age = am.issue_token(auth_version=2, session_hours=24, now=1000.0)
+        self.assertEqual(max_age, 24 * 3600)
+        self.assertTrue(am.verify_token(tok, expected_version=2, now=1500.0))
+        self.assertFalse(am.verify_token(tok, expected_version=3, now=1500.0))  # lock-all version bump invalidates
+        self.assertFalse(am.verify_token(tok, expected_version=2, now=1000.0 + max_age + 5))  # expired
+        self.assertFalse(am.verify_token(tok + "tamper", expected_version=2, now=1500.0))
+
+        # Rate limit after 5 failures within window
+        for i in range(4):
+            self.assertEqual(am.record_failure("u:1", now=2000.0 + i), 0)
+            self.assertTrue(am.check_rate_limit("u:1", now=2000.0 + i)[0])
+        lock_sec = am.record_failure("u:1", now=2005.0)
+        self.assertEqual(lock_sec, 60)
+        allowed, retry = am.check_rate_limit("u:1", now=2010.0)
+        self.assertFalse(allowed)
+        self.assertGreater(retry, 0)
+        self.assertTrue(am.check_rate_limit("u:1", now=2070.0)[0])
+
+    def test_storage_protects_auth_keys_and_strips_password_hash(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        st = storage.StorageManager(etc_dir=tmp.name, data_var=tmp.name, share_paths="", accessible_paths="")
+
+        # Unprivileged update_settings MUST ignore auth_enabled/auth_password_hash
+        st.update_settings({"auth_enabled": True, "auth_password_hash": "hacked"})
+        self.assertFalse(st.get_settings()["auth_enabled"])
+        self.assertEqual(st.get_settings()["auth_password_hash"], "")
+
+        # Authorized internal call sets auth keys, but get_public_settings strips hash
+        st.update_settings({"auth_enabled": True, "auth_password_hash": "pbkdf2_sha256$200000$aa$bb"}, allow_auth_keys=True)
+        pub = st.get_public_settings()
+        self.assertTrue(pub["auth_enabled"])
+        self.assertNotIn("auth_password_hash", pub)
 
 
 if __name__ == "__main__":

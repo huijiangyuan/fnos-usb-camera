@@ -18,7 +18,7 @@ from gpu_manager import GpuManager
 from notifier import AlertNotifier
 from recorder import MotionDetector, MotionSampler, Mp4Recorder
 from rtsp_manager import RtspManager
-from storage import StorageManager
+from storage import StorageManager, is_in_motion_schedule
 from v4l2_probe import scan_cameras
 
 SOI = b"\xff\xd8"
@@ -140,6 +140,10 @@ class CameraSession:
         self.motion_background_armed = bool(settings.get("motion_background_armed", False))
         self.motion_cooldown_sec = int(settings.get("motion_cooldown_sec", 10))
         self.motion_max_clip_sec = int(settings.get("motion_max_clip_sec", 120))
+        self.motion_schedule_enabled = bool(settings.get("motion_schedule_enabled", False))
+        self.motion_schedule_start = str(settings.get("motion_schedule_start") or "08:00")
+        self.motion_schedule_end = str(settings.get("motion_schedule_end") or "22:00")
+        self.motion_schedule_days = list(settings.get("motion_schedule_days") or [0, 1, 2, 3, 4, 5, 6])
         self._detector = MotionDetector(
             sensitivity=int(settings.get("motion_sensitivity", 55)),
             roi_mask=settings.get("motion_roi_mask"),
@@ -161,10 +165,29 @@ class CameraSession:
         self._last_ai_hit_ts = 0.0
         self._last_ai_result: dict[str, Any] = {"detections": [], "tags": [], "ms": 0}
 
-    def should_run(self) -> bool:
-        return bool(self._viewers) or self.manual_recording or (
-            (self.motion_enabled or self.ai_enabled) and self.motion_background_armed
+    def is_motion_schedule_active(self, now_dt: datetime | None = None) -> bool:
+        return is_in_motion_schedule(
+            {
+                "motion_schedule_enabled": self.motion_schedule_enabled,
+                "motion_schedule_start": self.motion_schedule_start,
+                "motion_schedule_end": self.motion_schedule_end,
+                "motion_schedule_days": self.motion_schedule_days,
+            },
+            now_dt=now_dt,
         )
+
+    def should_run(self) -> bool:
+        in_sched = self.is_motion_schedule_active()
+        motion_armed = self.motion_enabled and self.motion_background_armed and in_sched
+        ai_armed = self.ai_enabled and self.motion_background_armed and (in_sched if self.motion_schedule_enabled else True)
+        return bool(self._viewers) or self.manual_recording or motion_armed or ai_armed
+
+    def sync_schedule_state(self) -> None:
+        with self._lock:
+            if self._running and not self.should_run():
+                self._schedule_idle_stop(1.0)
+            elif not self._running and self.should_run():
+                self._start_pipeline_locked()
 
     def _cancel_idle_timer(self) -> None:
         if self._idle_timer is not None:
@@ -251,6 +274,10 @@ class CameraSession:
             self.motion_background_armed = bool(settings.get("motion_background_armed", False))
             self.motion_cooldown_sec = int(settings.get("motion_cooldown_sec", 10))
             self.motion_max_clip_sec = int(settings.get("motion_max_clip_sec", 120))
+            self.motion_schedule_enabled = bool(settings.get("motion_schedule_enabled", False))
+            self.motion_schedule_start = str(settings.get("motion_schedule_start") or "08:00")
+            self.motion_schedule_end = str(settings.get("motion_schedule_end") or "22:00")
+            self.motion_schedule_days = list(settings.get("motion_schedule_days") or [0, 1, 2, 3, 4, 5, 6])
             self._detector.set_sensitivity(int(settings.get("motion_sensitivity", 55)))
             self._detector.set_light_suppression(bool(settings.get("motion_light_suppression", True)))
             self._detector.set_roi_mask(settings.get("motion_roi_mask"))
@@ -749,6 +776,18 @@ class CameraSession:
         with self._lock:
             if gen != self._gen or not self.motion_enabled:
                 return
+            if not self.is_motion_schedule_active():
+                self._detector.reset()
+                self._last_motion_event = {
+                    "triggered": False,
+                    "score": 0.0,
+                    "changed_ratio": 0.0,
+                    "light_jump": False,
+                    "outside_schedule": True,
+                }
+                self._check_motion_clip_timers_locked(now)
+                self._broadcast_event_locked({"type": "motion", "data": self._last_motion_event})
+                return
             res = self._detector.process_frame(gray, now=now)
             self._last_motion_event = res
             if res["triggered"]:
@@ -847,6 +886,7 @@ class CameraSession:
                 "manual_recording": self.manual_recording,
                 "motion_enabled": self.motion_enabled,
                 "motion_background_armed": self.motion_background_armed,
+                "motion_schedule_active": self.is_motion_schedule_active(),
                 "motion": self._last_motion_event,
                 "ai_enabled": self.ai_enabled,
                 "ai": self._last_ai_result,
@@ -880,10 +920,35 @@ class StreamManager:
         self._sessions: dict[str, CameraSession] = {}
         self._cached_scan: dict[str, Any] = {"cameras": [], "count": 0, "errors": [], "fingerprint": "", "raw_nodes": []}
         self._last_scan_ts = 0.0
+        self._stop_event = threading.Event()
 
         # Initial sync for RTSP if enabled in persisted settings
         self.get_cameras(force=True)
         self.rtsp_manager.sync(self.storage.get_settings(), self._cached_scan["cameras"])
+        threading.Thread(target=self._schedule_watchdog_loop, daemon=True).start()
+
+    def _schedule_watchdog_loop(self) -> None:
+        while not self._stop_event.wait(15.0):
+            try:
+                settings = self.storage.get_settings()
+                with self._lock:
+                    sessions = list(self._sessions.values())
+                for s in sessions:
+                    s.sync_schedule_state()
+                if (
+                    not sessions
+                    and settings.get("motion_background_armed")
+                    and (settings.get("motion_enabled") or settings.get("ai_enabled"))
+                    and is_in_motion_schedule(settings)
+                ):
+                    cams = self.get_cameras(force=False).get("cameras", [])
+                    if cams:
+                        pref = str(settings.get("preferred_device") or "")
+                        target = next((c["device"] for c in cams if c["device"] == pref), cams[0]["device"])
+                        sess = self.get_or_create_session(target)
+                        sess.sync_schedule_state()
+            except Exception:
+                pass
 
     def active_encoder(self, refresh_gpu: bool = False) -> dict[str, Any]:
         return self.gpu_manager.resolve(self.storage.get_settings(), refresh=refresh_gpu)
@@ -972,7 +1037,7 @@ class StreamManager:
             self.ai_manager.stop()
         if rtsp_changed:
             self.rtsp_manager.sync(updated, cams, force_restart=True)
-        return updated
+        return self.storage.get_public_settings()
 
     def capture_snapshot(
         self,
@@ -1088,6 +1153,7 @@ class StreamManager:
         }
 
     def shutdown(self) -> None:
+        self._stop_event.set()
         with self._lock:
             for sess in self._sessions.values():
                 sess.stop_all()

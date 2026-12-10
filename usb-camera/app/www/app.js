@@ -7,12 +7,35 @@
     return p.replace(/\/+$/, "");
   })();
 
-  const apiUrl = (sub) => `${BASE_PATH}${sub.startsWith("/") ? sub : "/" + sub}`;
+  const apiUrl = (sub) => {
+    const base = `${BASE_PATH}${sub.startsWith("/") ? sub : "/" + sub}`;
+    if (!state.authToken || base.includes("token=")) return base;
+    const sep = base.includes("?") ? "&" : "?";
+    return `${base}${sep}token=${encodeURIComponent(state.authToken)}`;
+  };
   const wsStreamUrl = (params) => {
     const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-    const qs = new URLSearchParams(params).toString();
+    const qsObj = { ...params };
+    if (state.authToken) qsObj.token = state.authToken;
+    const qs = new URLSearchParams(qsObj).toString();
     return `${proto}//${window.location.host}${BASE_PATH}/ws/stream?${qs}`;
   };
+
+  function safeReadToken() {
+    try {
+      return localStorage.getItem("usbcam_auth_token") || "";
+    } catch (_e) {
+      return "";
+    }
+  }
+
+  function safeSaveToken(tok) {
+    state.authToken = tok || "";
+    try {
+      if (tok) localStorage.setItem("usbcam_auth_token", tok);
+      else localStorage.removeItem("usbcam_auth_token");
+    } catch (_e) {}
+  }
 
   const todayDateStr = () => {
     const d = new Date();
@@ -44,6 +67,10 @@
     sessionState: null,
     lastSessionId: "",
     lastStateSeq: 0,
+    authEnabled: false,
+    authUnlocked: true,
+    authToken: safeReadToken(),
+    pollTimersStarted: false,
     aiDetections: [],
     recTickTimer: null,
     // Timeline
@@ -107,11 +134,16 @@
   }
 
   async function apiJson(path, options = {}) {
+    const hdrs = { "Content-Type": "application/json", ...(options.headers || {}) };
+    if (state.authToken) hdrs["X-Auth-Token"] = state.authToken;
     const res = await fetch(apiUrl(path), {
-      headers: { "Content-Type": "application/json", ...(options.headers || {}) },
+      headers: hdrs,
       ...options,
     });
     const data = await res.json().catch(() => ({}));
+    if (res.status === 401 && data.locked) {
+      showAuthLock("会话已锁定或已过期，请重新输入访问密码");
+    }
     if (!res.ok || data.ok === false) {
       throw new Error(data.error || data.message || `请求失败 (${res.status})`);
     }
@@ -228,9 +260,11 @@
     try {
       const data = await apiJson("/api/status");
       state.statusPayload = data;
-      $("railVersion").textContent = `v${data.version || "2.1.0"}`;
-      if ($("mobileVerBadge")) $("mobileVerBadge").textContent = `v${data.version || "2.1.0"}`;
-      $("aboutVersion").textContent = `v${data.version || "2.1.0"}`;
+      $("railVersion").textContent = `v${data.version || "2.2.0"}`;
+      if ($("mobileVerBadge")) $("mobileVerBadge").textContent = `v${data.version || "2.2.0"}`;
+      $("aboutVersion").textContent = `v${data.version || "2.2.0"}`;
+      state.authEnabled = Boolean(data.auth?.enabled);
+      if ($("btnQuickLock")) $("btnQuickLock").hidden = !state.authEnabled;
       $("aboutFfmpeg").textContent = data.ffmpeg_exists ? data.ffmpeg_bin : `缺失: ${data.ffmpeg_bin}`;
       $("aboutEncoder").textContent = data.active_encoder?.gpu_name || data.hw_encoder || "libx264";
       $("aboutUser").textContent = data.user?.username || "admin";
@@ -1474,6 +1508,15 @@
     state.roiInvertDraft = Boolean(st.motion_roi_invert);
     const roiSemRadio = document.querySelector(`input[name="roiSemantics"][value="${state.roiInvertDraft ? "ignore" : "alert"}"]`);
     if (roiSemRadio) roiSemRadio.checked = true;
+    $("chkMotionScheduleEnabled").checked = Boolean(st.motion_schedule_enabled);
+    $("inpMotionStart").value = st.motion_schedule_start || "08:00";
+    $("inpMotionEnd").value = st.motion_schedule_end || "22:00";
+    $("wrapMotionSchedule").hidden = !st.motion_schedule_enabled;
+    const schedDays = Array.isArray(st.motion_schedule_days) ? st.motion_schedule_days.map(Number) : [0, 1, 2, 3, 4, 5, 6];
+    document.querySelectorAll('#motionDaysGroup input[type="checkbox"]').forEach((chk) => {
+      chk.checked = schedDays.includes(Number(chk.value));
+    });
+    updateMotionScheduleHint(data.motion_schedule_active);
     renderRoiCanvas();
 
     // 4. AI
@@ -1520,6 +1563,89 @@
     $("inpFeishuWebhook").value = st.notify_feishu_webhook || "";
     $("inpFeishuSecret").value = st.notify_feishu_secret || "";
     renderNotifyStatus(data.notify || {});
+
+    // 7. Security & Privacy Lock
+    renderSecuritySection(st);
+  }
+
+  function updateMotionScheduleHint(activeFromServer) {
+    const hint = $("motionScheduleHint");
+    if (!hint) return;
+    if (!$("chkMotionScheduleEnabled").checked) {
+      hint.textContent = "当前状态：全天候侦测（未限定时段）";
+      return;
+    }
+    const active = typeof activeFromServer === "boolean" ? activeFromServer : Boolean(state.statusPayload?.motion_schedule_active);
+    const s = $("inpMotionStart").value || "08:00";
+    const e = $("inpMotionEnd").value || "22:00";
+    hint.textContent = `布防窗口 ${s} - ${e} · 当前${active ? "处于布防时段内（活跃）" : "处于布防时段外（暂停侦测 / 后台 0 占用）"}`;
+  }
+
+  function renderSecuritySection(st) {
+    const enabled = Boolean(st?.auth_enabled);
+    const hrs = String(st?.auth_session_hours || 24);
+    state.authEnabled = enabled;
+    if ($("btnQuickLock")) $("btnQuickLock").hidden = !enabled;
+
+    const badge = $("secAuthBadge");
+    const desc = $("secAuthDesc");
+    const btnLockAll = $("btnLockAllDevices");
+    const boxEn = $("boxAuthEnable");
+    const boxMgr = $("boxAuthManage");
+    if (!badge) return;
+
+    if (enabled) {
+      badge.textContent = "已启用密码保护";
+      badge.className = "status-badge ready";
+      desc.textContent = `进入应用需密码解锁 · 会话有效期 ${hrs} 小时 · 连续输错 5 次锁定 60 秒`;
+      if (btnLockAll) btnLockAll.hidden = false;
+      if (boxEn) boxEn.hidden = true;
+      if (boxMgr) boxMgr.hidden = false;
+      if ($("selAuthSessionHours")) $("selAuthSessionHours").value = hrs;
+    } else {
+      badge.textContent = "未开启";
+      badge.className = "status-badge";
+      desc.textContent = "当前未启用独立访问密码，进入应用直接访问监控台。";
+      if (btnLockAll) btnLockAll.hidden = true;
+      if (boxEn) boxEn.hidden = false;
+      if (boxMgr) boxMgr.hidden = true;
+    }
+    ["inpAuthNewPass", "inpAuthConfirmPass", "inpAuthCurPass", "inpAuthChangeNew", "inpAuthChangeConfirm", "inpAuthDisablePass"].forEach((id) => {
+      if ($(id)) $(id).value = "";
+    });
+  }
+
+  function showAuthLock(errMsg = "") {
+    state.authUnlocked = false;
+    disconnectWs();
+    if (state.mobileFsActive) exitMobileLandscapeFs();
+    const ov = $("authLockOverlay");
+    const errEl = $("authLockError");
+    if (ov) ov.hidden = false;
+    if (errEl) {
+      if (errMsg) {
+        errEl.textContent = errMsg;
+        errEl.hidden = false;
+      } else {
+        errEl.hidden = true;
+        errEl.textContent = "";
+      }
+    }
+    if ($("inpUnlockPassword")) {
+      $("inpUnlockPassword").value = "";
+      setTimeout(() => $("inpUnlockPassword")?.focus(), 40);
+    }
+  }
+
+  function hideAuthLock() {
+    state.authUnlocked = true;
+    const ov = $("authLockOverlay");
+    const errEl = $("authLockError");
+    if (ov) ov.hidden = true;
+    if (errEl) {
+      errEl.hidden = true;
+      errEl.textContent = "";
+    }
   }
 
   function renderNotifyStatus(notify) {
@@ -2381,8 +2507,28 @@
       renderRoiCanvas();
     });
     $("btnRoiRefreshBg").addEventListener("click", refreshRoiBackground);
+    $("chkMotionScheduleEnabled").addEventListener("change", (e) => {
+      $("wrapMotionSchedule").hidden = !e.target.checked;
+      updateMotionScheduleHint();
+    });
+    const setPresetDays = (daysArr) => {
+      document.querySelectorAll('#motionDaysGroup input[type="checkbox"]').forEach((chk) => {
+        chk.checked = daysArr.includes(Number(chk.value));
+      });
+    };
+    $("btnSchedPresetAll").addEventListener("click", () => setPresetDays([0, 1, 2, 3, 4, 5, 6]));
+    $("btnSchedPresetWork").addEventListener("click", () => setPresetDays([0, 1, 2, 3, 4]));
+    $("btnSchedPresetWeekend").addEventListener("click", () => setPresetDays([5, 6]));
     $("btnSaveMotion").addEventListener("click", async () => {
       if (state.roiCurrentPoly.length >= 3) commitCurrentPoly();
+      const schedDays = [];
+      document.querySelectorAll('#motionDaysGroup input[type="checkbox"]:checked').forEach((chk) => {
+        schedDays.push(Number(chk.value));
+      });
+      if ($("chkMotionScheduleEnabled").checked && schedDays.length === 0) {
+        toast("请至少勾选 1 个生效星期", "warn");
+        return;
+      }
       try {
         await saveSettingsPatch({
           motion_enabled: $("chkMotionEnabled").checked,
@@ -2391,11 +2537,16 @@
           motion_sensitivity: Number($("rngSensitivity").value || 55),
           motion_cooldown_sec: Number($("numCooldown").value || 10),
           motion_max_clip_sec: Number($("numMaxClip").value || 120),
+          motion_schedule_enabled: $("chkMotionScheduleEnabled").checked,
+          motion_schedule_start: $("inpMotionStart").value || "08:00",
+          motion_schedule_end: $("inpMotionEnd").value || "22:00",
+          motion_schedule_days: schedDays,
           motion_roi_polygons: state.roiPolygonsDraft,
           motion_roi_invert: state.roiInvertDraft,
         });
         drawOverlayCanvas();
-        toast("移动侦测与自定义 ROI 区域已保存");
+        toast("移动侦测、布防时段与 ROI 设置已保存");
+        await loadStatus(true);
       } catch (err) {
         toast(`保存失败: ${err.message}`, "err");
       }
@@ -2668,6 +2819,167 @@
     $("btnTestFeishu").addEventListener("click", (e) => runNotifyTest("feishu", e.currentTarget));
     $("btnRefreshNotify").addEventListener("click", () => loadStatus(true));
 
+    // Settings Section 7: Security & Privacy Lock
+    wireSecretToggle("btnToggleUnlockVis", "inpUnlockPassword");
+
+    const attemptUnlock = async () => {
+      const pw = $("inpUnlockPassword").value;
+      const errEl = $("authLockError");
+      if (!pw) {
+        errEl.textContent = "请输入访问密码";
+        errEl.hidden = false;
+        return;
+      }
+      const btn = $("btnUnlockApp");
+      btn.disabled = true;
+      btn.textContent = "验证中...";
+      try {
+        const res = await fetch(apiUrl("/api/auth/unlock"), {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ password: pw }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || data.ok === false) {
+          throw new Error(data.error || "密码验证失败");
+        }
+        if (data.token) safeSaveToken(data.token);
+        hideAuthLock();
+        await bootWorkspace();
+        toast("已解锁进入控制台");
+      } catch (err) {
+        errEl.textContent = err.message;
+        errEl.hidden = false;
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "解锁进入控制台";
+      }
+    };
+    $("btnUnlockApp").addEventListener("click", attemptUnlock);
+    $("inpUnlockPassword").addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        attemptUnlock();
+      }
+    });
+
+    $("btnQuickLock").addEventListener("click", async () => {
+      try {
+        await fetch(apiUrl("/api/auth/logout"), { method: "POST" });
+      } catch (_e) {}
+      safeSaveToken("");
+      showAuthLock("");
+    });
+
+    $("btnEnableAuth").addEventListener("click", async () => {
+      const p1 = $("inpAuthNewPass").value;
+      const p2 = $("inpAuthConfirmPass").value;
+      if (p1.length < 4 || p1.length > 64) {
+        toast("密码长度须在 4 ~ 64 位之间", "warn");
+        return;
+      }
+      if (p1 !== p2) {
+        toast("两次输入的密码不一致", "warn");
+        return;
+      }
+      try {
+        const res = await apiJson("/api/auth/config", {
+          method: "POST",
+          body: JSON.stringify({
+            action: "enable",
+            new_password: p1,
+            session_hours: Number($("selAuthSessionHoursEnable").value || 24),
+          }),
+        });
+        if (res.token) safeSaveToken(res.token);
+        toast("已开启应用访问密码保护");
+        await loadStatus(true);
+      } catch (err) {
+        toast(`开启失败: ${err.message}`, "err");
+      }
+    });
+
+    $("btnUpdateAuthSession").addEventListener("click", async () => {
+      try {
+        const res = await apiJson("/api/auth/config", {
+          method: "POST",
+          body: JSON.stringify({
+            action: "update_session",
+            session_hours: Number($("selAuthSessionHours").value || 24),
+          }),
+        });
+        if (res.token) safeSaveToken(res.token);
+        toast("会话有效期已更新");
+        await loadStatus(true);
+      } catch (err) {
+        toast(`更新失败: ${err.message}`, "err");
+      }
+    });
+
+    $("btnChangeAuthPass").addEventListener("click", async () => {
+      const cur = $("inpAuthCurPass").value;
+      const n1 = $("inpAuthChangeNew").value;
+      const n2 = $("inpAuthChangeConfirm").value;
+      if (!cur) {
+        toast("请填写当前访问密码", "warn");
+        return;
+      }
+      if (n1.length < 4 || n1.length > 64) {
+        toast("新密码长度须在 4 ~ 64 位之间", "warn");
+        return;
+      }
+      if (n1 !== n2) {
+        toast("两次输入的新密码不一致", "warn");
+        return;
+      }
+      try {
+        const res = await apiJson("/api/auth/config", {
+          method: "POST",
+          body: JSON.stringify({
+            action: "change",
+            current_password: cur,
+            new_password: n1,
+          }),
+        });
+        if (res.token) safeSaveToken(res.token);
+        toast("访问密码已更新（其他设备需重新输入新密码）");
+        await loadStatus(true);
+      } catch (err) {
+        toast(`修改失败: ${err.message}`, "err");
+      }
+    });
+
+    $("btnDisableAuth").addEventListener("click", async () => {
+      const cur = $("inpAuthDisablePass").value;
+      if (!cur) {
+        toast("请输入当前访问密码以确认关闭", "warn");
+        return;
+      }
+      try {
+        await apiJson("/api/auth/config", {
+          method: "POST",
+          body: JSON.stringify({ action: "disable", current_password: cur }),
+        });
+        safeSaveToken("");
+        toast("已关闭访问密码保护");
+        await loadStatus(true);
+      } catch (err) {
+        toast(`关闭失败: ${err.message}`, "err");
+      }
+    });
+
+    $("btnLockAllDevices").addEventListener("click", () => {
+      askConfirm("立即锁定全部设备", "所有已解锁的 PC 与手机端将立刻退出并需重新输入密码，确定继续吗？", async () => {
+        try {
+          await apiJson("/api/auth/lock-all", { method: "POST", body: "{}" });
+          safeSaveToken("");
+          showAuthLock("已注销全部登录会话，请重新解锁");
+        } catch (err) {
+          toast(`操作失败: ${err.message}`, "err");
+        }
+      });
+    });
+
     // Native Dialogs
     const dlgConfirm = $("dlgConfirm");
     wireDialogDismissFallback(dlgConfirm);
@@ -2685,17 +2997,40 @@
   }
 
   // ---- Init & Hotplug Poll ----
-  async function init() {
-    syncDrawerState();
-    bindEvents();
+  async function bootWorkspace() {
     await loadStatus(true);
     await scanCameras(true);
     await loadRecentEvents();
+    if (!state.pollTimersStarted) {
+      state.pollTimersStarted = true;
+      setInterval(() => {
+        if (state.authUnlocked) scanCameras(false);
+      }, 3000);
+      setInterval(() => {
+        if (state.authUnlocked) loadStatus(false);
+      }, 5000);
+    }
+  }
 
-    // Hotplug scan every 3 seconds
-    setInterval(() => scanCameras(false), 3000);
-    // Periodic status refresh every 5 seconds
-    setInterval(() => loadStatus(false), 5000);
+  async function init() {
+    syncDrawerState();
+    bindEvents();
+    try {
+      const res = await fetch(apiUrl("/api/auth/status"));
+      const authSt = await res.json().catch(() => ({}));
+      state.authEnabled = Boolean(authSt.auth_enabled);
+      if ($("btnQuickLock")) $("btnQuickLock").hidden = !state.authEnabled;
+      if (state.authEnabled && !authSt.unlocked) {
+        safeSaveToken("");
+        showAuthLock("");
+        return;
+      }
+      hideAuthLock();
+      await bootWorkspace();
+    } catch (_e) {
+      hideAuthLock();
+      await bootWorkspace();
+    }
   }
 
   init();

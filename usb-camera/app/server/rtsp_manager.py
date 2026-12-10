@@ -205,7 +205,8 @@ class RtspManager:
                     f"--socket {self.socket_path} "
                     f"--device {dev} "
                     f"--rtsp-url {{output}} "
-                    f"--ffmpeg {self.ffmpeg_bin}"
+                    f"--ffmpeg {self.ffmpeg_bin} "
+                    f"--token-file {self.data_var / '.bridge_token'}"
                 )
                 lines.append(f"  {pname}:")
                 lines.append(f"    - {_yaml_quote(cmd)}")

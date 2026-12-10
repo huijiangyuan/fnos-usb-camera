@@ -6,6 +6,8 @@ from __future__ import annotations
 import argparse
 import base64
 import hashlib
+import hmac
+import http.cookies
 import json
 import mimetypes
 import os
@@ -26,11 +28,12 @@ SERVER_DIR = Path(__file__).resolve().parent
 if str(SERVER_DIR) not in sys.path:
     sys.path.insert(0, str(SERVER_DIR))
 
-from storage import StorageManager, resolve_safe_child, test_custom_path
+from auth_manager import AuthManager, hash_password, verify_password
+from storage import StorageManager, is_in_motion_schedule, resolve_safe_child, test_custom_path
 from stream_manager import StreamManager
 
 WS_MAGIC_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
-APP_VERSION = "2.1.0"
+APP_VERSION = "2.2.0"
 
 MIME_OVERRIDES = {
     ".html": "text/html; charset=utf-8",
@@ -108,11 +111,19 @@ def read_ws_frame(sock: socket.socket) -> tuple[int, bytes] | None:
 
 
 class AppContext:
-    def __init__(self, www_dir: Path, gateway_prefix: str, storage: StorageManager, streams: StreamManager) -> None:
+    def __init__(
+        self,
+        www_dir: Path,
+        gateway_prefix: str,
+        storage: StorageManager,
+        streams: StreamManager,
+        auth: AuthManager | None = None,
+    ) -> None:
         self.www_dir = www_dir.resolve()
         self.gateway_prefix = gateway_prefix.rstrip("/")
         self.storage = storage
         self.streams = streams
+        self.auth = auth or AuthManager(data_var=storage.data_var)
 
 
 class CameraHTTPHandler(BaseHTTPRequestHandler):
@@ -148,14 +159,58 @@ class CameraHTTPHandler(BaseHTTPRequestHandler):
             "is_admin": self.headers.get("X-Trim-Isadmin", "true").lower() == "true",
         }
 
-    def _send_json(self, data: Any, status: int = 200) -> None:
+    def _send_json(self, data: Any, status: int = 200, extra_headers: list[tuple[str, str]] | None = None) -> None:
         body = json.dumps(data, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        for k, v in extra_headers or []:
+            self.send_header(k, v)
         self.end_headers()
         self.wfile.write(body)
+
+    def _cookie_header(self, token: str, max_age: int) -> tuple[str, str]:
+        return ("Set-Cookie", f"usbcam_session={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={max_age}")
+
+    def _extract_auth_token(self, qs: dict[str, list[str]]) -> str:
+        hdr_tok = (self.headers.get("X-Auth-Token") or "").strip()
+        if hdr_tok:
+            return hdr_tok
+        raw_cookie = self.headers.get("Cookie") or ""
+        if raw_cookie:
+            jar = http.cookies.SimpleCookie()
+            try:
+                jar.load(raw_cookie)
+                if "usbcam_session" in jar:
+                    return jar["usbcam_session"].value.strip()
+            except http.cookies.CookieError:
+                pass
+        return (qs.get("token", [""])[0] or "").strip()
+
+    def _is_internal_bridge(self) -> bool:
+        tok = (self.headers.get("X-Internal-Bridge-Token") or "").strip()
+        return bool(tok and hmac.compare_digest(tok, self.ctx.auth.bridge_token))
+
+    def _is_authorized(self, qs: dict[str, list[str]]) -> bool:
+        st = self.ctx.storage.get_settings()
+        if not bool(st.get("auth_enabled", False)):
+            return True
+        if self._is_internal_bridge():
+            return True
+        tok = self._extract_auth_token(qs)
+        return self.ctx.auth.verify_token(tok, int(st.get("auth_version", 1) or 1))
+
+    def _require_auth(self, qs: dict[str, list[str]]) -> bool:
+        if self._is_authorized(qs):
+            return True
+        self._send_json({"ok": False, "locked": True, "error": "应用已启用访问密码保护，请先解锁"}, status=401)
+        return False
+
+    def _client_rate_key(self) -> str:
+        user = self._gateway_user()
+        fwd = (self.headers.get("X-Forwarded-For") or "").split(",")[0].strip() or "local"
+        return f"{user.get('uid', 'local')}:{fwd}"
 
     def _send_error_json(self, status: int, message: str) -> None:
         self._send_json({"ok": False, "error": message}, status=status)
@@ -275,13 +330,18 @@ class CameraHTTPHandler(BaseHTTPRequestHandler):
 
     def _build_status_payload(self) -> dict[str, Any]:
         locs = self.ctx.storage.list_storage_locations()
-        settings = self.ctx.storage.get_settings()
+        settings = self.ctx.storage.get_public_settings()
         cams = self.ctx.streams.get_cameras(force=False).get("cameras", [])
         active_enc = self.ctx.streams.active_encoder()
         return {
             "ok": True,
             "version": APP_VERSION,
             "user": self._gateway_user(),
+            "auth": {
+                "enabled": bool(settings.get("auth_enabled", False)),
+                "session_hours": int(settings.get("auth_session_hours", 24) or 24),
+            },
+            "motion_schedule_active": is_in_motion_schedule(settings),
             "ffmpeg_bin": self.ctx.streams.ffmpeg_bin,
             "ffmpeg_exists": os.path.exists(self.ctx.streams.ffmpeg_bin),
             "hw_encoder": active_enc.get("encoder", "libx264"),
@@ -315,8 +375,26 @@ class CameraHTTPHandler(BaseHTTPRequestHandler):
 
         path, qs = self._strip_prefix(self.path)
 
+        if path == "/api/auth/status":
+            st = self.ctx.storage.get_settings()
+            self._send_json(
+                {
+                    "ok": True,
+                    "version": APP_VERSION,
+                    "auth_enabled": bool(st.get("auth_enabled", False)),
+                    "unlocked": self._is_authorized(qs),
+                    "session_hours": int(st.get("auth_session_hours", 24) or 24),
+                }
+            )
+            return
+
         if path == "/ws/stream" or self.headers.get("Upgrade", "").lower() == "websocket":
+            if not self._require_auth(qs):
+                return
             self._handle_ws_stream(qs)
+            return
+
+        if path.startswith("/api/") and not self._require_auth(qs):
             return
 
         if path == "/api/status":
@@ -433,13 +511,49 @@ class CameraHTTPHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/settings":
-            self._send_json({"ok": True, "settings": self.ctx.storage.get_settings()})
+            self._send_json({"ok": True, "settings": self.ctx.storage.get_public_settings()})
             return
 
         self._serve_static(path)
 
     def do_POST(self) -> None:
-        path, _ = self._strip_prefix(self.path)
+        path, qs = self._strip_prefix(self.path)
+
+        if path == "/api/auth/unlock":
+            body = self._read_json_body()
+            st = self.ctx.storage.get_settings()
+            hrs = int(st.get("auth_session_hours", 24) or 24)
+            if not bool(st.get("auth_enabled", False)):
+                self._send_json({"ok": True, "token": "", "expires_in": 0, "session_hours": hrs})
+                return
+            rkey = self._client_rate_key()
+            allowed, retry_sec = self.ctx.auth.check_rate_limit(rkey)
+            if not allowed:
+                self._send_error_json(429, f"密码错误次数过多，请 {retry_sec} 秒后再试")
+                return
+            pw = str(body.get("password") or "")
+            if not verify_password(pw, str(st.get("auth_password_hash") or "")):
+                lock_sec = self.ctx.auth.record_failure(rkey)
+                if lock_sec > 0:
+                    self._send_error_json(401, f"密码错误次数过多，已锁定 {lock_sec} 秒")
+                else:
+                    self._send_error_json(401, "访问密码错误")
+                return
+            self.ctx.auth.clear_failures(rkey)
+            ver = int(st.get("auth_version", 1) or 1)
+            tok, max_age = self.ctx.auth.issue_token(ver, session_hours=hrs)
+            self._send_json(
+                {"ok": True, "token": tok, "expires_in": max_age, "session_hours": hrs},
+                extra_headers=[self._cookie_header(tok, max_age)],
+            )
+            return
+
+        if path == "/api/auth/logout":
+            self._send_json({"ok": True}, extra_headers=[self._cookie_header("", 0)])
+            return
+
+        if not self._require_auth(qs):
+            return
 
         if path == "/api/ai/upload-model":
             raw_name = urllib.parse.unquote(self.headers.get("X-Model-Filename", "yolov8n.onnx"))
@@ -664,10 +778,131 @@ class CameraHTTPHandler(BaseHTTPRequestHandler):
             self._send_json(payload, status=200 if res["ok"] else 400)
             return
 
+        if path == "/api/auth/config":
+            action = str(body.get("action") or "").strip().lower()
+            st = self.ctx.storage.get_settings()
+            cur_enabled = bool(st.get("auth_enabled", False))
+            cur_ver = int(st.get("auth_version", 1) or 1)
+            cur_hrs = int(st.get("auth_session_hours", 24) or 24)
+            req_hrs = max(1, min(720, int(body.get("session_hours", cur_hrs) or cur_hrs)))
+
+            if action == "enable":
+                new_pw = str(body.get("new_password") or "")
+                if len(new_pw) < 4 or len(new_pw) > 64:
+                    self._send_error_json(400, "访问密码长度须为 4 到 64 位")
+                    return
+                new_ver = cur_ver + 1
+                self.ctx.storage.update_settings(
+                    {
+                        "auth_enabled": True,
+                        "auth_password_hash": hash_password(new_pw),
+                        "auth_session_hours": req_hrs,
+                        "auth_version": new_ver,
+                    },
+                    allow_auth_keys=True,
+                )
+                tok, max_age = self.ctx.auth.issue_token(new_ver, session_hours=req_hrs)
+                self._send_json(
+                    {
+                        "ok": True,
+                        "auth": {"enabled": True, "session_hours": req_hrs},
+                        "token": tok,
+                        "settings": self.ctx.storage.get_public_settings(),
+                    },
+                    extra_headers=[self._cookie_header(tok, max_age)],
+                )
+                return
+
+            if action == "change":
+                if not cur_enabled:
+                    self._send_error_json(400, "尚未开启访问密码")
+                    return
+                cur_pw = str(body.get("current_password") or "")
+                if not verify_password(cur_pw, str(st.get("auth_password_hash") or "")):
+                    self._send_error_json(403, "当前密码不正确")
+                    return
+                new_pw = str(body.get("new_password") or "")
+                if len(new_pw) < 4 or len(new_pw) > 64:
+                    self._send_error_json(400, "新密码长度须为 4 到 64 位")
+                    return
+                new_ver = cur_ver + 1
+                self.ctx.storage.update_settings(
+                    {
+                        "auth_password_hash": hash_password(new_pw),
+                        "auth_session_hours": req_hrs,
+                        "auth_version": new_ver,
+                    },
+                    allow_auth_keys=True,
+                )
+                tok, max_age = self.ctx.auth.issue_token(new_ver, session_hours=req_hrs)
+                self._send_json(
+                    {
+                        "ok": True,
+                        "auth": {"enabled": True, "session_hours": req_hrs},
+                        "token": tok,
+                        "settings": self.ctx.storage.get_public_settings(),
+                    },
+                    extra_headers=[self._cookie_header(tok, max_age)],
+                )
+                return
+
+            if action == "disable":
+                if cur_enabled:
+                    cur_pw = str(body.get("current_password") or "")
+                    if not verify_password(cur_pw, str(st.get("auth_password_hash") or "")):
+                        self._send_error_json(403, "当前密码不正确")
+                        return
+                new_ver = cur_ver + 1
+                self.ctx.storage.update_settings(
+                    {
+                        "auth_enabled": False,
+                        "auth_password_hash": "",
+                        "auth_version": new_ver,
+                    },
+                    allow_auth_keys=True,
+                )
+                self._send_json(
+                    {
+                        "ok": True,
+                        "auth": {"enabled": False, "session_hours": cur_hrs},
+                        "token": "",
+                        "settings": self.ctx.storage.get_public_settings(),
+                    },
+                    extra_headers=[self._cookie_header("", 0)],
+                )
+                return
+
+            if action == "update_session":
+                self.ctx.storage.update_settings({"auth_session_hours": req_hrs}, allow_auth_keys=True)
+                tok, max_age = self.ctx.auth.issue_token(cur_ver, session_hours=req_hrs) if cur_enabled else ("", 0)
+                hdrs = [self._cookie_header(tok, max_age)] if cur_enabled else None
+                self._send_json(
+                    {
+                        "ok": True,
+                        "auth": {"enabled": cur_enabled, "session_hours": req_hrs},
+                        "token": tok,
+                        "settings": self.ctx.storage.get_public_settings(),
+                    },
+                    extra_headers=hdrs,
+                )
+                return
+
+            self._send_error_json(400, f"不支持的安全操作: {action}")
+            return
+
+        if path == "/api/auth/lock-all":
+            st = self.ctx.storage.get_settings()
+            new_ver = int(st.get("auth_version", 1) or 1) + 1
+            self.ctx.storage.update_settings({"auth_version": new_ver}, allow_auth_keys=True)
+            self._send_json({"ok": True, "auth_version": new_ver}, extra_headers=[self._cookie_header("", 0)])
+            return
+
         self._send_error_json(404, f"Unknown API endpoint: {path}")
 
     def do_DELETE(self) -> None:
         path, qs = self._strip_prefix(self.path)
+        if not self._require_auth(qs):
+            return
         if path == "/api/captures":
             dir_id = qs.get("dir", [""])[0]
             name = qs.get("name", [""])[0]

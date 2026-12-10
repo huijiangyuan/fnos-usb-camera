@@ -175,6 +175,52 @@ def _normalize_roi_polygons(raw: Any) -> list[list[list[float]]]:
     return out
 
 
+AUTH_INTERNAL_KEYS = {"auth_enabled", "auth_password_hash", "auth_session_hours", "auth_version"}
+
+
+def normalize_schedule_days(raw: Any) -> list[int]:
+    """Normalize weekday list (0=Mon .. 6=Sun)."""
+    if not isinstance(raw, list):
+        return [0, 1, 2, 3, 4, 5, 6]
+    days: set[int] = set()
+    for item in raw:
+        try:
+            d = int(item)
+        except (TypeError, ValueError):
+            continue
+        if 0 <= d <= 6:
+            days.add(d)
+    return sorted(days)
+
+
+def is_in_motion_schedule(settings: dict[str, Any], now_dt: datetime | None = None) -> bool:
+    """Check whether motion/background arming is currently active under schedule rules."""
+    if not bool(settings.get("motion_schedule_enabled", False)):
+        return True
+    days = normalize_schedule_days(settings.get("motion_schedule_days"))
+    if not days:
+        return False
+
+    from notifier import normalize_hhmm
+
+    start_s = normalize_hhmm(settings.get("motion_schedule_start"), "08:00")
+    end_s = normalize_hhmm(settings.get("motion_schedule_end"), "22:00")
+    sm = int(start_s[:2]) * 60 + int(start_s[3:])
+    em = int(end_s[:2]) * 60 + int(end_s[3:])
+
+    cur = now_dt or datetime.now()
+    wd = cur.weekday()
+    cm = cur.hour * 60 + cur.minute
+
+    if sm == em:
+        return wd in days
+    if sm < em:
+        return (wd in days) and (sm <= cm < em)
+    # Cross-midnight window: evening portion on wd, early-morning portion belongs to previous weekday
+    prev_wd = (wd - 1) % 7
+    return ((wd in days) and (cm >= sm)) or ((prev_wd in days) and (cm < em))
+
+
 class StorageManager:
     """Manages NAS share/authorized/custom directories, settings, unified timeline, and quota cleanup."""
 
@@ -232,6 +278,15 @@ class StorageManager:
             "motion_roi_mask": [1] * 48,
             "motion_roi_polygons": [],
             "motion_roi_invert": False,
+            "motion_schedule_enabled": False,
+            "motion_schedule_start": "08:00",
+            "motion_schedule_end": "22:00",
+            "motion_schedule_days": [0, 1, 2, 3, 4, 5, 6],
+            # App Access Privacy Lock V2.2
+            "auth_enabled": False,
+            "auth_password_hash": "",
+            "auth_session_hours": 24,
+            "auth_version": 1,
             # AI Person / Pet Detection V2
             "ai_enabled": False,
             "ai_targets": ["person", "pet"],
@@ -287,17 +342,32 @@ class StorageManager:
         defaults["notify_events"] = normalize_notify_events(defaults.get("notify_events"))
         defaults["notify_quiet_start"] = normalize_hhmm(defaults.get("notify_quiet_start"), "23:00")
         defaults["notify_quiet_end"] = normalize_hhmm(defaults.get("notify_quiet_end"), "07:00")
+        defaults["motion_schedule_enabled"] = bool(defaults.get("motion_schedule_enabled", False))
+        defaults["motion_schedule_start"] = normalize_hhmm(defaults.get("motion_schedule_start"), "08:00")
+        defaults["motion_schedule_end"] = normalize_hhmm(defaults.get("motion_schedule_end"), "22:00")
+        defaults["motion_schedule_days"] = normalize_schedule_days(defaults.get("motion_schedule_days"))
+        defaults["auth_enabled"] = bool(defaults.get("auth_enabled", False))
+        defaults["auth_password_hash"] = str(defaults.get("auth_password_hash") or "")
+        defaults["auth_session_hours"] = max(1, min(720, int(defaults.get("auth_session_hours", 24) or 24)))
+        defaults["auth_version"] = max(1, int(defaults.get("auth_version", 1) or 1))
         return defaults
 
     def get_settings(self) -> dict[str, Any]:
         with self._lock:
             return dict(self._settings)
 
-    def update_settings(self, patch: dict[str, Any]) -> dict[str, Any]:
+    def get_public_settings(self) -> dict[str, Any]:
+        """Return settings safe to expose to frontend (strips password hash)."""
+        with self._lock:
+            out = dict(self._settings)
+        out.pop("auth_password_hash", None)
+        return out
+
+    def update_settings(self, patch: dict[str, Any], allow_auth_keys: bool = False) -> dict[str, Any]:
         with self._lock:
             allowed_keys = set(self._default_settings().keys())
             for k, v in patch.items():
-                if k in allowed_keys:
+                if k in allowed_keys and (allow_auth_keys or k not in AUTH_INTERNAL_KEYS):
                     self._settings[k] = v
 
             self._settings["motion_sensitivity"] = max(1, min(100, int(self._settings.get("motion_sensitivity", 55))))
@@ -333,6 +403,14 @@ class StorageManager:
             self._settings["notify_quiet_start"] = normalize_hhmm(self._settings.get("notify_quiet_start"), "23:00")
             self._settings["notify_quiet_end"] = normalize_hhmm(self._settings.get("notify_quiet_end"), "07:00")
             self._settings["notify_wecom_enabled"] = bool(self._settings.get("notify_wecom_enabled", False))
+            self._settings["motion_schedule_enabled"] = bool(self._settings.get("motion_schedule_enabled", False))
+            self._settings["motion_schedule_start"] = normalize_hhmm(self._settings.get("motion_schedule_start"), "08:00")
+            self._settings["motion_schedule_end"] = normalize_hhmm(self._settings.get("motion_schedule_end"), "22:00")
+            self._settings["motion_schedule_days"] = normalize_schedule_days(self._settings.get("motion_schedule_days"))
+            self._settings["auth_enabled"] = bool(self._settings.get("auth_enabled", False))
+            self._settings["auth_password_hash"] = str(self._settings.get("auth_password_hash") or "")
+            self._settings["auth_session_hours"] = max(1, min(720, int(self._settings.get("auth_session_hours", 24) or 24)))
+            self._settings["auth_version"] = max(1, int(self._settings.get("auth_version", 1) or 1))
             self._settings["notify_wecom_webhook"] = str(self._settings.get("notify_wecom_webhook") or "").strip()
             self._settings["notify_feishu_enabled"] = bool(self._settings.get("notify_feishu_enabled", False))
             self._settings["notify_feishu_webhook"] = str(self._settings.get("notify_feishu_webhook") or "").strip()

@@ -15,11 +15,22 @@ import urllib.parse
 DEFAULT_LIBVA_DRIVERS_PATH = "/usr/trim/lib/mediasrv/lib/dri:/usr/lib/x86_64-linux-gnu/dri"
 
 
-def fetch_encoder_config(sock_path: str) -> dict:
+def _read_bridge_token(token_file: str) -> str:
+    if not token_file:
+        return ""
+    try:
+        with open(token_file, "r", encoding="utf-8") as fh:
+            return fh.read().strip()
+    except OSError:
+        return ""
+
+
+def fetch_encoder_config(sock_path: str, token: str = "") -> dict:
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     s.settimeout(5)
     s.connect(sock_path)
-    s.sendall(b"GET /app/usb-camera/api/status HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+    auth_hdr = f"X-Internal-Bridge-Token: {token}\r\n" if token else ""
+    s.sendall(f"GET /app/usb-camera/api/status HTTP/1.1\r\nHost: localhost\r\n{auth_hdr}Connection: close\r\n\r\n".encode("ascii"))
     buf = bytearray()
     while True:
         chunk = s.recv(65536)
@@ -68,9 +79,11 @@ def main() -> None:
     parser.add_argument("--device", required=True)
     parser.add_argument("--rtsp-url", required=True)
     parser.add_argument("--ffmpeg", default="/usr/bin/ffmpeg")
+    parser.add_argument("--token-file", default="")
     args = parser.parse_args()
 
-    enc_cfg = fetch_encoder_config(args.socket)
+    token = _read_bridge_token(args.token_file)
+    enc_cfg = fetch_encoder_config(args.socket, token=token)
     env = dict(os.environ)
     if not env.get("LIBVA_DRIVERS_PATH"):
         env["LIBVA_DRIVERS_PATH"] = DEFAULT_LIBVA_DRIVERS_PATH
@@ -86,8 +99,9 @@ def main() -> None:
     stream_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     stream_sock.connect(args.socket)
     qs = urllib.parse.urlencode({"device": args.device})
+    auth_hdr = f"X-Internal-Bridge-Token: {token}\r\n" if token else ""
     stream_sock.sendall(
-        f"GET /app/usb-camera/api/stream?{qs} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n".encode("ascii")
+        f"GET /app/usb-camera/api/stream?{qs} HTTP/1.1\r\nHost: localhost\r\n{auth_hdr}Connection: close\r\n\r\n".encode("ascii")
     )
 
     running = True
