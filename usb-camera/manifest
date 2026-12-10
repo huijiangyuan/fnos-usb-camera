@@ -12,4 +12,4 @@ desktop_applaunchname = usb-camera.Application
 ctl_stop              = true
 checkport             = false
 disable_authorization_path = false
-changelog             = v2.2.0：新增移动侦测分时段布防计划与可选应用访问密码隐私锁；延续暗色 NVR 监控台、统一时间轴与图库、核显/独显/CPU 多策略加速、自定义 ROI 移动侦测与持续录制、按需 AI 人形/宠物识别、go2rtc RTSP/WebRTC 推流及企业微信/飞书报警推送。
+changelog             = v2.2.0：新增移动侦测分时段布防计划与 6 位数字 PIN 应用隐私锁（支持移动端数字键盘、每次打开/10分钟/30分钟等有效期策略）；延续暗色 NVR 监控台、统一时间轴与图库、核显/独显/CPU 多策略加速、自定义 ROI 移动侦测与持续录制、按需 AI 人形/宠物识别、go2rtc RTSP/WebRTC 推流及企业微信/飞书报警推送。
