@@ -266,9 +266,9 @@
     try {
       const data = await apiJson("/api/status");
       state.statusPayload = data;
-      $("railVersion").textContent = `v${data.version || "2.2.0"}`;
-      if ($("mobileVerBadge")) $("mobileVerBadge").textContent = `v${data.version || "2.2.0"}`;
-      $("aboutVersion").textContent = `v${data.version || "2.2.0"}`;
+      $("railVersion").textContent = `v${data.version || "2.2.1"}`;
+      if ($("mobileVerBadge")) $("mobileVerBadge").textContent = `v${data.version || "2.2.1"}`;
+      $("aboutVersion").textContent = `v${data.version || "2.2.1"}`;
       state.authEnabled = Boolean(data.auth?.enabled);
       state.authSessionMinutes = Number(data.auth?.session_minutes ?? 0);
       if ($("btnQuickLock")) $("btnQuickLock").hidden = !state.authEnabled;
