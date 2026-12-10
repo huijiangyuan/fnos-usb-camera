@@ -28,6 +28,18 @@
       "is_docker": false,
       "service_port": "",
       "releases": {
+        "2.2.0": {
+          "changelog": "v2.2.0：新增移动侦测分时段布防计划与 6 位数字 PIN 应用隐私锁（支持移动端数字键盘、每次打开/10分钟/30分钟等有效期策略）；延续暗色 NVR 监控台、统一时间轴与图库、核显/独显/CPU 多策略加速、自定义 ROI 移动侦测、按需 AI 识别、go2rtc 推流及企业微信/飞书报警推送。",
+          "updated_at": "2026-12-10T11:42:34+08:00",
+          "os_min_version": "1.1.3100",
+          "packages": {
+            "all": {
+              "download_url": "https://github.com/huijiangyuan/fnos-usb-camera/releases/download/v2.2.0/usb-camera-v2.2.0.fpk",
+              "sha256": "ee7bbfdca2c49e1ef42dae9bdc9859093d878db40c3d3a4bf3e94398b879dbb5",
+              "size": 191983
+            }
+          }
+        },
         "2.1.0": {
           "changelog": "v2.1.0：暗色 NVR 监控台与二级设置页、统一时间轴与图库、自定义 ROI 移动侦测 V2（含光照抑制与持续录制）、按需 AI 人形/宠物识别、go2rtc RTSP/WebRTC 推流、移动端横屏全屏适配，以及企业微信/飞书主动报警推送。",
           "updated_at": "2026-12-09T18:17:44+08:00",
