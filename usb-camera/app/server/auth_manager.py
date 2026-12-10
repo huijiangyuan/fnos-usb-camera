@@ -6,6 +6,7 @@ import base64
 import hashlib
 import hmac
 import os
+import re
 import secrets
 import threading
 import time
@@ -15,6 +16,12 @@ PBKDF2_ITERATIONS = 200_000
 MAX_FAILURES = 5
 FAIL_WINDOW_SEC = 60.0
 LOCKOUT_SEC = 60.0
+PIN_PATTERN = re.compile(r"^[0-9]{6}$")
+
+
+def is_valid_pin(password: str) -> bool:
+    """Return True if password is a 6-digit numeric PIN."""
+    return bool(isinstance(password, str) and PIN_PATTERN.fullmatch(password))
 
 
 def hash_password(password: str) -> str:
@@ -80,10 +87,21 @@ class AuthManager:
         os.replace(tmp, self.bridge_token_file)
         return tok
 
-    def issue_token(self, auth_version: int, session_hours: int = 24, now: float | None = None) -> tuple[str, int]:
+    def issue_token(
+        self,
+        auth_version: int,
+        session_minutes: int | None = None,
+        session_hours: int | None = None,
+        now: float | None = None,
+    ) -> tuple[str, int]:
         """Issue HMAC-SHA256 signed session token and return (token, max_age_sec)."""
         cur = time.time() if now is None else float(now)
-        max_age = max(1, min(720, int(session_hours or 24))) * 3600
+        if session_minutes is not None:
+            mins = int(session_minutes)
+            # 0 means per-open ephemeral lock: issue an in-memory active-page token (12h) not persisted in Cookie/localStorage
+            max_age = (12 * 3600) if mins <= 0 else max(1, min(43200, mins)) * 60
+        else:
+            max_age = max(1, min(720, int(session_hours or 24))) * 3600
         exp_ts = int(cur) + max_age
         nonce = secrets.token_hex(8)
         payload = f"{int(auth_version)}:{exp_ts}:{nonce}".encode("utf-8")

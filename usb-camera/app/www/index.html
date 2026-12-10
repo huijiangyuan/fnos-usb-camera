@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta name="color-scheme" content="dark" />
   <title>USB 摄像头 - 飞牛 NAS 监控控制台</title>
-  <link rel="stylesheet" href="styles.css?v=2.2.0" />
+  <link rel="stylesheet" href="styles.css?v=2.2.1" />
 </head>
 <body>
   <div class="app-shell">
@@ -1187,28 +1187,32 @@
                 <div class="setting-title">开启访问密码保护</div>
                 <div class="grid-2col">
                   <div class="field-block">
-                    <label for="inpAuthNewPass">设置访问密码（4 ~ 64 位）</label>
-                    <input type="password" id="inpAuthNewPass" autocomplete="new-password" placeholder="请输入 4~64 位访问密码" />
+                    <label for="inpAuthNewPass">设置访问密码（6 位数字）</label>
+                    <input type="password" id="inpAuthNewPass" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="new-password" placeholder="请输入 6 位数字密码" />
                   </div>
                   <div class="field-block">
-                    <label for="inpAuthConfirmPass">确认访问密码</label>
-                    <input type="password" id="inpAuthConfirmPass" autocomplete="new-password" placeholder="再次输入访问密码" />
+                    <label for="inpAuthConfirmPass">确认 6 位数字密码</label>
+                    <input type="password" id="inpAuthConfirmPass" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="new-password" placeholder="再次输入 6 位数字密码" />
                   </div>
                 </div>
                 <div class="grid-2col">
                   <div class="field-block">
-                    <label for="selAuthSessionHoursEnable">解锁会话有效期</label>
-                    <select id="selAuthSessionHoursEnable">
-                      <option value="1">1 小时</option>
-                      <option value="24" selected>24 小时（推荐）</option>
-                      <option value="168">7 天</option>
-                      <option value="720">30 天</option>
+                    <label for="selAuthSessionMinutesEnable">解锁会话有效期</label>
+                    <select id="selAuthSessionMinutesEnable">
+                      <option value="0" selected>每次打开均需验证（推荐）</option>
+                      <option value="10">10 分钟</option>
+                      <option value="30">30 分钟</option>
+                      <option value="60">1 小时</option>
+                      <option value="1440">24 小时</option>
+                      <option value="10080">7 天</option>
+                      <option value="43200">30 天</option>
                     </select>
                   </div>
                   <div class="field-block" style="justify-content: flex-end;">
                     <button class="btn btn-primary" id="btnEnableAuth">开启密码保护</button>
                   </div>
                 </div>
+                <p class="muted small">选择“每次打开均需验证”时，每次打开应用或从后台切回都会要求输入密码；选择 10 分钟 / 30 分钟等时长则在有效期内同一设备免重复输入，也可点顶栏「立即锁定」即时锁屏。</p>
               </div>
 
               <!-- Manage Enabled Password -->
@@ -1221,11 +1225,14 @@
                     </div>
                   </div>
                   <div class="input-action-row">
-                    <select id="selAuthSessionHours">
-                      <option value="1">1 小时</option>
-                      <option value="24">24 小时（推荐）</option>
-                      <option value="168">7 天</option>
-                      <option value="720">30 天</option>
+                    <select id="selAuthSessionMinutes">
+                      <option value="0">每次打开均需验证（推荐）</option>
+                      <option value="10">10 分钟</option>
+                      <option value="30">30 分钟</option>
+                      <option value="60">1 小时</option>
+                      <option value="1440">24 小时</option>
+                      <option value="10080">7 天</option>
+                      <option value="43200">30 天</option>
                     </select>
                     <button class="btn btn-secondary btn-sm" id="btnUpdateAuthSession">保存有效期</button>
                   </div>
@@ -1236,15 +1243,15 @@
                   <div class="grid-3col">
                     <div class="field-block">
                       <label for="inpAuthCurPass">当前密码</label>
-                      <input type="password" id="inpAuthCurPass" autocomplete="current-password" placeholder="当前访问密码" />
+                      <input type="password" id="inpAuthCurPass" autocomplete="current-password" placeholder="当前密码（6 位数字或旧密码）" />
                     </div>
                     <div class="field-block">
-                      <label for="inpAuthChangeNew">新密码（4 ~ 64 位）</label>
-                      <input type="password" id="inpAuthChangeNew" autocomplete="new-password" placeholder="输入新密码" />
+                      <label for="inpAuthChangeNew">新密码（6 位数字）</label>
+                      <input type="password" id="inpAuthChangeNew" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="new-password" placeholder="输入 6 位数字新密码" />
                     </div>
                     <div class="field-block">
                       <label for="inpAuthChangeConfirm">确认新密码</label>
-                      <input type="password" id="inpAuthChangeConfirm" autocomplete="new-password" placeholder="再次输入新密码" />
+                      <input type="password" id="inpAuthChangeConfirm" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="new-password" placeholder="再次输入 6 位数字新密码" />
                     </div>
                   </div>
                   <div>
@@ -1256,7 +1263,7 @@
                   <div class="setting-title">关闭密码保护</div>
                   <p class="muted small">验证当前密码后将关闭访问锁屏与接口鉴权限制。</p>
                   <div class="input-action-row">
-                    <input type="password" id="inpAuthDisablePass" autocomplete="current-password" placeholder="输入当前密码确认关闭" />
+                    <input type="password" id="inpAuthDisablePass" autocomplete="current-password" placeholder="输入当前密码（6 位数字或旧密码）确认关闭" />
                     <button class="btn btn-danger btn-sm" id="btnDisableAuth">验证并关闭保护</button>
                   </div>
                 </div>
@@ -1325,19 +1332,53 @@
         </svg>
       </div>
       <h2>USB 摄像头已启用隐私锁定</h2>
-      <p class="muted small auth-sub">请输入访问密码以进入实时监控、录像回放与系统设置</p>
-      <div class="field-block" style="width: 100%; text-align: left;">
-        <div class="input-action-row">
-          <input type="password" id="inpUnlockPassword" autocomplete="current-password" placeholder="输入访问密码" />
-          <button type="button" class="btn btn-ghost btn-sm" id="btnToggleUnlockVis">显示</button>
+      <p class="muted small auth-sub" id="authLockSub">请输入 6 位数字访问密码以进入控制台</p>
+
+      <div id="pinUnlockMode" class="pin-unlock-mode">
+        <div class="pin-boxes" id="unlockPinBoxes" aria-label="6 位数字密码">
+          <span class="pin-box active" data-idx="0"></span>
+          <span class="pin-box" data-idx="1"></span>
+          <span class="pin-box" data-idx="2"></span>
+          <span class="pin-box" data-idx="3"></span>
+          <span class="pin-box" data-idx="4"></span>
+          <span class="pin-box" data-idx="5"></span>
+        </div>
+        <div class="pin-toolbar">
+          <button type="button" class="btn btn-ghost btn-sm" id="btnToggleUnlockPinVis">显示数字</button>
+        </div>
+        <div class="auth-error" id="authLockError" hidden></div>
+        <div class="pin-keypad" id="unlockPinKeypad">
+          <button type="button" class="pin-key" data-digit="1">1</button>
+          <button type="button" class="pin-key" data-digit="2">2</button>
+          <button type="button" class="pin-key" data-digit="3">3</button>
+          <button type="button" class="pin-key" data-digit="4">4</button>
+          <button type="button" class="pin-key" data-digit="5">5</button>
+          <button type="button" class="pin-key" data-digit="6">6</button>
+          <button type="button" class="pin-key" data-digit="7">7</button>
+          <button type="button" class="pin-key" data-digit="8">8</button>
+          <button type="button" class="pin-key" data-digit="9">9</button>
+          <button type="button" class="pin-key pin-key-fn" data-action="clear">清空</button>
+          <button type="button" class="pin-key" data-digit="0">0</button>
+          <button type="button" class="pin-key pin-key-fn" data-action="backspace" aria-label="退格">⌫</button>
         </div>
       </div>
-      <div class="auth-error" id="authLockError" hidden></div>
-      <button class="btn btn-primary" id="btnUnlockApp" style="width: 100%; min-height: 40px;">解锁进入控制台</button>
+
+      <div id="legacyUnlockMode" class="legacy-unlock-mode" hidden>
+        <div class="field-block" style="width: 100%; text-align: left;">
+          <div class="input-action-row">
+            <input type="password" id="inpUnlockPassword" autocomplete="current-password" placeholder="输入旧版字符密码" />
+            <button type="button" class="btn btn-ghost btn-sm" id="btnToggleUnlockVis">显示</button>
+          </div>
+        </div>
+        <div class="auth-error" id="authLockErrorLegacy" hidden></div>
+        <button class="btn btn-primary" id="btnUnlockApp" style="width: 100%; min-height: 40px;">解锁进入控制台</button>
+      </div>
+
+      <button type="button" class="pin-mode-switch" id="btnToggleLegacyUnlock">使用旧版字符密码解锁</button>
     </div>
   </div>
 
   <div class="toast-container" id="toastContainer"></div>
-  <script src="app.js?v=2.2.0"></script>
+  <script src="app.js?v=2.2.1"></script>
 </body>
 </html>

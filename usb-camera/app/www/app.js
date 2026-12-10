@@ -29,10 +29,10 @@
     }
   }
 
-  function safeSaveToken(tok) {
+  function safeSaveToken(tok, persist = true) {
     state.authToken = tok || "";
     try {
-      if (tok) localStorage.setItem("usbcam_auth_token", tok);
+      if (tok && persist) localStorage.setItem("usbcam_auth_token", tok);
       else localStorage.removeItem("usbcam_auth_token");
     } catch (_e) {}
   }
@@ -69,6 +69,12 @@
     lastStateSeq: 0,
     authEnabled: false,
     authUnlocked: true,
+    authSessionMinutes: 0,
+    hiddenAt: 0,
+    unlockPin: "",
+    unlockShowDigits: false,
+    unlockLegacyMode: false,
+    unlockBusy: false,
     authToken: safeReadToken(),
     pollTimersStarted: false,
     aiDetections: [],
@@ -264,6 +270,7 @@
       if ($("mobileVerBadge")) $("mobileVerBadge").textContent = `v${data.version || "2.2.0"}`;
       $("aboutVersion").textContent = `v${data.version || "2.2.0"}`;
       state.authEnabled = Boolean(data.auth?.enabled);
+      state.authSessionMinutes = Number(data.auth?.session_minutes ?? 0);
       if ($("btnQuickLock")) $("btnQuickLock").hidden = !state.authEnabled;
       $("aboutFfmpeg").textContent = data.ffmpeg_exists ? data.ffmpeg_bin : `缺失: ${data.ffmpeg_bin}`;
       $("aboutEncoder").textContent = data.active_encoder?.gpu_name || data.hw_encoder || "libx264";
@@ -1578,13 +1585,29 @@
     const active = typeof activeFromServer === "boolean" ? activeFromServer : Boolean(state.statusPayload?.motion_schedule_active);
     const s = $("inpMotionStart").value || "08:00";
     const e = $("inpMotionEnd").value || "22:00";
+    const motionOn = Boolean($("chkMotionEnabled")?.checked);
+    const aiOn = Boolean($("chkAiEnabled")?.checked);
+    if (!motionOn && !aiOn) {
+      hint.textContent = `布防窗口 ${s} - ${e} · 注意：尚未开启上方“开启移动侦测”总开关，当前不会触发侦测`;
+      return;
+    }
     hint.textContent = `布防窗口 ${s} - ${e} · 当前${active ? "处于布防时段内（活跃）" : "处于布防时段外（暂停侦测 / 后台 0 占用）"}`;
+  }
+
+  function formatSessionMinutes(mins) {
+    const m = Number(mins || 0);
+    if (m <= 0) return "每次打开均需验证";
+    if (m < 60) return `${m} 分钟`;
+    if (m % 1440 === 0) return `${m / 1440} 天`;
+    if (m % 60 === 0) return `${m / 60} 小时`;
+    return `${m} 分钟`;
   }
 
   function renderSecuritySection(st) {
     const enabled = Boolean(st?.auth_enabled);
-    const hrs = String(st?.auth_session_hours || 24);
+    const mins = Number(st?.auth_session_minutes ?? 0);
     state.authEnabled = enabled;
+    state.authSessionMinutes = mins;
     if ($("btnQuickLock")) $("btnQuickLock").hidden = !enabled;
 
     const badge = $("secAuthBadge");
@@ -1597,11 +1620,22 @@
     if (enabled) {
       badge.textContent = "已启用密码保护";
       badge.className = "status-badge ready";
-      desc.textContent = `进入应用需密码解锁 · 会话有效期 ${hrs} 小时 · 连续输错 5 次锁定 60 秒`;
+      const ttlDesc = mins <= 0 ? "每次打开或从后台切回均需输入 6 位数字密码" : `同一设备 ${formatSessionMinutes(mins)}内免重复输入`;
+      desc.textContent = `${ttlDesc} · 连续输错 5 次锁定 60 秒`;
       if (btnLockAll) btnLockAll.hidden = false;
       if (boxEn) boxEn.hidden = true;
       if (boxMgr) boxMgr.hidden = false;
-      if ($("selAuthSessionHours")) $("selAuthSessionHours").value = hrs;
+      const sel = $("selAuthSessionMinutes");
+      if (sel) {
+        const valStr = String(mins);
+        if (![...sel.options].some((o) => o.value === valStr)) {
+          const opt = document.createElement("option");
+          opt.value = valStr;
+          opt.textContent = formatSessionMinutes(mins);
+          sel.appendChild(opt);
+        }
+        sel.value = valStr;
+      }
     } else {
       badge.textContent = "未开启";
       badge.className = "status-badge";
@@ -1615,37 +1649,71 @@
     });
   }
 
-  function showAuthLock(errMsg = "") {
-    state.authUnlocked = false;
-    disconnectWs();
-    if (state.mobileFsActive) exitMobileLandscapeFs();
-    const ov = $("authLockOverlay");
-    const errEl = $("authLockError");
-    if (ov) ov.hidden = false;
-    if (errEl) {
+  function renderPinBoxes() {
+    const box = $("unlockPinBoxes");
+    if (!box) return;
+    const val = state.unlockPin;
+    box.querySelectorAll(".pin-box").forEach((el, idx) => {
+      const ch = val[idx] || "";
+      el.textContent = ch ? (state.unlockShowDigits ? ch : "●") : "";
+      el.classList.toggle("filled", Boolean(ch));
+      el.classList.toggle("active", idx === Math.min(val.length, 5) && val.length < 6);
+    });
+  }
+
+  function setAuthLockError(errMsg = "") {
+    const pinErr = $("authLockError");
+    const legErr = $("authLockErrorLegacy");
+    [pinErr, legErr].forEach((el) => {
+      if (!el) return;
       if (errMsg) {
-        errEl.textContent = errMsg;
-        errEl.hidden = false;
+        el.textContent = errMsg;
+        el.hidden = false;
       } else {
-        errEl.hidden = true;
-        errEl.textContent = "";
+        el.hidden = true;
+        el.textContent = "";
       }
+    });
+  }
+
+  function setUnlockMode(legacy) {
+    state.unlockLegacyMode = Boolean(legacy);
+    if ($("pinUnlockMode")) $("pinUnlockMode").hidden = state.unlockLegacyMode;
+    if ($("legacyUnlockMode")) $("legacyUnlockMode").hidden = !state.unlockLegacyMode;
+    if ($("authLockSub")) {
+      $("authLockSub").textContent = state.unlockLegacyMode
+        ? "请输入原字符密码（建议解锁后在「安全与隐私」修改为 6 位数字密码）"
+        : "请输入 6 位数字访问密码以进入实时监控、录像回放与系统设置";
     }
-    if ($("inpUnlockPassword")) {
-      $("inpUnlockPassword").value = "";
+    if ($("btnToggleLegacyUnlock")) {
+      $("btnToggleLegacyUnlock").textContent = state.unlockLegacyMode ? "返回 6 位数字密码" : "使用旧版字符密码解锁";
+    }
+    if (state.unlockLegacyMode && $("inpUnlockPassword")) {
       setTimeout(() => $("inpUnlockPassword")?.focus(), 40);
     }
   }
 
+  function showAuthLock(errMsg = "") {
+    state.authUnlocked = false;
+    state.unlockPin = "";
+    state.unlockBusy = false;
+    disconnectWs();
+    if (state.mobileFsActive) exitMobileLandscapeFs();
+    const ov = $("authLockOverlay");
+    if (ov) ov.hidden = false;
+    setUnlockMode(false);
+    renderPinBoxes();
+    setAuthLockError(errMsg);
+    if ($("inpUnlockPassword")) $("inpUnlockPassword").value = "";
+  }
+
   function hideAuthLock() {
     state.authUnlocked = true;
+    state.unlockPin = "";
+    state.unlockBusy = false;
     const ov = $("authLockOverlay");
-    const errEl = $("authLockError");
     if (ov) ov.hidden = true;
-    if (errEl) {
-      errEl.hidden = true;
-      errEl.textContent = "";
-    }
+    setAuthLockError("");
   }
 
   function renderNotifyStatus(notify) {
@@ -2821,18 +2889,30 @@
 
     // Settings Section 7: Security & Privacy Lock
     wireSecretToggle("btnToggleUnlockVis", "inpUnlockPassword");
+    ["inpAuthNewPass", "inpAuthConfirmPass", "inpAuthChangeNew", "inpAuthChangeConfirm"].forEach((id) => {
+      const el = $(id);
+      if (!el) return;
+      el.addEventListener("input", () => {
+        const clean = el.value.replace(/\D/g, "").slice(0, 6);
+        if (el.value !== clean) el.value = clean;
+      });
+    });
 
-    const attemptUnlock = async () => {
-      const pw = $("inpUnlockPassword").value;
-      const errEl = $("authLockError");
+    const attemptUnlock = async (pinOverride = null) => {
+      if (state.unlockBusy) return;
+      const pw = pinOverride !== null ? String(pinOverride) : $("inpUnlockPassword").value;
       if (!pw) {
-        errEl.textContent = "请输入访问密码";
-        errEl.hidden = false;
+        setAuthLockError("请输入访问密码");
         return;
       }
+      state.unlockBusy = true;
       const btn = $("btnUnlockApp");
-      btn.disabled = true;
-      btn.textContent = "验证中...";
+      const kpBtns = document.querySelectorAll("#unlockPinKeypad .pin-key");
+      kpBtns.forEach((b) => { b.disabled = true; });
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = "验证中...";
+      }
       try {
         const res = await fetch(apiUrl("/api/auth/unlock"), {
           method: "POST",
@@ -2843,23 +2923,99 @@
         if (!res.ok || data.ok === false) {
           throw new Error(data.error || "密码验证失败");
         }
-        if (data.token) safeSaveToken(data.token);
+        state.authSessionMinutes = Number(data.session_minutes ?? state.authSessionMinutes ?? 0);
+        if (data.token) safeSaveToken(data.token, Boolean(data.persist));
         hideAuthLock();
         await bootWorkspace();
         toast("已解锁进入控制台");
       } catch (err) {
-        errEl.textContent = err.message;
-        errEl.hidden = false;
+        setAuthLockError(err.message);
+        if (pinOverride !== null) {
+          const box = $("unlockPinBoxes");
+          if (box) {
+            box.classList.remove("shake");
+            void box.offsetWidth;
+            box.classList.add("shake");
+          }
+          setTimeout(() => {
+            state.unlockPin = "";
+            renderPinBoxes();
+          }, 320);
+        }
       } finally {
-        btn.disabled = false;
-        btn.textContent = "解锁进入控制台";
+        state.unlockBusy = false;
+        kpBtns.forEach((b) => { b.disabled = false; });
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = "解锁进入控制台";
+        }
       }
     };
-    $("btnUnlockApp").addEventListener("click", attemptUnlock);
+
+    const appendPinDigit = (digit) => {
+      if (state.unlockBusy || state.unlockLegacyMode) return;
+      if (!/^\d$/.test(digit) || state.unlockPin.length >= 6) return;
+      setAuthLockError("");
+      state.unlockPin += digit;
+      renderPinBoxes();
+      if (state.unlockPin.length === 6) {
+        attemptUnlock(state.unlockPin);
+      }
+    };
+
+    $("unlockPinKeypad")?.addEventListener("click", (e) => {
+      const btn = e.target.closest(".pin-key");
+      if (!btn || state.unlockBusy) return;
+      const digit = btn.dataset.digit;
+      const action = btn.dataset.action;
+      if (digit !== undefined) {
+        appendPinDigit(digit);
+      } else if (action === "backspace") {
+        setAuthLockError("");
+        state.unlockPin = state.unlockPin.slice(0, -1);
+        renderPinBoxes();
+      } else if (action === "clear") {
+        setAuthLockError("");
+        state.unlockPin = "";
+        renderPinBoxes();
+      }
+    });
+
+    $("btnToggleUnlockPinVis")?.addEventListener("click", () => {
+      state.unlockShowDigits = !state.unlockShowDigits;
+      $("btnToggleUnlockPinVis").textContent = state.unlockShowDigits ? "隐藏数字" : "显示数字";
+      renderPinBoxes();
+    });
+
+    $("btnToggleLegacyUnlock")?.addEventListener("click", () => {
+      setAuthLockError("");
+      setUnlockMode(!state.unlockLegacyMode);
+    });
+
+    document.addEventListener("keydown", (e) => {
+      const ov = $("authLockOverlay");
+      if (!ov || ov.hidden || state.unlockLegacyMode || state.unlockBusy) return;
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      if (/^\d$/.test(e.key)) {
+        e.preventDefault();
+        appendPinDigit(e.key);
+      } else if (e.key === "Backspace") {
+        e.preventDefault();
+        setAuthLockError("");
+        state.unlockPin = state.unlockPin.slice(0, -1);
+        renderPinBoxes();
+      } else if (e.key === "Escape") {
+        e.preventDefault();
+        state.unlockPin = "";
+        renderPinBoxes();
+      }
+    });
+
+    $("btnUnlockApp").addEventListener("click", () => attemptUnlock(null));
     $("inpUnlockPassword").addEventListener("keydown", (e) => {
       if (e.key === "Enter") {
         e.preventDefault();
-        attemptUnlock();
+        attemptUnlock(null);
       }
     });
 
@@ -2867,32 +3023,38 @@
       try {
         await fetch(apiUrl("/api/auth/logout"), { method: "POST" });
       } catch (_e) {}
-      safeSaveToken("");
+      safeSaveToken("", false);
       showAuthLock("");
     });
 
     $("btnEnableAuth").addEventListener("click", async () => {
-      const p1 = $("inpAuthNewPass").value;
-      const p2 = $("inpAuthConfirmPass").value;
-      if (p1.length < 4 || p1.length > 64) {
-        toast("密码长度须在 4 ~ 64 位之间", "warn");
+      const p1 = $("inpAuthNewPass").value.trim();
+      const p2 = $("inpAuthConfirmPass").value.trim();
+      if (!/^\d{6}$/.test(p1)) {
+        toast("访问密码须为 6 位数字", "warn");
         return;
       }
       if (p1 !== p2) {
         toast("两次输入的密码不一致", "warn");
         return;
       }
+      const mins = Number($("selAuthSessionMinutesEnable").value || 0);
       try {
         const res = await apiJson("/api/auth/config", {
           method: "POST",
           body: JSON.stringify({
             action: "enable",
             new_password: p1,
-            session_hours: Number($("selAuthSessionHoursEnable").value || 24),
+            session_minutes: mins,
           }),
         });
-        if (res.token) safeSaveToken(res.token);
-        toast("已开启应用访问密码保护");
+        state.authSessionMinutes = mins;
+        if (res.token) safeSaveToken(res.token, Boolean(res.persist));
+        toast(
+          mins <= 0
+            ? "已开启 6 位数字密码保护：每次打开应用均需输入密码"
+            : `已开启 6 位数字密码保护（本设备 ${formatSessionMinutes(mins)}内免重复输入，点顶栏「立即锁定」可立即测试）`
+        );
         await loadStatus(true);
       } catch (err) {
         toast(`开启失败: ${err.message}`, "err");
@@ -2900,16 +3062,19 @@
     });
 
     $("btnUpdateAuthSession").addEventListener("click", async () => {
+      const mins = Number($("selAuthSessionMinutes").value || 0);
       try {
         const res = await apiJson("/api/auth/config", {
           method: "POST",
           body: JSON.stringify({
             action: "update_session",
-            session_hours: Number($("selAuthSessionHours").value || 24),
+            session_minutes: mins,
           }),
         });
-        if (res.token) safeSaveToken(res.token);
-        toast("会话有效期已更新");
+        state.authSessionMinutes = mins;
+        if (res.token) safeSaveToken(res.token, Boolean(res.persist));
+        else safeSaveToken("", false);
+        toast(`已更新有效期策略：${formatSessionMinutes(mins)}`);
         await loadStatus(true);
       } catch (err) {
         toast(`更新失败: ${err.message}`, "err");
@@ -2918,14 +3083,14 @@
 
     $("btnChangeAuthPass").addEventListener("click", async () => {
       const cur = $("inpAuthCurPass").value;
-      const n1 = $("inpAuthChangeNew").value;
-      const n2 = $("inpAuthChangeConfirm").value;
+      const n1 = $("inpAuthChangeNew").value.trim();
+      const n2 = $("inpAuthChangeConfirm").value.trim();
       if (!cur) {
         toast("请填写当前访问密码", "warn");
         return;
       }
-      if (n1.length < 4 || n1.length > 64) {
-        toast("新密码长度须在 4 ~ 64 位之间", "warn");
+      if (!/^\d{6}$/.test(n1)) {
+        toast("新密码须为 6 位数字", "warn");
         return;
       }
       if (n1 !== n2) {
@@ -2941,8 +3106,8 @@
             new_password: n1,
           }),
         });
-        if (res.token) safeSaveToken(res.token);
-        toast("访问密码已更新（其他设备需重新输入新密码）");
+        if (res.token) safeSaveToken(res.token, Boolean(res.persist));
+        toast("访问密码已更新为 6 位数字密码（其他设备需重新输入新密码）");
         await loadStatus(true);
       } catch (err) {
         toast(`修改失败: ${err.message}`, "err");
@@ -2960,7 +3125,7 @@
           method: "POST",
           body: JSON.stringify({ action: "disable", current_password: cur }),
         });
-        safeSaveToken("");
+        safeSaveToken("", false);
         toast("已关闭访问密码保护");
         await loadStatus(true);
       } catch (err) {
@@ -2972,12 +3137,44 @@
       askConfirm("立即锁定全部设备", "所有已解锁的 PC 与手机端将立刻退出并需重新输入密码，确定继续吗？", async () => {
         try {
           await apiJson("/api/auth/lock-all", { method: "POST", body: "{}" });
-          safeSaveToken("");
+          safeSaveToken("", false);
           showAuthLock("已注销全部登录会话，请重新解锁");
         } catch (err) {
           toast(`操作失败: ${err.message}`, "err");
         }
       });
+    });
+
+    document.addEventListener("visibilitychange", async () => {
+      if (document.visibilityState === "hidden") {
+        state.hiddenAt = Date.now();
+        return;
+      }
+      if (document.visibilityState === "visible" && state.authEnabled && state.authUnlocked) {
+        if (state.authSessionMinutes <= 0) {
+          if (state.hiddenAt > 0 && Date.now() - state.hiddenAt >= 3000) {
+            safeSaveToken("", false);
+            showAuthLock("");
+          }
+          return;
+        }
+        try {
+          const hdrs = state.authToken ? { "X-Auth-Token": state.authToken } : {};
+          const res = await fetch(apiUrl("/api/auth/status"), { cache: "no-store", headers: hdrs });
+          const st = await res.json().catch(() => ({}));
+          if (st.auth_enabled && !st.unlocked) {
+            safeSaveToken("", false);
+            showAuthLock("会话已过期，请重新输入 6 位数字密码");
+          }
+        } catch (_e) {}
+      }
+    });
+
+    window.addEventListener("pageshow", (e) => {
+      if (e.persisted && state.authEnabled && state.authSessionMinutes <= 0) {
+        safeSaveToken("", false);
+        showAuthLock("");
+      }
     });
 
     // Native Dialogs
@@ -3016,12 +3213,17 @@
     syncDrawerState();
     bindEvents();
     try {
-      const res = await fetch(apiUrl("/api/auth/status"));
+      const hdrs = state.authToken ? { "X-Auth-Token": state.authToken } : {};
+      const res = await fetch(apiUrl("/api/auth/status"), { cache: "no-store", headers: hdrs });
       const authSt = await res.json().catch(() => ({}));
       state.authEnabled = Boolean(authSt.auth_enabled);
+      state.authSessionMinutes = Number(authSt.session_minutes ?? 0);
+      if (state.authSessionMinutes <= 0) {
+        safeSaveToken("", false);
+      }
       if ($("btnQuickLock")) $("btnQuickLock").hidden = !state.authEnabled;
       if (state.authEnabled && !authSt.unlocked) {
-        safeSaveToken("");
+        safeSaveToken("", false);
         showAuthLock("");
         return;
       }

@@ -2703,3 +2703,150 @@ dialog.lightbox-dialog {
     top: 10px;
   }
 }
+
+/* 6-Digit Numeric PIN Pad & Lockscreen */
+.pin-unlock-mode,
+.legacy-unlock-mode {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+}
+
+.pin-unlock-mode[hidden],
+.legacy-unlock-mode[hidden] {
+  display: none;
+}
+
+.pin-boxes {
+  display: grid;
+  grid-template-columns: repeat(6, 1fr);
+  gap: 8px;
+  width: 100%;
+  max-width: 288px;
+  margin-top: 2px;
+}
+
+.pin-box {
+  height: 46px;
+  border-radius: 10px;
+  background: rgba(15, 23, 42, 0.85);
+  border: 1.5px solid var(--border-strong);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 20px;
+  font-weight: 600;
+  color: var(--text-primary);
+  transition: border-color 0.15s ease, transform 0.12s ease, background 0.15s ease;
+  user-select: none;
+}
+
+.pin-box.active {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px rgba(59, 130, 246, 0.22);
+}
+
+.pin-box.filled {
+  border-color: rgba(96, 165, 250, 0.7);
+  background: rgba(30, 58, 138, 0.25);
+}
+
+.pin-boxes.shake {
+  animation: pinShake 0.34s ease;
+}
+
+@keyframes pinShake {
+  0%, 100% { transform: translateX(0); }
+  20%, 60% { transform: translateX(-7px); }
+  40%, 80% { transform: translateX(7px); }
+}
+
+.pin-toolbar {
+  display: flex;
+  justify-content: center;
+}
+
+.pin-keypad {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 10px;
+  width: 100%;
+  max-width: 276px;
+  margin-top: 2px;
+}
+
+.pin-key {
+  height: 52px;
+  border-radius: 14px;
+  border: 1px solid rgba(148, 163, 184, 0.22);
+  background: rgba(30, 41, 59, 0.78);
+  color: var(--text-primary);
+  font-size: 21px;
+  font-weight: 500;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  user-select: none;
+  -webkit-tap-highlight-color: transparent;
+  transition: background 0.12s ease, transform 0.08s ease;
+}
+
+.pin-key:hover {
+  background: rgba(51, 65, 85, 0.9);
+}
+
+.pin-key:active {
+  transform: scale(0.95);
+  background: rgba(59, 130, 246, 0.28);
+}
+
+.pin-key:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.pin-key-fn {
+  font-size: 14px;
+  color: var(--text-secondary);
+  background: rgba(15, 23, 42, 0.6);
+}
+
+.pin-mode-switch {
+  background: none;
+  border: none;
+  color: var(--text-muted);
+  font-size: 12px;
+  cursor: pointer;
+  padding: 4px 8px;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.pin-mode-switch:hover {
+  color: var(--text-secondary);
+}
+
+@media (max-width: 480px) {
+  .auth-lock-card {
+    padding: 20px 16px;
+    gap: 10px;
+  }
+  .auth-lock-emblem {
+    width: 46px;
+    height: 46px;
+  }
+  .pin-box {
+    height: 42px;
+    font-size: 18px;
+  }
+  .pin-keypad {
+    gap: 8px;
+  }
+  .pin-key {
+    height: 46px;
+    font-size: 19px;
+  }
+}

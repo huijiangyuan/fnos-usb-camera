@@ -7,7 +7,9 @@ import datetime as dt
 import hashlib
 import base64
 import hmac
+import http.client
 import io
+import json
 import sys
 import tempfile
 import threading
@@ -1210,6 +1212,133 @@ class TestMotionScheduleAndAuth(unittest.TestCase):
         pub = st.get_public_settings()
         self.assertTrue(pub["auth_enabled"])
         self.assertNotIn("auth_password_hash", pub)
+
+    def test_pin_validation_and_session_minutes_tokens(self) -> None:
+        self.assertTrue(auth_manager.is_valid_pin("012345"))
+        self.assertFalse(auth_manager.is_valid_pin("12345"))
+        self.assertFalse(auth_manager.is_valid_pin("1234567"))
+        self.assertFalse(auth_manager.is_valid_pin("12345a"))
+        self.assertFalse(auth_manager.is_valid_pin("abc123"))
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        am = auth_manager.AuthManager(data_var=Path(tmp.name))
+
+        tok10, age10 = am.issue_token(auth_version=1, session_minutes=10, now=1000.0)
+        self.assertEqual(age10, 600)
+        self.assertTrue(am.verify_token(tok10, expected_version=1, now=1599.0))
+        self.assertFalse(am.verify_token(tok10, expected_version=1, now=1601.0))
+
+        tok30, age30 = am.issue_token(auth_version=1, session_minutes=30, now=1000.0)
+        self.assertEqual(age30, 1800)
+        self.assertTrue(am.verify_token(tok30, expected_version=1, now=2799.0))
+        self.assertFalse(am.verify_token(tok30, expected_version=1, now=2801.0))
+
+        tok0, age0 = am.issue_token(auth_version=1, session_minutes=0, now=1000.0)
+        self.assertEqual(age0, 12 * 3600)
+        self.assertTrue(am.verify_token(tok0, expected_version=1, now=1500.0))
+
+    def test_storage_session_minutes_default_migration_and_protection(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        p = Path(tmp.name)
+
+        # Fresh config defaults to 0 (prompt every open)
+        st = storage.StorageManager(etc_dir=str(p), data_var=str(p), share_paths="", accessible_paths="")
+        self.assertEqual(st.get_settings()["auth_session_minutes"], 0)
+        self.assertEqual(st.get_settings()["auth_session_hours"], 0)
+
+        # Unprivileged update_settings MUST ignore auth_session_minutes
+        st.update_settings({"auth_session_minutes": 30})
+        self.assertEqual(st.get_settings()["auth_session_minutes"], 0)
+
+        # Legacy settings.json with only auth_session_hours=24 migrates to 1440 minutes
+        legacy_dir = p / "legacy"
+        legacy_dir.mkdir()
+        (legacy_dir / "settings.json").write_text(json.dumps({"auth_enabled": True, "auth_session_hours": 24}), encoding="utf-8")
+        st_legacy = storage.StorageManager(etc_dir=str(legacy_dir), data_var=str(legacy_dir), share_paths="", accessible_paths="")
+        self.assertEqual(st_legacy.get_settings()["auth_session_minutes"], 1440)
+        self.assertEqual(st_legacy.get_settings()["auth_session_hours"], 24)
+
+        # Authorized update supports 10 / 30 / 0 minutes
+        st_legacy.update_settings({"auth_session_minutes": 10}, allow_auth_keys=True)
+        self.assertEqual(st_legacy.get_settings()["auth_session_minutes"], 10)
+        st_legacy.update_settings({"auth_session_minutes": 0}, allow_auth_keys=True)
+        self.assertEqual(st_legacy.get_settings()["auth_session_minutes"], 0)
+
+    def test_auth_http_pin_and_per_open_cookie_isolation(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        p = Path(tmp.name)
+        st = storage.StorageManager(etc_dir=str(p), data_var=str(p), share_paths="", accessible_paths="")
+        am = auth_manager.AuthManager(data_var=p)
+        ctx = srv_main.AppContext(www_dir=p, gateway_prefix="/app/usb-camera", storage=st, streams=mock.MagicMock(), auth=am)
+        srv = srv_main.ThreadingHTTPServer(("127.0.0.1", 0), srv_main.CameraHTTPHandler, ctx)
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        self.addCleanup(lambda: (srv.shutdown(), srv.server_close()))
+
+        def req(method: str, path: str, body: dict | None = None, headers: dict | None = None) -> tuple[int, dict, dict]:
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            hdrs = {"Content-Type": "application/json", **(headers or {})}
+            raw = json.dumps(body).encode("utf-8") if body is not None else None
+            conn.request(method, f"/app/usb-camera{path}", body=raw, headers=hdrs)
+            resp = conn.getresponse()
+            data = json.loads(resp.read().decode("utf-8"))
+            resp_hdrs = {k.lower(): v for k, v in resp.getheaders()}
+            conn.close()
+            return resp.status, data, resp_hdrs
+
+        # 1. Enable rejects non-6-digit password and accepts 6-digit PIN with session_minutes=0
+        code, d, _ = req("POST", "/api/auth/config", {"action": "enable", "new_password": "1234", "session_minutes": 0})
+        self.assertEqual(code, 400)
+
+        code, d, h = req("POST", "/api/auth/config", {"action": "enable", "new_password": "246810", "session_minutes": 0})
+        self.assertEqual(code, 200)
+        self.assertFalse(d["persist"])
+        self.assertIn("Max-Age=0", h.get("set-cookie", ""))
+        tok = d["token"]
+
+        # 2. When session_minutes=0, Cookie alone MUST NOT unlock; X-Auth-Token unlocks active page
+        code, d, h = req("GET", "/api/auth/status", headers={"Cookie": f"usbcam_session={tok}"})
+        self.assertEqual(code, 200)
+        self.assertFalse(d["unlocked"])
+        self.assertEqual(d["session_minutes"], 0)
+        self.assertIn("Max-Age=0", h.get("set-cookie", ""))
+
+        code, d, _ = req("GET", "/api/auth/status", headers={"X-Auth-Token": tok})
+        self.assertTrue(d["unlocked"])
+
+        # 3. Switch to 10 minutes -> persist=True, Max-Age=600, Cookie unlocks status
+        code, d, h = req("POST", "/api/auth/config", {"action": "update_session", "session_minutes": 10}, headers={"X-Auth-Token": tok})
+        self.assertEqual(code, 200)
+        self.assertTrue(d["persist"])
+        self.assertIn("Max-Age=600", h.get("set-cookie", ""))
+        tok10 = d["token"]
+
+        code, d, _ = req("GET", "/api/auth/status", headers={"Cookie": f"usbcam_session={tok10}"})
+        self.assertTrue(d["unlocked"])
+        self.assertEqual(d["session_minutes"], 10)
+
+        # 4. Switch back from 10 to 0 bumps auth_version -> old tok10 is invalidated even in X-Auth-Token
+        code, d, h = req("POST", "/api/auth/config", {"action": "update_session", "session_minutes": 0}, headers={"X-Auth-Token": tok10})
+        self.assertEqual(code, 200)
+        self.assertFalse(d["persist"])
+        code, d, _ = req("GET", "/api/auth/status", headers={"X-Auth-Token": tok10})
+        self.assertFalse(d["unlocked"])
+
+        # 5. Legacy non-6-digit password can still unlock and change to 6-digit PIN
+        st.update_settings({"auth_password_hash": auth_manager.hash_password("legacyPass!"), "auth_session_minutes": 30}, allow_auth_keys=True)
+        code, d, _ = req("POST", "/api/auth/unlock", {"password": "legacyPass!"})
+        self.assertEqual(code, 200)
+        self.assertTrue(d["persist"])
+        self.assertEqual(d["session_minutes"], 30)
+        leg_tok = d["token"]
+        code, d, _ = req("POST", "/api/auth/config", {"action": "change", "current_password": "legacyPass!", "new_password": "654321"}, headers={"X-Auth-Token": leg_tok})
+        self.assertEqual(code, 200)
+        code, d, _ = req("POST", "/api/auth/unlock", {"password": "654321"})
+        self.assertEqual(code, 200)
 
 
 if __name__ == "__main__":

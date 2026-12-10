@@ -175,7 +175,29 @@ def _normalize_roi_polygons(raw: Any) -> list[list[list[float]]]:
     return out
 
 
-AUTH_INTERNAL_KEYS = {"auth_enabled", "auth_password_hash", "auth_session_hours", "auth_version"}
+AUTH_INTERNAL_KEYS = {"auth_enabled", "auth_password_hash", "auth_session_minutes", "auth_session_hours", "auth_version"}
+
+
+def normalize_auth_session_minutes(raw: Any, fallback_hours: Any = 24) -> int:
+    """Normalize session unlock TTL in minutes (0 = prompt every open, 1..43200 = minutes)."""
+    def _from_hours(val_h: Any) -> int:
+        try:
+            hrs = int(val_h)
+        except (TypeError, ValueError):
+            hrs = 24
+        if hrs <= 0:
+            return 0
+        return max(1, min(720, hrs)) * 60
+
+    if raw is None or raw == "":
+        return _from_hours(fallback_hours)
+    try:
+        val = int(raw)
+    except (TypeError, ValueError):
+        return _from_hours(fallback_hours)
+    if val <= 0:
+        return 0
+    return max(1, min(43200, val))
 
 
 def normalize_schedule_days(raw: Any) -> list[int]:
@@ -285,7 +307,8 @@ class StorageManager:
             # App Access Privacy Lock V2.2
             "auth_enabled": False,
             "auth_password_hash": "",
-            "auth_session_hours": 24,
+            "auth_session_minutes": 0,
+            "auth_session_hours": 0,
             "auth_version": 1,
             # AI Person / Pet Detection V2
             "ai_enabled": False,
@@ -326,11 +349,13 @@ class StorageManager:
 
     def _load_settings(self) -> dict[str, Any]:
         defaults = self._default_settings()
+        loaded_dict: dict[str, Any] = {}
         if self.settings_file.exists():
             try:
                 with open(self.settings_file, "r", encoding="utf-8") as fh:
                     loaded = json.load(fh)
                 if isinstance(loaded, dict):
+                    loaded_dict = loaded
                     defaults.update(loaded)
             except Exception:
                 pass
@@ -348,7 +373,14 @@ class StorageManager:
         defaults["motion_schedule_days"] = normalize_schedule_days(defaults.get("motion_schedule_days"))
         defaults["auth_enabled"] = bool(defaults.get("auth_enabled", False))
         defaults["auth_password_hash"] = str(defaults.get("auth_password_hash") or "")
-        defaults["auth_session_hours"] = max(1, min(720, int(defaults.get("auth_session_hours", 24) or 24)))
+        if "auth_session_minutes" in loaded_dict:
+            mins = normalize_auth_session_minutes(loaded_dict.get("auth_session_minutes"))
+        elif "auth_session_hours" in loaded_dict:
+            mins = normalize_auth_session_minutes(None, fallback_hours=loaded_dict.get("auth_session_hours", 24))
+        else:
+            mins = 0
+        defaults["auth_session_minutes"] = mins
+        defaults["auth_session_hours"] = 0 if mins == 0 else max(1, round(mins / 60))
         defaults["auth_version"] = max(1, int(defaults.get("auth_version", 1) or 1))
         return defaults
 
@@ -409,7 +441,14 @@ class StorageManager:
             self._settings["motion_schedule_days"] = normalize_schedule_days(self._settings.get("motion_schedule_days"))
             self._settings["auth_enabled"] = bool(self._settings.get("auth_enabled", False))
             self._settings["auth_password_hash"] = str(self._settings.get("auth_password_hash") or "")
-            self._settings["auth_session_hours"] = max(1, min(720, int(self._settings.get("auth_session_hours", 24) or 24)))
+            if allow_auth_keys:
+                if "auth_session_minutes" in patch:
+                    self._settings["auth_session_minutes"] = normalize_auth_session_minutes(patch.get("auth_session_minutes"))
+                elif "auth_session_hours" in patch:
+                    self._settings["auth_session_minutes"] = normalize_auth_session_minutes(None, fallback_hours=patch.get("auth_session_hours"))
+            mins = normalize_auth_session_minutes(self._settings.get("auth_session_minutes"))
+            self._settings["auth_session_minutes"] = mins
+            self._settings["auth_session_hours"] = 0 if mins == 0 else max(1, round(mins / 60))
             self._settings["auth_version"] = max(1, int(self._settings.get("auth_version", 1) or 1))
             self._settings["notify_wecom_webhook"] = str(self._settings.get("notify_wecom_webhook") or "").strip()
             self._settings["notify_feishu_enabled"] = bool(self._settings.get("notify_feishu_enabled", False))

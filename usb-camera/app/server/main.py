@@ -28,8 +28,8 @@ SERVER_DIR = Path(__file__).resolve().parent
 if str(SERVER_DIR) not in sys.path:
     sys.path.insert(0, str(SERVER_DIR))
 
-from auth_manager import AuthManager, hash_password, verify_password
-from storage import StorageManager, is_in_motion_schedule, resolve_safe_child, test_custom_path
+from auth_manager import AuthManager, hash_password, is_valid_pin, verify_password
+from storage import StorageManager, is_in_motion_schedule, normalize_auth_session_minutes, resolve_safe_child, test_custom_path
 from stream_manager import StreamManager
 
 WS_MAGIC_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
@@ -173,19 +173,20 @@ class CameraHTTPHandler(BaseHTTPRequestHandler):
     def _cookie_header(self, token: str, max_age: int) -> tuple[str, str]:
         return ("Set-Cookie", f"usbcam_session={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={max_age}")
 
-    def _extract_auth_token(self, qs: dict[str, list[str]]) -> str:
+    def _extract_auth_token(self, qs: dict[str, list[str]], allow_cookie: bool = True) -> str:
         hdr_tok = (self.headers.get("X-Auth-Token") or "").strip()
         if hdr_tok:
             return hdr_tok
-        raw_cookie = self.headers.get("Cookie") or ""
-        if raw_cookie:
-            jar = http.cookies.SimpleCookie()
-            try:
-                jar.load(raw_cookie)
-                if "usbcam_session" in jar:
-                    return jar["usbcam_session"].value.strip()
-            except http.cookies.CookieError:
-                pass
+        if allow_cookie:
+            raw_cookie = self.headers.get("Cookie") or ""
+            if raw_cookie:
+                jar = http.cookies.SimpleCookie()
+                try:
+                    jar.load(raw_cookie)
+                    if "usbcam_session" in jar:
+                        return jar["usbcam_session"].value.strip()
+                except http.cookies.CookieError:
+                    pass
         return (qs.get("token", [""])[0] or "").strip()
 
     def _is_internal_bridge(self) -> bool:
@@ -198,7 +199,8 @@ class CameraHTTPHandler(BaseHTTPRequestHandler):
             return True
         if self._is_internal_bridge():
             return True
-        tok = self._extract_auth_token(qs)
+        mins = int(st.get("auth_session_minutes", 0) or 0)
+        tok = self._extract_auth_token(qs, allow_cookie=(mins > 0))
         return self.ctx.auth.verify_token(tok, int(st.get("auth_version", 1) or 1))
 
     def _require_auth(self, qs: dict[str, list[str]]) -> bool:
@@ -339,7 +341,8 @@ class CameraHTTPHandler(BaseHTTPRequestHandler):
             "user": self._gateway_user(),
             "auth": {
                 "enabled": bool(settings.get("auth_enabled", False)),
-                "session_hours": int(settings.get("auth_session_hours", 24) or 24),
+                "session_minutes": int(settings.get("auth_session_minutes", 0) or 0),
+                "session_hours": int(settings.get("auth_session_hours", 0) or 0),
             },
             "motion_schedule_active": is_in_motion_schedule(settings),
             "ffmpeg_bin": self.ctx.streams.ffmpeg_bin,
@@ -377,14 +380,20 @@ class CameraHTTPHandler(BaseHTTPRequestHandler):
 
         if path == "/api/auth/status":
             st = self.ctx.storage.get_settings()
+            enabled = bool(st.get("auth_enabled", False))
+            mins = int(st.get("auth_session_minutes", 0) or 0)
+            unlocked = self._is_authorized(qs)
+            hdrs = [self._cookie_header("", 0)] if (enabled and (mins == 0 or not unlocked)) else None
             self._send_json(
                 {
                     "ok": True,
                     "version": APP_VERSION,
-                    "auth_enabled": bool(st.get("auth_enabled", False)),
-                    "unlocked": self._is_authorized(qs),
-                    "session_hours": int(st.get("auth_session_hours", 24) or 24),
-                }
+                    "auth_enabled": enabled,
+                    "unlocked": unlocked,
+                    "session_minutes": mins,
+                    "session_hours": int(st.get("auth_session_hours", 0) or 0),
+                },
+                extra_headers=hdrs,
             )
             return
 
@@ -522,9 +531,10 @@ class CameraHTTPHandler(BaseHTTPRequestHandler):
         if path == "/api/auth/unlock":
             body = self._read_json_body()
             st = self.ctx.storage.get_settings()
-            hrs = int(st.get("auth_session_hours", 24) or 24)
+            mins = int(st.get("auth_session_minutes", 0) or 0)
+            hrs = int(st.get("auth_session_hours", 0) or 0)
             if not bool(st.get("auth_enabled", False)):
-                self._send_json({"ok": True, "token": "", "expires_in": 0, "session_hours": hrs})
+                self._send_json({"ok": True, "token": "", "expires_in": 0, "persist": False, "session_minutes": mins, "session_hours": hrs})
                 return
             rkey = self._client_rate_key()
             allowed, retry_sec = self.ctx.auth.check_rate_limit(rkey)
@@ -541,10 +551,12 @@ class CameraHTTPHandler(BaseHTTPRequestHandler):
                 return
             self.ctx.auth.clear_failures(rkey)
             ver = int(st.get("auth_version", 1) or 1)
-            tok, max_age = self.ctx.auth.issue_token(ver, session_hours=hrs)
+            tok, max_age = self.ctx.auth.issue_token(ver, session_minutes=mins)
+            persist = mins > 0
+            cookie_hdr = self._cookie_header(tok, max_age) if persist else self._cookie_header("", 0)
             self._send_json(
-                {"ok": True, "token": tok, "expires_in": max_age, "session_hours": hrs},
-                extra_headers=[self._cookie_header(tok, max_age)],
+                {"ok": True, "token": tok, "expires_in": max_age, "persist": persist, "session_minutes": mins, "session_hours": hrs},
+                extra_headers=[cookie_hdr],
             )
             return
 
@@ -783,33 +795,41 @@ class CameraHTTPHandler(BaseHTTPRequestHandler):
             st = self.ctx.storage.get_settings()
             cur_enabled = bool(st.get("auth_enabled", False))
             cur_ver = int(st.get("auth_version", 1) or 1)
-            cur_hrs = int(st.get("auth_session_hours", 24) or 24)
-            req_hrs = max(1, min(720, int(body.get("session_hours", cur_hrs) or cur_hrs)))
+            cur_mins = int(st.get("auth_session_minutes", 0) or 0)
+            if "session_minutes" in body:
+                req_mins = normalize_auth_session_minutes(body.get("session_minutes"))
+            elif "session_hours" in body:
+                req_mins = normalize_auth_session_minutes(None, fallback_hours=body.get("session_hours"))
+            else:
+                req_mins = cur_mins
 
             if action == "enable":
                 new_pw = str(body.get("new_password") or "")
-                if len(new_pw) < 4 or len(new_pw) > 64:
-                    self._send_error_json(400, "访问密码长度须为 4 到 64 位")
+                if not is_valid_pin(new_pw):
+                    self._send_error_json(400, "访问密码须为 6 位数字")
                     return
                 new_ver = cur_ver + 1
                 self.ctx.storage.update_settings(
                     {
                         "auth_enabled": True,
                         "auth_password_hash": hash_password(new_pw),
-                        "auth_session_hours": req_hrs,
+                        "auth_session_minutes": req_mins,
                         "auth_version": new_ver,
                     },
                     allow_auth_keys=True,
                 )
-                tok, max_age = self.ctx.auth.issue_token(new_ver, session_hours=req_hrs)
+                tok, max_age = self.ctx.auth.issue_token(new_ver, session_minutes=req_mins)
+                persist = req_mins > 0
+                cookie_hdr = self._cookie_header(tok, max_age) if persist else self._cookie_header("", 0)
                 self._send_json(
                     {
                         "ok": True,
-                        "auth": {"enabled": True, "session_hours": req_hrs},
+                        "auth": {"enabled": True, "session_minutes": req_mins},
                         "token": tok,
+                        "persist": persist,
                         "settings": self.ctx.storage.get_public_settings(),
                     },
-                    extra_headers=[self._cookie_header(tok, max_age)],
+                    extra_headers=[cookie_hdr],
                 )
                 return
 
@@ -822,27 +842,30 @@ class CameraHTTPHandler(BaseHTTPRequestHandler):
                     self._send_error_json(403, "当前密码不正确")
                     return
                 new_pw = str(body.get("new_password") or "")
-                if len(new_pw) < 4 or len(new_pw) > 64:
-                    self._send_error_json(400, "新密码长度须为 4 到 64 位")
+                if not is_valid_pin(new_pw):
+                    self._send_error_json(400, "新密码须为 6 位数字")
                     return
                 new_ver = cur_ver + 1
                 self.ctx.storage.update_settings(
                     {
                         "auth_password_hash": hash_password(new_pw),
-                        "auth_session_hours": req_hrs,
+                        "auth_session_minutes": req_mins,
                         "auth_version": new_ver,
                     },
                     allow_auth_keys=True,
                 )
-                tok, max_age = self.ctx.auth.issue_token(new_ver, session_hours=req_hrs)
+                tok, max_age = self.ctx.auth.issue_token(new_ver, session_minutes=req_mins)
+                persist = req_mins > 0
+                cookie_hdr = self._cookie_header(tok, max_age) if persist else self._cookie_header("", 0)
                 self._send_json(
                     {
                         "ok": True,
-                        "auth": {"enabled": True, "session_hours": req_hrs},
+                        "auth": {"enabled": True, "session_minutes": req_mins},
                         "token": tok,
+                        "persist": persist,
                         "settings": self.ctx.storage.get_public_settings(),
                     },
-                    extra_headers=[self._cookie_header(tok, max_age)],
+                    extra_headers=[cookie_hdr],
                 )
                 return
 
@@ -864,8 +887,9 @@ class CameraHTTPHandler(BaseHTTPRequestHandler):
                 self._send_json(
                     {
                         "ok": True,
-                        "auth": {"enabled": False, "session_hours": cur_hrs},
+                        "auth": {"enabled": False, "session_minutes": cur_mins},
                         "token": "",
+                        "persist": False,
                         "settings": self.ctx.storage.get_public_settings(),
                     },
                     extra_headers=[self._cookie_header("", 0)],
@@ -873,14 +897,26 @@ class CameraHTTPHandler(BaseHTTPRequestHandler):
                 return
 
             if action == "update_session":
-                self.ctx.storage.update_settings({"auth_session_hours": req_hrs}, allow_auth_keys=True)
-                tok, max_age = self.ctx.auth.issue_token(cur_ver, session_hours=req_hrs) if cur_enabled else ("", 0)
-                hdrs = [self._cookie_header(tok, max_age)] if cur_enabled else None
+                if cur_enabled and (req_mins == 0 or (cur_mins > 0 and req_mins < cur_mins)):
+                    new_ver = cur_ver + 1
+                else:
+                    new_ver = cur_ver
+                self.ctx.storage.update_settings(
+                    {"auth_session_minutes": req_mins, "auth_version": new_ver},
+                    allow_auth_keys=True,
+                )
+                if cur_enabled:
+                    tok, max_age = self.ctx.auth.issue_token(new_ver, session_minutes=req_mins)
+                    persist = req_mins > 0
+                    hdrs = [self._cookie_header(tok, max_age) if persist else self._cookie_header("", 0)]
+                else:
+                    tok, persist, hdrs = "", False, None
                 self._send_json(
                     {
                         "ok": True,
-                        "auth": {"enabled": cur_enabled, "session_hours": req_hrs},
+                        "auth": {"enabled": cur_enabled, "session_minutes": req_mins},
                         "token": tok,
+                        "persist": persist,
                         "settings": self.ctx.storage.get_public_settings(),
                     },
                     extra_headers=hdrs,
