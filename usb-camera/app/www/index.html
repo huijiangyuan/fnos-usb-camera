@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta name="color-scheme" content="dark" />
   <title>USB 摄像头 - 飞牛 NAS 监控控制台</title>
-  <link rel="stylesheet" href="styles.css?v=2.2.1" />
+  <link rel="stylesheet" href="styles.css?v=2.4.0" />
 </head>
 <body>
   <div class="app-shell">
@@ -48,7 +48,7 @@
       </nav>
 
       <div class="rail-footer">
-        <span class="ver-chip" id="railVersion">v2.2.1</span>
+        <span class="ver-chip" id="railVersion">v2.4.0</span>
       </div>
     </aside>
 
@@ -60,6 +60,7 @@
           <div class="cam-pill">
             <span class="cam-dot" id="globalDot"></span>
             <select id="selCamera" aria-label="选择摄像头"></select>
+            <button class="icon-btn icon-btn-sm" id="btnRenameCamera" title="自定义摄像头名称" aria-label="自定义摄像头名称">✎</button>
           </div>
           <button class="icon-btn" id="btnRescan" title="重新扫描 USB 摄像头">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -70,7 +71,7 @@
         </div>
 
         <div class="ctx-right">
-          <span class="mobile-ver" id="mobileVerBadge">v2.2.1</span>
+          <span class="mobile-ver" id="mobileVerBadge">v2.4.0</span>
           <span class="runtime-pill is-idle" id="pillRuntime">待机 · 0% 占用</span>
           <button class="btn btn-ghost btn-sm" id="btnQuickLock" hidden title="立即锁定应用">锁定</button>
           <button class="btn btn-ghost btn-sm" id="btnDrawerToggle" title="展开/收起今日动态">
@@ -143,6 +144,34 @@
                 </div>
               </div>
 
+              <!-- Floating UVC PTZ Control Pad (Shown only when camera supports PTZ) -->
+              <div id="ptzPanel" class="ptz-panel" hidden>
+                <div class="ptz-head">
+                  <span>云台控制 (PTZ)</span>
+                  <select id="selPtzStep" class="select-compact" aria-label="云台步长">
+                    <option value="1">微调</option>
+                    <option value="2" selected>标准</option>
+                    <option value="4">大步</option>
+                  </select>
+                </div>
+                <div class="ptz-dpad">
+                  <span></span>
+                  <button type="button" class="ptz-btn" data-ptz="up" title="向上">▲</button>
+                  <span></span>
+                  <button type="button" class="ptz-btn" data-ptz="left" title="向左">◀</button>
+                  <button type="button" class="ptz-btn ptz-btn-home" data-ptz="reset" title="云台归位">●</button>
+                  <button type="button" class="ptz-btn" data-ptz="right" title="向右">▶</button>
+                  <span></span>
+                  <button type="button" class="ptz-btn" data-ptz="down" title="向下">▼</button>
+                  <span></span>
+                </div>
+                <div class="ptz-zoom-row" id="ptzZoomGroup" hidden>
+                  <button type="button" class="btn btn-ghost btn-sm" data-ptz="zoom_out">－ 缩小</button>
+                  <button type="button" class="btn btn-ghost btn-sm" data-ptz="zoom_in">＋ 放大</button>
+                </div>
+                <div class="muted small ptz-vals" id="ptzLiveVals"></div>
+              </div>
+
               <!-- Paused / Idle Standby Overlay -->
               <div class="stage-paused-mask" id="pausedMask" hidden>
                 <div class="paused-box">
@@ -153,7 +182,7 @@
               </div>
 
               <!-- Video Corner Fullscreen Button -->
-              <button class="video-fs-btn" id="btnVideoFs" title="横屏全屏查看" aria-label="横屏全屏查看">
+              <button class="video-fs-btn" id="btnVideoFs" title="切换全屏" aria-label="切换全屏">
                 <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                   <path d="M8 3H5a2 2 0 0 0-2 2v3" />
                   <path d="M21 8V5a2 2 0 0 0-2-2h-3" />
@@ -216,6 +245,28 @@
                     </svg>
                     <span class="dock-label">AI识别</span>
                   </button>
+                </div>
+              </div>
+            </div>
+
+            <!-- Live Debug Telemetry & Intensity Chart (floating top-left on desktop, inline below video on mobile) -->
+            <div class="hud-debug-stack" id="hudDebugStack">
+              <div class="hud-debug-bar" id="hudDebugBar" hidden></div>
+              <div class="motion-chart-card" id="motionChartCard" hidden>
+                <div class="motion-chart-head">
+                  <div class="motion-chart-title">
+                    <span>侦测强度动态图</span>
+                    <span class="status-badge" id="motionChartStateBadge">待命</span>
+                  </div>
+                  <div class="motion-chart-meta">
+                    <span id="motionChartScoreVal">强度 0 / 50</span>
+                    <button type="button" class="icon-btn icon-btn-sm" id="btnCloseMotionChart" title="关闭动态图" aria-label="关闭动态图">✕</button>
+                  </div>
+                </div>
+                <canvas id="motionChartCanvas" width="300" height="84" aria-label="移动侦测强度实时波形图"></canvas>
+                <div class="motion-chart-foot">
+                  <span id="motionChartFootLeft">变化 0% / 阈值 -%</span>
+                  <span id="motionChartFootRight">灵敏度 55</span>
                 </div>
               </div>
             </div>
@@ -300,12 +351,19 @@
                   </svg>
                   <span class="dock-label">重置</span>
                 </button>
-                <button class="dock-btn" id="btnRoiPreview" title="叠加显示移动侦测 ROI 区域">
+                <button class="dock-btn" id="btnDebugOverlay" title="预览叠加显示 ROI 区域、移动侦测与 AI 识别目标框（便于调试）">
                   <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                     <rect x="4" y="4" width="16" height="16" rx="2" stroke-dasharray="4 3" />
                     <rect x="9" y="9" width="6" height="6" rx="1" />
                   </svg>
-                  <span class="dock-label">ROI区</span>
+                  <span class="dock-label">调试框</span>
+                </button>
+                <button class="dock-btn" id="btnPtzToggle" hidden title="展开/收起云台控制 (PTZ)">
+                  <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <circle cx="12" cy="12" r="3" />
+                    <path d="M12 2v4m0 12v4M2 12h4m12 0h4" />
+                  </svg>
+                  <span class="dock-label">云台</span>
                 </button>
                 <button class="dock-btn" id="btnTogglePreview" title="进入待机释放采集进程">
                   <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -314,15 +372,45 @@
                   </svg>
                   <span class="dock-label">待机</span>
                 </button>
-                <button class="dock-btn" id="btnFullscreen" title="切换全屏">
-                  <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                    <path d="M8 3H5a2 2 0 0 0-2 2v3" />
-                    <path d="M21 8V5a2 2 0 0 0-2-2h-3" />
-                    <path d="M3 16v3a2 2 0 0 0 2 2h3" />
-                    <path d="M16 21h3a2 2 0 0 0 2-2v-3" />
-                  </svg>
-                  <span class="dock-label">全屏</span>
-                </button>
+              </div>
+            </div>
+
+            <!-- Live Debug Overlay Panel (floating on desktop, inline drawer below dock on mobile) -->
+            <div id="popoverDebug" class="debug-panel" hidden>
+              <div class="debug-panel-head">
+                <span class="pop-header" style="margin:0;">实时预览调试</span>
+                <button type="button" class="icon-btn icon-btn-sm" id="btnCloseDebugPop" title="收起调试面板" aria-label="收起调试面板">✕</button>
+              </div>
+              <label class="dbg-row">
+                <span>显示 ROI 警戒 / 屏蔽区</span>
+                <input type="checkbox" id="chkDbgRoi" />
+              </label>
+              <label class="dbg-row">
+                <span>显示移动侦测目标框</span>
+                <input type="checkbox" id="chkDbgMotion" />
+              </label>
+              <label class="dbg-row">
+                <span>显示侦测强度动态图</span>
+                <input type="checkbox" id="chkDbgMotionChart" />
+              </label>
+              <label class="dbg-row">
+                <span>显示 AI 识别目标框</span>
+                <input type="checkbox" id="chkDbgAi" />
+              </label>
+              <div class="dbg-sens-box">
+                <div class="row-between small" style="margin-bottom: 6px;">
+                  <span>移动侦测灵敏度</span>
+                  <span><strong id="valDbgSensitivity">55</strong> <span class="muted" id="dbgSensThreshHint">(阈值 ≥5.17%)</span></span>
+                </div>
+                <div class="dbg-sens-controls">
+                  <button type="button" class="btn btn-ghost btn-sm dbg-step-btn" id="btnDbgSensDown" title="降低灵敏度 (-5)" aria-label="降低灵敏度">－</button>
+                  <input type="range" id="rngDbgSensitivity" min="1" max="100" value="55" aria-label="移动侦测灵敏度" />
+                  <button type="button" class="btn btn-ghost btn-sm dbg-step-btn" id="btnDbgSensUp" title="提高灵敏度 (+5)" aria-label="提高灵敏度">＋</button>
+                </div>
+              </div>
+              <p class="muted small" style="margin: 6px 0 8px;">调试查看仅作用于当前预览；调整灵敏度将实时保存并立即生效。</p>
+              <div class="pop-actions">
+                <button class="btn btn-secondary btn-sm" id="btnDbgGotoRoi">去设置页编辑 ROI</button>
               </div>
             </div>
           </section>
@@ -370,6 +458,7 @@
               <button class="tag-pill" data-tag="snapshot">抓拍 <span class="cnt" data-cnt="snapshot">0</span></button>
               <button class="tag-pill" data-tag="manual">手动录像 <span class="cnt" data-cnt="manual">0</span></button>
               <button class="tag-pill" data-tag="motion">移动侦测 <span class="cnt" data-cnt="motion">0</span></button>
+              <button class="tag-pill" data-tag="schedule">定时录像 <span class="cnt" data-cnt="schedule">0</span></button>
               <button class="tag-pill" data-tag="ai_person">AI 人形 <span class="cnt" data-cnt="ai_person">0</span></button>
               <button class="tag-pill" data-tag="ai_pet">AI 宠物 <span class="cnt" data-cnt="ai_pet">0</span></button>
             </div>
@@ -427,6 +516,7 @@
                 <span class="ruler-legend">
                   <i class="lg-dot lg-manual"></i>手动录像
                   <i class="lg-dot lg-motion"></i>移动侦测
+                  <i class="lg-dot lg-schedule"></i>定时录像
                   <i class="lg-dot lg-ai"></i>AI 检测
                   <i class="lg-dot lg-snap"></i>抓拍
                 </span>
@@ -450,6 +540,10 @@
           <!-- Event Grid -->
           <section class="tl-grid-section">
             <div class="tl-grid" id="timelineGrid"></div>
+            <div class="tl-load-more-wrap" id="wrapLoadMoreTimeline" hidden>
+              <button class="btn btn-ghost" id="btnLoadMoreTimeline">加载更多</button>
+              <span class="muted small" id="tlPageSummary"></span>
+            </div>
           </section>
         </div>
       </main>
@@ -459,14 +553,15 @@
         <div class="settings-shell">
           <!-- Secondary Navigation -->
           <aside class="settings-nav card" aria-label="设置分类">
-            <button class="snav-btn active" data-section="storage">存储与路径</button>
-            <button class="snav-btn" data-section="gpu">显卡与硬件加速</button>
-            <button class="snav-btn" data-section="motion">移动侦测与区域</button>
-            <button class="snav-btn" data-section="ai">AI 人形 / 宠物识别</button>
-            <button class="snav-btn" data-section="rtsp">USB 转 RTSP 推流</button>
+            <button class="snav-btn active" data-section="storage">存储路径</button>
+            <button class="snav-btn" data-section="recording">定时录像</button>
+            <button class="snav-btn" data-section="gpu">硬件加速</button>
+            <button class="snav-btn" data-section="motion">移动侦测</button>
+            <button class="snav-btn" data-section="ai">AI 识别</button>
+            <button class="snav-btn" data-section="rtsp">RTSP 推流</button>
             <button class="snav-btn" data-section="notify">报警推送</button>
-            <button class="snav-btn" data-section="security">安全与隐私</button>
-            <button class="snav-btn" data-section="about">关于与规划</button>
+            <button class="snav-btn" data-section="security">安全隐私</button>
+            <button class="snav-btn" data-section="about">关于</button>
           </aside>
 
           <!-- Settings Detail Panels -->
@@ -478,23 +573,21 @@
                   <h2>存储与路径管理</h2>
                   <p class="muted small">支持系统共享目录、授权目录及自定义绝对路径，并兼容抓拍与录像共用同一文件夹。</p>
                 </div>
-                <button class="btn btn-primary" id="btnSaveStorage">保存存储设置</button>
               </div>
 
               <div class="setting-group">
+                <div class="group-label">保存目录</div>
                 <div class="setting-row">
-                  <div>
+                  <div class="setting-copy">
                     <div class="setting-title">录像与抓拍共用同一目录</div>
-                    <div class="muted small">开启后抓拍照片直接存入录像目录，缩略图将隔离存放在隐藏 <code>.thumbs/</code> 子目录中，互不混淆。</div>
+                    <div class="muted small">开启后抓拍照片直接存入录像目录，缩略图隔离存放在隐藏 <code>.thumbs/</code> 子目录。</div>
                   </div>
                   <label class="switch">
                     <input type="checkbox" id="chkSameStorageDir" />
                     <span class="slider"></span>
                   </label>
                 </div>
-              </div>
 
-              <div class="setting-group">
                 <div class="field-block">
                   <label for="selRecordDir">录像保存目录</label>
                   <select id="selRecordDir"></select>
@@ -503,32 +596,33 @@
                   <label for="inpCustomRecordPath">自定义录像绝对路径</label>
                   <div class="input-action-row">
                     <input type="text" id="inpCustomRecordPath" placeholder="/vol2/camera/records" />
-                    <button class="btn btn-secondary btn-sm" id="btnTestRecordPath">测试写入权限</button>
+                    <button class="btn btn-secondary btn-sm" id="btnTestRecordPath">测试权限</button>
                   </div>
                   <div class="probe-msg" id="msgTestRecordPath"></div>
                 </div>
-              </div>
 
-              <div class="setting-group" id="grpCaptureDir">
-                <div class="field-block">
-                  <label for="selCaptureDir">抓拍图片保存目录</label>
-                  <select id="selCaptureDir"></select>
-                </div>
-                <div class="custom-path-box" id="boxCustomCapture" hidden>
-                  <label for="inpCustomCapturePath">自定义抓拍绝对路径</label>
-                  <div class="input-action-row">
-                    <input type="text" id="inpCustomCapturePath" placeholder="/vol2/camera/captures" />
-                    <button class="btn btn-secondary btn-sm" id="btnTestCapturePath">测试写入权限</button>
+                <div class="field-block-wrap" id="grpCaptureDir">
+                  <div class="field-block">
+                    <label for="selCaptureDir">抓拍图片保存目录</label>
+                    <select id="selCaptureDir"></select>
                   </div>
-                  <div class="probe-msg" id="msgTestCapturePath"></div>
+                  <div class="custom-path-box" id="boxCustomCapture" hidden>
+                    <label for="inpCustomCapturePath">自定义抓拍绝对路径</label>
+                    <div class="input-action-row">
+                      <input type="text" id="inpCustomCapturePath" placeholder="/vol2/camera/captures" />
+                      <button class="btn btn-secondary btn-sm" id="btnTestCapturePath">测试权限</button>
+                    </div>
+                    <div class="probe-msg" id="msgTestCapturePath"></div>
+                  </div>
                 </div>
               </div>
 
               <div class="setting-group">
+                <div class="group-label">循环覆盖与空间配额</div>
                 <div class="setting-row">
-                  <div>
-                    <div class="setting-title">循环覆盖与存储配额清理</div>
-                    <div class="muted small">录像超出保留天数或总容量上限时，自动按时间顺序清理最旧的视频片段（不影响正在录制的片段）。</div>
+                  <div class="setting-copy">
+                    <div class="setting-title">启用自动循环覆盖</div>
+                    <div class="muted small">超出保留天数或容量上限时自动清理最旧片段（不影响正在录制的片段）。</div>
                   </div>
                   <label class="switch">
                     <input type="checkbox" id="chkQuotaEnabled" />
@@ -536,7 +630,7 @@
                   </label>
                 </div>
 
-                <div class="grid-2col">
+                <div class="grid-2col" id="wrapQuotaFields">
                   <div class="field-block">
                     <label for="numQuotaDays">最长保留天数 (0 = 不限)</label>
                     <input type="number" id="numQuotaDays" min="0" max="3650" value="14" />
@@ -562,19 +656,120 @@
               </div>
             </section>
 
+            <!-- Section 1.5: Scheduled Recording -->
+            <section class="settings-panel card" id="sec-recording" hidden>
+              <div class="panel-head">
+                <div>
+                  <h2>定时录像</h2>
+                  <p class="muted small">按日程自动执行后台录像，支持“仅画面变化录像”以节省磁盘，窗口外自动 0 占用释放。</p>
+                </div>
+              </div>
+
+              <div class="setting-group scope-group">
+                <div class="row-between scope-row">
+                  <div>
+                    <div class="setting-title">配置作用域</div>
+                    <div class="muted small">可选择“全局默认”，或为单个 USB 摄像头覆盖定时录像计划。</div>
+                  </div>
+                  <div class="scope-actions">
+                    <select id="selRecProfileScope" aria-label="定时录像配置作用域">
+                      <option value="">全局默认（所有摄像头）</option>
+                    </select>
+                    <button type="button" class="btn btn-ghost btn-sm" id="btnRecScopeReset" hidden>恢复全局默认</button>
+                  </div>
+                </div>
+              </div>
+
+              <div class="setting-group">
+                <div class="group-label">定时录像计划</div>
+                <div class="setting-row">
+                  <div class="setting-copy">
+                    <div class="setting-title">启用定时录像</div>
+                    <div class="muted small">到达窗口即使无人打开页面也会在后台自动录像；窗口外自动 0 占用释放。</div>
+                  </div>
+                  <label class="switch">
+                    <input type="checkbox" id="chkRecScheduleEnabled" />
+                    <span class="slider"></span>
+                  </label>
+                </div>
+
+                <div class="schedule-status-line muted small" id="recScheduleHint">当前状态：未开启定时录像</div>
+
+                <div class="schedule-box" id="wrapRecSchedule" hidden>
+                  <div class="field-block">
+                    <label class="field-caption">录像触发策略</label>
+                    <div class="mode-cards">
+                      <label class="mode-card">
+                        <input type="radio" name="recScheduleMode" value="motion_only" checked />
+                        <div class="mc-title">仅画面变化录像</div>
+                        <div class="mc-desc">检测到变化才录制，省存储</div>
+                      </label>
+                      <label class="mode-card">
+                        <input type="radio" name="recScheduleMode" value="continuous" />
+                        <div class="mc-title">持续分段录像</div>
+                        <div class="mc-desc">时段内全程连续按时长切片</div>
+                      </label>
+                    </div>
+                  </div>
+
+                  <div class="grid-2col">
+                    <div class="field-block">
+                      <label for="inpRecStart">每日开始时间</label>
+                      <input type="time" id="inpRecStart" value="08:00" />
+                    </div>
+                    <div class="field-block">
+                      <label for="inpRecEnd">每日结束时间（支持跨午夜）</label>
+                      <input type="time" id="inpRecEnd" value="22:00" />
+                    </div>
+                  </div>
+
+                  <div class="field-block">
+                    <div class="row-between">
+                      <label class="field-caption">生效星期</label>
+                      <div class="schedule-presets">
+                        <button type="button" class="btn btn-ghost btn-sm" id="btnRecPresetAll">每天</button>
+                        <button type="button" class="btn btn-ghost btn-sm" id="btnRecPresetWork">工作日</button>
+                        <button type="button" class="btn btn-ghost btn-sm" id="btnRecPresetWeekend">周末</button>
+                      </div>
+                    </div>
+                    <div class="schedule-days-bar" id="recDaysGroup">
+                      <label class="day-chip"><input type="checkbox" value="0" /><span>周一</span></label>
+                      <label class="day-chip"><input type="checkbox" value="1" /><span>周二</span></label>
+                      <label class="day-chip"><input type="checkbox" value="2" /><span>周三</span></label>
+                      <label class="day-chip"><input type="checkbox" value="3" /><span>周四</span></label>
+                      <label class="day-chip"><input type="checkbox" value="4" /><span>周五</span></label>
+                      <label class="day-chip"><input type="checkbox" value="5" /><span>周六</span></label>
+                      <label class="day-chip"><input type="checkbox" value="6" /><span>周日</span></label>
+                    </div>
+                  </div>
+
+                  <div class="field-block">
+                    <label for="selRecSegmentSec">单段切片最大时长</label>
+                    <select id="selRecSegmentSec">
+                      <option value="60">1 分钟</option>
+                      <option value="180">3 分钟</option>
+                      <option value="300" selected>5 分钟（推荐）</option>
+                      <option value="600">10 分钟</option>
+                      <option value="1800">30 分钟</option>
+                      <option value="3600">60 分钟</option>
+                    </select>
+                  </div>
+                </div>
+              </div>
+            </section>
+
             <!-- Section 2: GPU & Hardware Acceleration -->
             <section class="settings-panel card" id="sec-gpu" hidden>
               <div class="panel-head">
                 <div>
                   <h2>显卡与硬件编码加速</h2>
-                  <p class="muted small">选择 MP4 录像及 RTSP H.264 转码所使用的硬件加速设备；若硬件不可用会自动安全回退到 CPU。</p>
+                  <p class="muted small">选择 MP4 录像及 RTSP H.264 转码所使用的硬件加速设备；硬件不可用时自动安全回退到 CPU。</p>
                 </div>
-                <button class="btn btn-primary" id="btnSaveGpu">保存显卡设置</button>
               </div>
 
               <div class="setting-group">
                 <div class="setting-row">
-                  <div>
+                  <div class="setting-copy">
                     <div class="setting-title">启用 GPU 硬件加速</div>
                     <div class="muted small">开启后优先使用显卡硬编 H.264，显著降低 CPU 占用。</div>
                   </div>
@@ -590,23 +785,23 @@
                 </div>
               </div>
 
-              <div class="setting-group">
-                <label class="field-caption">调度策略</label>
+              <div class="setting-group" id="wrapGpuPolicy">
+                <div class="group-label">调度策略与编码后端</div>
                 <div class="mode-cards" id="gpuModeCards">
                   <label class="mode-card">
                     <input type="radio" name="gpuMode" value="auto" />
                     <div class="mc-title">自动优选</div>
-                    <div class="mc-desc">存在独显优先独显，否则自动启用核显</div>
+                    <div class="mc-desc">存在独显优先独显，否则自动核显</div>
                   </label>
                   <label class="mode-card">
                     <input type="radio" name="gpuMode" value="igpu" />
                     <div class="mc-title">优先核显 (iGPU)</div>
-                    <div class="mc-desc">适合 Intel QuickSync / UHD 核显，功耗更低</div>
+                    <div class="mc-desc">适合 Intel QuickSync / UHD</div>
                   </label>
                   <label class="mode-card">
                     <input type="radio" name="gpuMode" value="dgpu" />
                     <div class="mc-title">优先独显 (dGPU)</div>
-                    <div class="mc-desc">优先使用 NVIDIA / AMD 独立显卡编码</div>
+                    <div class="mc-desc">优先 NVIDIA / AMD 独立显卡</div>
                   </label>
                   <label class="mode-card">
                     <input type="radio" name="gpuMode" value="custom" />
@@ -616,11 +811,11 @@
                   <label class="mode-card">
                     <input type="radio" name="gpuMode" value="cpu" />
                     <div class="mc-title">仅 CPU (libx264)</div>
-                    <div class="mc-desc">强制纯软件编码，兼容性最佳</div>
+                    <div class="mc-desc">纯软件编码，兼容性最佳</div>
                   </label>
                 </div>
 
-                <div class="grid-2col" style="margin-top: 12px;">
+                <div class="grid-2col">
                   <div class="field-block" id="wrapCustomGpuDevice" hidden>
                     <label for="selGpuDevice">指定渲染设备</label>
                     <select id="selGpuDevice"></select>
@@ -639,7 +834,7 @@
 
               <div class="setting-group">
                 <div class="row-between">
-                  <label class="field-caption">本机探测到的显卡与编码能力</label>
+                  <span class="group-label" style="margin:0;">本机探测到的显卡与编码能力</span>
                   <button class="btn btn-ghost btn-sm" id="btnRefreshGpu">重新探测显卡</button>
                 </div>
                 <div class="table-wrap">
@@ -663,37 +858,52 @@
             <section class="settings-panel card" id="sec-motion" hidden>
               <div class="panel-head">
                 <div>
-                  <h2>移动侦测与防误报区域 (ROI)</h2>
-                  <p class="muted small">采用 2fps `-lowres 3` 灰度帧差算法；支持框选重点警戒网格与开关灯全局亮度突变抑制。</p>
+                  <h2>移动侦测与警戒区域 (ROI)</h2>
+                  <p class="muted small">2fps <code>-lowres 3</code> 灰度帧差算法，支持多边形/矩形警戒区及全局光线突变抑制。</p>
                 </div>
-                <button class="btn btn-primary" id="btnSaveMotion">保存侦测设置</button>
+              </div>
+
+              <div class="setting-group scope-group">
+                <div class="row-between scope-row">
+                  <div>
+                    <div class="setting-title">配置作用域</div>
+                    <div class="muted small">可选择“全局默认”，或为单个 USB 摄像头单独配置灵敏度、布防时段与 ROI。</div>
+                  </div>
+                  <div class="scope-actions">
+                    <select id="selMotionProfileScope" aria-label="移动侦测配置作用域">
+                      <option value="">全局默认（所有摄像头）</option>
+                    </select>
+                    <button type="button" class="btn btn-ghost btn-sm" id="btnMotionScopeReset" hidden>恢复全局默认</button>
+                  </div>
+                </div>
               </div>
 
               <div class="setting-group">
+                <div class="group-label">侦测模式开关</div>
                 <div class="setting-row">
-                  <div>
+                  <div class="setting-copy">
                     <div class="setting-title">开启移动侦测</div>
-                    <div class="muted small">检测到区域内画面移动后自动录制成带有 3 秒预录的 MP4 片段。</div>
+                    <div class="muted small">检测到区域内画面移动后自动录制成带 3 秒预录的 MP4 片段。</div>
                   </div>
                   <label class="switch">
                     <input type="checkbox" id="chkMotionEnabled" />
                     <span class="slider"></span>
                   </label>
                 </div>
-                <div class="setting-row">
-                  <div>
+                <div class="setting-row setting-row-sep">
+                  <div class="setting-copy">
                     <div class="setting-title">无人观看时保持后台持续布防</div>
-                    <div class="muted small">关闭页面后仍在后台低占用监控并录制告警；若希望关闭页面完全 0 占用请关闭此项。</div>
+                    <div class="muted small">关闭页面后仍在后台低占用监控告警；关闭此项则在无人查看时 0 占用。</div>
                   </div>
                   <label class="switch">
                     <input type="checkbox" id="chkBgArmed" />
                     <span class="slider"></span>
                   </label>
                 </div>
-                <div class="setting-row">
-                  <div>
+                <div class="setting-row setting-row-sep">
+                  <div class="setting-copy">
                     <div class="setting-title">全局光照突变抑制</div>
-                    <div class="muted small">过滤室内开灯、关灯或窗帘瞬间变化引起的全屏同向亮度跳变误报。</div>
+                    <div class="muted small">过滤室内开灯、关灯或窗帘瞬间变化引起的全屏亮度跳变误报。</div>
                   </div>
                   <label class="switch">
                     <input type="checkbox" id="chkLightSuppression" />
@@ -703,6 +913,7 @@
               </div>
 
               <div class="setting-group">
+                <div class="group-label">灵敏度与录像时长</div>
                 <div class="field-block">
                   <div class="row-between">
                     <label for="rngSensitivity">触发灵敏度（数值越高越灵敏）</label>
@@ -724,16 +935,19 @@
               </div>
 
               <div class="setting-group">
+                <div class="group-label">侦测布防时段</div>
                 <div class="setting-row">
-                  <div>
-                    <div class="setting-title">启用侦测布防时段（定时布防）</div>
-                    <div class="muted small">仅在设定的星期与时间窗口内触发移动侦测；开启后台布防时，窗口外自动释放采集进程以实现 0 占用。</div>
+                  <div class="setting-copy">
+                    <div class="setting-title">启用定时布防窗口</div>
+                    <div class="muted small">仅在设定星期与时间窗口内触发移动侦测，窗口外自动休眠释放。</div>
                   </div>
                   <label class="switch">
                     <input type="checkbox" id="chkMotionScheduleEnabled" />
                     <span class="slider"></span>
                   </label>
                 </div>
+
+                <div class="schedule-status-line muted small" id="motionScheduleHint">当前状态：全天候侦测</div>
 
                 <div class="schedule-box" id="wrapMotionSchedule" hidden>
                   <div class="grid-2col">
@@ -742,7 +956,7 @@
                       <input type="time" id="inpMotionStart" value="08:00" />
                     </div>
                     <div class="field-block">
-                      <label for="inpMotionEnd">每日布防结束时间（支持跨午夜，如 22:00 - 07:00）</label>
+                      <label for="inpMotionEnd">每日布防结束时间（支持跨午夜）</label>
                       <input type="time" id="inpMotionEnd" value="22:00" />
                     </div>
                   </div>
@@ -766,37 +980,39 @@
                       <label class="day-chip"><input type="checkbox" value="6" /><span>周日</span></label>
                     </div>
                   </div>
-                  <div class="muted small" id="motionScheduleHint">当前状态：全天候侦测</div>
                 </div>
               </div>
 
               <div class="setting-group">
                 <div class="row-between">
                   <div>
-                    <div class="setting-title">自定义移动侦测区域 (ROI)</div>
-                    <div class="muted small">支持多边形打点与矩形框选；未绘制任何区域时默认全屏侦测。</div>
+                    <div class="group-label" style="margin-bottom:2px;">自定义移动侦测区域 (ROI)</div>
+                    <div class="muted small">未绘制任何区域时默认全屏侦测。</div>
                   </div>
-                  <div class="roi-tools">
-                    <button class="btn btn-secondary btn-sm active" id="btnRoiModePoly">多边形绘制</button>
-                    <button class="btn btn-ghost btn-sm" id="btnRoiModeRect">矩形框选</button>
-                    <button class="btn btn-primary btn-sm" id="btnRoiFinishPoly" hidden>闭合区域</button>
-                    <button class="btn btn-ghost btn-sm" id="btnRoiUndoPt">撤销点</button>
-                    <button class="btn btn-ghost btn-sm" id="btnRoiDelLast">删最后一区</button>
-                    <button class="btn btn-ghost btn-sm" id="btnRoiClear">清空全屏</button>
-                    <button class="btn btn-ghost btn-sm" id="btnRoiRefreshBg">刷新底图</button>
-                  </div>
+                  <span class="status-badge" id="roiZoneSummary">当前: 全屏侦测 (0 个区域)</span>
                 </div>
 
                 <div class="roi-mode-row">
                   <label class="inline-check">
                     <input type="radio" name="roiSemantics" value="alert" checked />
-                    <span>警戒区（仅侦测绘制区域内）</span>
+                    <span>警戒区（仅侦测区内）</span>
                   </label>
                   <label class="inline-check">
                     <input type="radio" name="roiSemantics" value="ignore" />
-                    <span>屏蔽区（忽略绘制区域内干扰）</span>
+                    <span>屏蔽区（忽略区内干扰）</span>
                   </label>
-                  <span class="muted small" id="roiZoneSummary">当前: 全屏侦测 (0 个区域)</span>
+                </div>
+
+                <div class="roi-toolbar-rows">
+                  <div class="roi-tools">
+                    <button class="btn btn-secondary btn-sm active" id="btnRoiModePoly">多边形</button>
+                    <button class="btn btn-ghost btn-sm" id="btnRoiModeRect">矩形框选</button>
+                    <button class="btn btn-primary btn-sm" id="btnRoiFinishPoly" hidden>闭合区域</button>
+                    <button class="btn btn-ghost btn-sm" id="btnRoiUndoPt">撤销点</button>
+                    <button class="btn btn-ghost btn-sm" id="btnRoiDelLast">删末区</button>
+                    <button class="btn btn-ghost btn-sm" id="btnRoiClear">清空</button>
+                    <button class="btn btn-ghost btn-sm" id="btnRoiRefreshBg">刷新底图</button>
+                  </div>
                 </div>
 
                 <div class="roi-editor-wrap" id="roiEditorWrap">
@@ -804,7 +1020,7 @@
                   <canvas id="roiDrawCanvas" aria-label="自定义 ROI 区域绘制画布"></canvas>
                 </div>
                 <div class="muted small">
-                  多边形模式：左键逐点点击添加顶点，双击或点回起点闭合区域；矩形模式：按住鼠标左键拖拽画框。
+                  多边形：点击逐点添加顶点，双击或点回起点闭合；矩形：按住拖拽画框。
                 </div>
               </div>
             </section>
@@ -814,69 +1030,71 @@
               <div class="panel-head">
                 <div>
                   <h2>AI 人形 / 宠物识别</h2>
-                  <p class="muted small">按需驻留的 YOLOv8n ONNX 引擎：安装包内不预置模型与依赖，支持自主下载、本地上传或路径导入，也可一键卸载。</p>
+                  <p class="muted small">按需驻留的 YOLOv8n ONNX 引擎：安装包不预置模型与依赖，支持下载、上传或本地导入。</p>
                 </div>
-                <button class="btn btn-primary" id="btnSaveAi">保存 AI 设置</button>
               </div>
 
               <div class="setting-group">
+                <div class="group-label">引擎与模型部署</div>
                 <div class="status-card-row">
-                  <div>
+                  <div class="setting-copy">
                     <div class="setting-title">步骤 1：AI 推理运行时 (onnxruntime)</div>
                     <div class="muted small" id="aiRuntimeDesc">检测中...</div>
                   </div>
                   <div class="status-card-actions">
                     <span class="status-badge" id="aiStatusBadge">未安装</span>
-                    <button class="btn btn-primary btn-sm" id="btnAiInstall">安装推理运行时</button>
-                    <button class="btn btn-danger btn-sm" id="btnAiUninstall" hidden>卸载清理</button>
+                    <button class="btn btn-primary btn-sm" id="btnAiInstall">安装运行时</button>
+                    <button class="btn btn-danger btn-sm" id="btnAiUninstall" hidden>卸载</button>
                   </div>
                 </div>
                 <pre class="install-log" id="aiInstallLog" hidden></pre>
-              </div>
 
-              <div class="setting-group">
-                <div class="row-between">
-                  <div>
-                    <div class="setting-title">步骤 2：YOLOv8n ONNX 模型（用户自主获取）</div>
+                <div class="setting-row setting-row-sep">
+                  <div class="setting-copy">
+                    <div class="setting-title">步骤 2：YOLOv8n ONNX 模型</div>
                     <div class="muted small" id="aiModelDesc">尚未配置 .onnx 模型文件</div>
                   </div>
                 </div>
 
-                <div class="model-tabs">
-                  <div class="field-block">
-                    <label for="inpAiModelUrl">方式 A：从自定义 URL 在线下载（.onnx）</label>
-                    <div class="input-action-row">
-                      <input type="text" id="inpAiModelUrl" placeholder="输入 yolov8n.onnx 下载链接..." />
-                      <button class="btn btn-ghost btn-sm" id="btnAiFillMirror" title="填入推荐镜像下载链接">填入推荐镜像</button>
-                      <button class="btn btn-secondary btn-sm" id="btnAiDownloadModel">下载模型</button>
-                    </div>
-                  </div>
-
-                  <div class="grid-2col">
+                <details class="collapsible-box" id="detailsAiModel" open>
+                  <summary>获取 / 更换模型（在线下载 · 本地上传 · NAS 路径导入）</summary>
+                  <div class="model-tabs">
                     <div class="field-block">
-                      <label for="inpAiModelFile">方式 B：浏览器上传本地 .onnx 文件</label>
+                      <label for="inpAiModelUrl">方式 A：从自定义 URL 在线下载（.onnx）</label>
                       <div class="input-action-row">
-                        <input type="file" id="inpAiModelFile" accept=".onnx" />
-                        <button class="btn btn-secondary btn-sm" id="btnAiUploadModel">上传</button>
+                        <input type="text" id="inpAiModelUrl" placeholder="输入 yolov8n.onnx 下载链接..." />
+                        <button class="btn btn-ghost btn-sm" id="btnAiFillMirror" title="填入推荐镜像下载链接">推荐镜像</button>
+                        <button class="btn btn-secondary btn-sm" id="btnAiDownloadModel">下载</button>
                       </div>
                     </div>
 
-                    <div class="field-block">
-                      <label for="inpAiModelLocalPath">方式 C：从 NAS 本地路径导入</label>
-                      <div class="input-action-row">
-                        <input type="text" id="inpAiModelLocalPath" placeholder="/vol2/models/yolov8n.onnx" />
-                        <button class="btn btn-secondary btn-sm" id="btnAiImportModel">导入</button>
+                    <div class="grid-2col">
+                      <div class="field-block">
+                        <label for="inpAiModelFile">方式 B：浏览器上传本地 .onnx 文件</label>
+                        <div class="input-action-row">
+                          <input type="file" id="inpAiModelFile" accept=".onnx" />
+                          <button class="btn btn-secondary btn-sm" id="btnAiUploadModel">上传</button>
+                        </div>
+                      </div>
+
+                      <div class="field-block">
+                        <label for="inpAiModelLocalPath">方式 C：从 NAS 本地路径导入</label>
+                        <div class="input-action-row">
+                          <input type="text" id="inpAiModelLocalPath" placeholder="/vol2/models/yolov8n.onnx" />
+                          <button class="btn btn-secondary btn-sm" id="btnAiImportModel">导入</button>
+                        </div>
                       </div>
                     </div>
                   </div>
-                </div>
+                </details>
               </div>
 
               <div class="setting-group">
+                <div class="group-label">识别参数与录像联动</div>
                 <div class="setting-row">
-                  <div>
+                  <div class="setting-copy">
                     <div class="setting-title">开启 AI 目标识别</div>
-                    <div class="muted small">需要已安装 AI 引擎及 YOLOv8n 模型 (~13MB) 才可启用。</div>
+                    <div class="muted small">需已安装推理运行时及 YOLOv8n 模型 (~13MB) 才可启用。</div>
                   </div>
                   <label class="switch">
                     <input type="checkbox" id="chkAiEnabled" />
@@ -884,10 +1102,10 @@
                   </label>
                 </div>
 
-                <div class="setting-row">
-                  <div>
+                <div class="setting-row setting-row-sep">
+                  <div class="setting-copy">
                     <div class="setting-title">在实时监控画布上绘制识别框</div>
-                    <div class="muted small">检测到人形（绿框）或宠物（橙框）时在监控画面叠加实时标签与置信度。</div>
+                    <div class="muted small">检测到人形（绿框）或宠物（橙框）时叠加实时标签与置信度。</div>
                   </div>
                   <label class="switch">
                     <input type="checkbox" id="chkAiOverlay" />
@@ -918,22 +1136,22 @@
                       <input type="radio" name="aiFilterMode" value="tag_only" />
                       <div>
                         <strong>移动侦测正常录像并附加 AI 标签（推荐）</strong>
-                        <div class="muted small">所有移动事件均会录像不漏录，检测到人形或宠物时自动为片段打上 <code>AI 人形</code> / <code>AI 宠物</code> 标签。</div>
+                        <div class="muted small">所有移动事件均会录像不漏录，检测到人形或宠物时自动打标 <code>AI 人形</code> / <code>AI 宠物</code>。</div>
                       </div>
                     </label>
                     <label class="radio-card">
                       <input type="radio" name="aiFilterMode" value="filter_record" />
                       <div>
                         <strong>仅当识别出人形或宠物时才触发录像</strong>
-                        <div class="muted small">大幅过滤光影、飞虫和杂物晃动，仅在确认为目标时启动 <code>AI_*.mp4</code> 录制。</div>
+                        <div class="muted small">过滤光影、飞虫和杂物晃动，仅在确认为目标时启动 <code>AI_*.mp4</code> 录制。</div>
                       </div>
                     </label>
                   </div>
                 </div>
 
-                <div class="row-between" style="margin-top: 8px;">
+                <div class="row-between test-bar-row">
                   <div class="muted small" id="aiTestResultText">可抓拍一帧当前摄像头画面测试模型耗时与识别准确率</div>
-                  <button class="btn btn-secondary btn-sm" id="btnAiTest">测试识别当前画面</button>
+                  <button class="btn btn-secondary btn-sm" id="btnAiTest">测试识别</button>
                 </div>
               </div>
             </section>
@@ -943,34 +1161,35 @@
               <div class="panel-head">
                 <div>
                   <h2>USB 转 RTSP / WebRTC 推流 (go2rtc)</h2>
-                  <p class="muted small">基于轻量单文件 go2rtc 按需拉流（约 6 MB）：仅当外部 VLC、Home Assistant、Frigate 或 NVR 拉流时启动转码，无客户端时 0 占用。</p>
+                  <p class="muted small">轻量单文件 go2rtc 按需拉流（约 6 MB）：仅在 VLC / Home Assistant / Frigate 拉流时启动转码，平时 0 占用。</p>
                 </div>
-                <button class="btn btn-primary" id="btnSaveRtsp">保存推流设置</button>
               </div>
 
               <div class="setting-group">
+                <div class="group-label">推流网关服务</div>
                 <div class="status-card-row">
-                  <div>
+                  <div class="setting-copy">
                     <div class="setting-title">go2rtc 网关状态</div>
                     <div class="muted small" id="rtspRuntimeDesc">检测中...</div>
                   </div>
                   <div class="status-card-actions">
                     <span class="status-badge" id="rtspStatusBadge">未安装</span>
-                    <button class="btn btn-primary btn-sm" id="btnRtspInstall">一键安装 go2rtc</button>
-                    <button class="btn btn-ghost btn-sm" id="btnRtspRestart" hidden>重启服务</button>
-                    <button class="btn btn-danger btn-sm" id="btnRtspUninstall" hidden>卸载清理</button>
+                    <button class="btn btn-primary btn-sm" id="btnRtspInstall">一键安装</button>
+                    <button class="btn btn-ghost btn-sm" id="btnRtspRestart" hidden>重启</button>
+                    <button class="btn btn-danger btn-sm" id="btnRtspUninstall" hidden>卸载</button>
                   </div>
                 </div>
                 <div class="field-block" id="wrapRtspDownloadUrl">
-                  <label for="inpRtspDownloadUrl">可选自定义 go2rtc 下载地址（留空默认从 GitHub 官方 Release 获取）</label>
+                  <label for="inpRtspDownloadUrl">自定义 go2rtc 下载地址（留空默认从 GitHub Release 获取）</label>
                   <input type="text" id="inpRtspDownloadUrl" placeholder="https://github.com/AlexxIT/go2rtc/releases/..." />
                 </div>
                 <pre class="install-log" id="rtspInstallLog" hidden></pre>
               </div>
 
               <div class="setting-group">
+                <div class="group-label">推流端口与认证</div>
                 <div class="setting-row">
-                  <div>
+                  <div class="setting-copy">
                     <div class="setting-title">启用 go2rtc RTSP / WebRTC 推流</div>
                     <div class="muted small">开启后将在 NAS 局域网开放标准 RTSP 与 WebRTC 低延迟流地址。</div>
                   </div>
@@ -986,7 +1205,7 @@
                     <input type="number" id="numRtspPort" min="1024" max="65535" value="8554" />
                   </div>
                   <div class="field-block">
-                    <label for="numRtspApiPort">WebRTC / API 端口 (0=关闭)</label>
+                    <label for="numRtspApiPort">WebUI / API 端口 (0=关)</label>
                     <input type="number" id="numRtspApiPort" min="0" max="65535" value="1984" />
                   </div>
                   <div class="field-block">
@@ -995,8 +1214,37 @@
                   </div>
                 </div>
 
-                <div class="setting-row">
-                  <div>
+                <div class="grid-2col">
+                  <div class="field-block">
+                    <label for="numRtspWebrtcPort">WebRTC 媒体端口 (TCP/UDP)</label>
+                    <input type="number" id="numRtspWebrtcPort" min="1024" max="65535" value="8555" />
+                  </div>
+                  <div class="field-block">
+                    <label for="inpRtspWebrtcCandidates">WebRTC 候选地址（跨网段/公网选填）</label>
+                    <input type="text" id="inpRtspWebrtcCandidates" placeholder="例: 192.168.1.50:8555, stun:stun.l.google.com:19302" />
+                  </div>
+                </div>
+
+                <div class="setting-row setting-row-sep">
+                  <div class="setting-copy">
+                    <div class="setting-title">RTSP 同步采集麦克风音频 (ALSA)</div>
+                    <div class="muted small">仅当摄像头自带可用麦克风时开启，推流时编码为 AAC 音频轨。</div>
+                  </div>
+                  <label class="switch">
+                    <input type="checkbox" id="chkRtspAudioEnabled" />
+                    <span class="slider"></span>
+                  </label>
+                </div>
+
+                <div class="field-block" id="wrapRtspAudioDevice" hidden>
+                  <label for="selRtspAudioDevice">ALSA 音频输入设备</label>
+                  <select id="selRtspAudioDevice">
+                    <option value="auto">自动探测首个可用麦克风 (auto)</option>
+                  </select>
+                </div>
+
+                <div class="setting-row setting-row-sep">
+                  <div class="setting-copy">
                     <div class="setting-title">启用拉流账号密码认证</div>
                     <div class="muted small">开启后外部拉流需携带用户名与密码。</div>
                   </div>
@@ -1019,7 +1267,8 @@
               </div>
 
               <div class="setting-group">
-                <label class="field-caption">可用流地址（RTSP 供 VLC/Frigate/NVR 接入，Web 链接可直接在浏览器打开 WebRTC 超低延迟画面）</label>
+                <div class="group-label">可用流地址</div>
+                <p class="muted small" style="margin:0;">RTSP 供 VLC/Frigate/NVR 接入，Web 链接可直接打开 WebRTC 超低延迟画面。</p>
                 <div class="rtsp-cards" id="rtspStreamsList"></div>
               </div>
             </section>
@@ -1029,16 +1278,16 @@
               <div class="panel-head">
                 <div>
                   <h2>主动报警推送 (企业微信 / 飞书)</h2>
-                  <p class="muted small">当触发移动侦测或 AI 识别到人形/宠物时，主动通过机器人 Webhook 发送告警通知。</p>
+                  <p class="muted small">触发移动侦测或 AI 识别到人形/宠物时，自动通过群机器人发送抓拍图或短视频告警。</p>
                 </div>
-                <button class="btn btn-primary" id="btnSaveNotify">保存推送设置</button>
               </div>
 
               <div class="setting-group">
+                <div class="group-label">推送策略</div>
                 <div class="setting-row">
-                  <div>
+                  <div class="setting-copy">
                     <div class="setting-title">开启主动报警推送总开关</div>
-                    <div class="muted small">建议同时开启「后台持续侦测（仅画质分析）」以便关闭网页后仍能接收告警。</div>
+                    <div class="muted small">建议同时开启「后台持续布防」，关闭网页后仍可接收通知。</div>
                   </div>
                   <label class="switch">
                     <input type="checkbox" id="chkNotifyEnabled" />
@@ -1046,115 +1295,153 @@
                   </label>
                 </div>
 
-                <div class="field-block">
-                  <label class="field-caption">触发推送的事件类型</label>
-                  <div class="check-pills">
-                    <label class="inline-check"><input type="checkbox" id="chkNotifyPerson" /> AI 检测到人形</label>
-                    <label class="inline-check"><input type="checkbox" id="chkNotifyPet" /> AI 检测到宠物</label>
-                    <label class="inline-check"><input type="checkbox" id="chkNotifyMotion" /> 触发移动侦测</label>
-                  </div>
-                </div>
-
-                <div class="grid-2col">
+                <div class="nested-options" id="wrapNotifyOptions">
                   <div class="field-block">
-                    <label for="numNotifyCooldown">同一摄像头推送冷却 (秒)</label>
-                    <input type="number" id="numNotifyCooldown" min="10" max="3600" value="60" />
+                    <label class="field-caption">触发推送的事件类型</label>
+                    <div class="check-pills">
+                      <label class="inline-check"><input type="checkbox" id="chkNotifyPerson" /> AI 检测到人形</label>
+                      <label class="inline-check"><input type="checkbox" id="chkNotifyPet" /> AI 检测到宠物</label>
+                      <label class="inline-check"><input type="checkbox" id="chkNotifyMotion" /> 触发移动侦测</label>
+                    </div>
                   </div>
-                  <div class="setting-row" style="padding: 8px 0;">
-                    <div>
+
+                  <div class="grid-2col">
+                    <div class="field-block">
+                      <label for="numNotifyCooldown">同一摄像头推送冷却 (秒)</label>
+                      <input type="number" id="numNotifyCooldown" min="10" max="3600" value="60" />
+                    </div>
+                    <div class="field-block" id="wrapNotifyVideoSec">
+                      <label for="selNotifyVideoSec">告警短视频时长</label>
+                      <select id="selNotifyVideoSec">
+                        <option value="3">3 秒</option>
+                        <option value="5" selected>5 秒（推荐）</option>
+                        <option value="8">8 秒</option>
+                        <option value="10">10 秒</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  <div class="setting-row setting-row-sep">
+                    <div class="setting-copy">
                       <div class="setting-title">附带现场抓拍图（企业微信）</div>
-                      <div class="muted small">触发时追加一张最新 JPEG 现场画面</div>
+                      <div class="muted small">精确抓取触发检测的同一帧图像发送。</div>
                     </div>
                     <label class="switch">
                       <input type="checkbox" id="chkNotifyAttachImage" />
                       <span class="slider"></span>
                     </label>
                   </div>
-                </div>
 
+                  <div class="setting-row setting-row-sep">
+                    <div class="setting-copy">
+                      <div class="setting-title">推送照片框选检测目标</div>
+                      <div class="muted small">自动在抓拍图上画出 AI 人形/宠物框或移动变化框。</div>
+                    </div>
+                    <label class="switch">
+                      <input type="checkbox" id="chkNotifyDrawBoxes" checked />
+                      <span class="slider"></span>
+                    </label>
+                  </div>
+
+                  <div class="setting-row setting-row-sep">
+                    <div class="setting-copy">
+                      <div class="setting-title">追加推送告警短视频（企业微信）</div>
+                      <div class="muted small">先秒发抓拍图，再采集含预录的几秒 MP4 视频文件推送。</div>
+                    </div>
+                    <label class="switch">
+                      <input type="checkbox" id="chkNotifyAttachVideo" checked />
+                      <span class="slider"></span>
+                    </label>
+                  </div>
+
+                  <div class="setting-row setting-row-sep">
+                    <div class="setting-copy">
+                      <div class="setting-title">启用静默时段（免打扰）</div>
+                      <div class="muted small">静默窗口内只录像不推送，支持跨午夜（如 23:00 - 07:00）。</div>
+                    </div>
+                    <label class="switch">
+                      <input type="checkbox" id="chkNotifyQuietEnabled" />
+                      <span class="slider"></span>
+                    </label>
+                  </div>
+
+                  <div class="quiet-hours-row" id="wrapQuietHours" hidden>
+                    <div class="field-block">
+                      <label for="inpQuietStart">静默开始时间</label>
+                      <input type="time" id="inpQuietStart" value="23:00" />
+                    </div>
+                    <div class="field-block">
+                      <label for="inpQuietEnd">静默结束时间</label>
+                      <input type="time" id="inpQuietEnd" value="07:00" />
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <div class="setting-group">
                 <div class="setting-row">
-                  <div>
-                    <div class="setting-title">启用静默时段（免打扰）</div>
-                    <div class="muted small">静默窗口内只正常录像不发推送，支持跨午夜（例如 23:00 至 07:00）。</div>
+                  <div class="setting-copy">
+                    <div class="setting-title">企业微信群机器人</div>
+                    <div class="muted small">支持 Markdown 告警消息、现场抓拍（≤2MB）及告警短视频推送。</div>
                   </div>
                   <label class="switch">
-                    <input type="checkbox" id="chkNotifyQuietEnabled" />
+                    <input type="checkbox" id="chkWecomEnabled" />
                     <span class="slider"></span>
                   </label>
                 </div>
-
-                <div class="quiet-hours-row" id="wrapQuietHours" hidden>
+                <div class="nested-options" id="wrapWecomBody">
                   <div class="field-block">
-                    <label for="inpQuietStart">静默开始时间</label>
-                    <input type="time" id="inpQuietStart" value="23:00" />
+                    <label for="inpWecomWebhook">企业微信 Webhook 地址</label>
+                    <div class="input-action-row">
+                      <input type="password" id="inpWecomWebhook" autocomplete="off" placeholder="https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=..." />
+                      <button class="btn btn-ghost btn-sm" id="btnToggleWecomVis" type="button">显示</button>
+                    </div>
                   </div>
-                  <div class="field-block">
-                    <label for="inpQuietEnd">静默结束时间</label>
-                    <input type="time" id="inpQuietEnd" value="07:00" />
+                  <div class="row-end">
+                    <button class="btn btn-secondary btn-sm" id="btnTestWecom" type="button">发送企业微信测试</button>
                   </div>
                 </div>
               </div>
 
               <div class="setting-group">
-                <div class="notify-channel-head">
-                  <div>
-                    <div class="setting-title">企业微信群机器人</div>
-                    <div class="muted small">支持 Markdown 告警消息，并在支持抓拍时追加现场图片（上限 2MB）。</div>
-                  </div>
-                  <div class="status-card-actions">
-                    <button class="btn btn-secondary btn-sm" id="btnTestWecom">发送企业微信测试</button>
-                    <label class="switch">
-                      <input type="checkbox" id="chkWecomEnabled" />
-                      <span class="slider"></span>
-                    </label>
-                  </div>
-                </div>
-                <div class="field-block">
-                  <label for="inpWecomWebhook">企业微信 Webhook 地址</label>
-                  <div class="input-action-row">
-                    <input type="password" id="inpWecomWebhook" autocomplete="off" placeholder="https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=..." />
-                    <button class="btn btn-ghost btn-sm" id="btnToggleWecomVis" type="button">显示</button>
-                  </div>
-                </div>
-              </div>
-
-              <div class="setting-group">
-                <div class="notify-channel-head">
-                  <div>
+                <div class="setting-row">
+                  <div class="setting-copy">
                     <div class="setting-title">飞书自定义机器人</div>
                     <div class="muted small">发送结构化告警交互卡片，并支持可选 HMAC 签名校验。</div>
                   </div>
-                  <div class="status-card-actions">
-                    <button class="btn btn-secondary btn-sm" id="btnTestFeishu">发送飞书测试</button>
-                    <label class="switch">
-                      <input type="checkbox" id="chkFeishuEnabled" />
-                      <span class="slider"></span>
-                    </label>
-                  </div>
+                  <label class="switch">
+                    <input type="checkbox" id="chkFeishuEnabled" />
+                    <span class="slider"></span>
+                  </label>
                 </div>
-                <div class="field-block">
-                  <label for="inpFeishuWebhook">飞书 Webhook 地址</label>
-                  <div class="input-action-row">
-                    <input type="password" id="inpFeishuWebhook" autocomplete="off" placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/..." />
-                    <button class="btn btn-ghost btn-sm" id="btnToggleFeishuVis" type="button">显示</button>
+                <div class="nested-options" id="wrapFeishuBody">
+                  <div class="field-block">
+                    <label for="inpFeishuWebhook">飞书 Webhook 地址</label>
+                    <div class="input-action-row">
+                      <input type="password" id="inpFeishuWebhook" autocomplete="off" placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/..." />
+                      <button class="btn btn-ghost btn-sm" id="btnToggleFeishuVis" type="button">显示</button>
+                    </div>
                   </div>
-                </div>
-                <div class="field-block">
-                  <label for="inpFeishuSecret">飞书签名校验密钥（可选，未开启签名校验可留空）</label>
-                  <div class="input-action-row">
-                    <input type="password" id="inpFeishuSecret" autocomplete="off" placeholder="选填：机器人安全设置中的签名密钥" />
-                    <button class="btn btn-ghost btn-sm" id="btnToggleFeishuSecretVis" type="button">显示</button>
+                  <div class="field-block">
+                    <label for="inpFeishuSecret">飞书签名校验密钥（可选，未开启可留空）</label>
+                    <div class="input-action-row">
+                      <input type="password" id="inpFeishuSecret" autocomplete="off" placeholder="选填：机器人安全设置中的签名密钥" />
+                      <button class="btn btn-ghost btn-sm" id="btnToggleFeishuSecretVis" type="button">显示</button>
+                    </div>
+                  </div>
+                  <div class="row-end">
+                    <button class="btn btn-secondary btn-sm" id="btnTestFeishu" type="button">发送飞书测试</button>
                   </div>
                 </div>
               </div>
 
               <div class="setting-group">
                 <div class="row-between">
-                  <div class="row-between" style="gap: 10px;">
-                    <span class="setting-title">最近推送记录</span>
+                  <div class="row-between" style="gap: 8px;">
+                    <span class="group-label" style="margin:0;">最近推送记录</span>
                     <span class="status-badge" id="notifyStatsBadge">成功 0 · 失败 0</span>
                   </div>
-                  <button class="btn btn-ghost btn-sm" id="btnRefreshNotify">刷新记录</button>
+                  <button class="btn btn-ghost btn-sm" id="btnRefreshNotify">刷新</button>
                 </div>
                 <div class="notify-history-list" id="notifyHistoryList"></div>
               </div>
@@ -1165,13 +1452,13 @@
               <div class="panel-head">
                 <div>
                   <h2>安全与隐私保护</h2>
-                  <p class="muted small">可选启用应用访问密码：开启后打开网页、读取视频流/回放或调用 API 均需先通过密码解锁（不影响本机 go2rtc 内部桥接）。</p>
+                  <p class="muted small">开启后打开网页、读取视频流/回放或调用 API 均需先解锁（不影响本机 go2rtc 内部桥接）。</p>
                 </div>
               </div>
 
               <div class="setting-group">
                 <div class="status-card-row">
-                  <div>
+                  <div class="setting-copy">
                     <div class="setting-title">应用访问密码保护</div>
                     <div class="muted small" id="secAuthDesc">当前未启用独立访问密码，进入应用直接访问监控台。</div>
                   </div>
@@ -1184,7 +1471,7 @@
 
               <!-- Enable Password Form -->
               <div class="setting-group" id="boxAuthEnable">
-                <div class="setting-title">开启访问密码保护</div>
+                <div class="group-label">开启访问密码保护</div>
                 <div class="grid-2col">
                   <div class="field-block">
                     <label for="inpAuthNewPass">设置访问密码（6 位数字）</label>
@@ -1212,18 +1499,14 @@
                     <button class="btn btn-primary" id="btnEnableAuth">开启密码保护</button>
                   </div>
                 </div>
-                <p class="muted small">选择“每次打开均需验证”时，每次打开应用或从后台切回都会要求输入密码；选择 10 分钟 / 30 分钟等时长则在有效期内同一设备免重复输入，也可点顶栏「立即锁定」即时锁屏。</p>
+                <p class="muted small" style="margin:0;">选择“每次打开均需验证”时，从后台切回也会要求输入密码；选择 10 分钟 / 30 分钟等时长则在有效期内同一设备免重复输入。</p>
               </div>
 
               <!-- Manage Enabled Password -->
               <div id="boxAuthManage" hidden>
                 <div class="setting-group">
-                  <div class="row-between">
-                    <div>
-                      <div class="setting-title">解锁有效期策略</div>
-                      <div class="muted small">连续输错 5 次密码将自动锁定 60 秒以防止暴力破解。</div>
-                    </div>
-                  </div>
+                  <div class="group-label">解锁有效期策略</div>
+                  <p class="muted small" style="margin:0;">连续输错 5 次密码将自动锁定 60 秒以防止暴力破解。</p>
                   <div class="input-action-row">
                     <select id="selAuthSessionMinutes">
                       <option value="0">每次打开均需验证（推荐）</option>
@@ -1239,7 +1522,7 @@
                 </div>
 
                 <div class="setting-group">
-                  <div class="setting-title">修改访问密码</div>
+                  <div class="group-label">修改访问密码</div>
                   <div class="grid-3col">
                     <div class="field-block">
                       <label for="inpAuthCurPass">当前密码</label>
@@ -1254,23 +1537,23 @@
                       <input type="password" id="inpAuthChangeConfirm" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="new-password" placeholder="再次输入 6 位数字新密码" />
                     </div>
                   </div>
-                  <div>
+                  <div class="row-end">
                     <button class="btn btn-primary btn-sm" id="btnChangeAuthPass">更新访问密码</button>
                   </div>
                 </div>
 
-                <div class="setting-group">
-                  <div class="setting-title">关闭密码保护</div>
-                  <p class="muted small">验证当前密码后将关闭访问锁屏与接口鉴权限制。</p>
+                <div class="setting-group danger-group">
+                  <div class="group-label">关闭密码保护</div>
+                  <p class="muted small" style="margin:0;">验证当前密码后将关闭访问锁屏与接口鉴权限制。</p>
                   <div class="input-action-row">
-                    <input type="password" id="inpAuthDisablePass" autocomplete="current-password" placeholder="输入当前密码（6 位数字或旧密码）确认关闭" />
-                    <button class="btn btn-danger btn-sm" id="btnDisableAuth">验证并关闭保护</button>
+                    <input type="password" id="inpAuthDisablePass" autocomplete="current-password" placeholder="输入当前密码确认关闭" />
+                    <button class="btn btn-danger btn-sm" id="btnDisableAuth">验证并关闭</button>
                   </div>
                 </div>
               </div>
             </section>
 
-            <!-- Section 8: About & Roadmap -->
+            <!-- Section 8: About -->
             <section class="settings-panel card" id="sec-about" hidden>
               <div class="panel-head">
                 <div>
@@ -1286,15 +1569,39 @@
                 <div class="about-kv"><span>当前访问账号</span><strong id="aboutUser">-</strong></div>
               </div>
 
-              <div class="roadmap-box">
-                <h3>下一期 V4 规划：Agent 智能访问与 Home Assistant 联动</h3>
+              <div class="about-repo-box">
+                <h3>开源仓库与问题反馈</h3>
                 <p class="muted small">
-                  在已完成 V3 报警推送、定时布防与隐私密码锁的基础上，下一阶段将规划：
-                  (1) <strong>AI Agent 访问能力</strong>（MCP / OpenAPI + 分级只读/布防 Token，支持 Agent 一键布防/撤防、查询时间轴事件与抓拍取图）；
-                  (2) <strong>Home Assistant 深度联动</strong>（MQTT Discovery 自动发现摄像头与侦测/AI 传感器、联动离家/回家自动布防及状态看板，详见仓库 <code>docs/ROADMAP.md</code>）。
+                  本项目开源托管于 GitHub，如在使用过程中遇到问题、硬件兼容异常或有功能建议，请前往 GitHub 提交 Issue 反馈：
                 </p>
+                <div class="about-link-list">
+                  <div class="about-link-row">
+                    <span class="about-link-label">GitHub 仓库</span>
+                    <a class="about-link" href="https://github.com/huijiangyuan/fnos-usb-camera" target="_blank" rel="noopener noreferrer">https://github.com/huijiangyuan/fnos-usb-camera</a>
+                  </div>
+                  <div class="about-link-row">
+                    <span class="about-link-label">问题反馈 (Issues)</span>
+                    <a class="about-link" href="https://github.com/huijiangyuan/fnos-usb-camera/issues" target="_blank" rel="noopener noreferrer">https://github.com/huijiangyuan/fnos-usb-camera/issues</a>
+                  </div>
+                </div>
+                <div class="about-actions">
+                  <a class="btn btn-secondary btn-sm" href="https://github.com/huijiangyuan/fnos-usb-camera" target="_blank" rel="noopener noreferrer">访问 GitHub 仓库</a>
+                  <a class="btn btn-primary btn-sm" href="https://github.com/huijiangyuan/fnos-usb-camera/issues/new" target="_blank" rel="noopener noreferrer">提交 Issue 反馈</a>
+                </div>
               </div>
             </section>
+
+            <!-- Unified Sticky Save Bar for Settings -->
+            <div class="settings-save-bar" id="settingsSaveBar" hidden>
+              <div class="save-bar-info">
+                <span class="save-dirty-dot" aria-hidden="true"></span>
+                <span id="settingsDirtyLabel">有未保存的更改</span>
+              </div>
+              <div class="save-bar-actions">
+                <button type="button" class="btn btn-ghost btn-sm" id="btnSettingsDiscard">放弃</button>
+                <button type="button" class="btn btn-primary btn-sm" id="btnSettingsSave">保存设置</button>
+              </div>
+            </div>
           </div>
         </div>
       </main>
@@ -1319,6 +1626,23 @@
       <button class="lightbox-close" id="btnLightboxClose" title="关闭预览">✕</button>
       <img id="lightboxImg" alt="高清抓拍大图" />
       <div class="lightbox-caption" id="lightboxCaption"></div>
+    </div>
+  </dialog>
+
+  <!-- Native Dialog: Custom Camera Name -->
+  <dialog id="dlgRenameCam" class="native-dialog" closedby="closerequest">
+    <div class="dlg-head">
+      <h3>自定义摄像头名称</h3>
+    </div>
+    <p class="muted small" id="renameCamSubtitle">设置易读的摄像头名称，留空则恢复硬件默认名称。</p>
+    <div class="field-block" style="margin: 10px 0;">
+      <label for="inpRenameCam">显示名称（最多 40 字）</label>
+      <input type="text" id="inpRenameCam" maxlength="40" placeholder="例如：客厅正门 / 车库入口" />
+    </div>
+    <div class="dlg-actions">
+      <button type="button" class="btn btn-ghost" id="btnRenameCamReset">恢复默认</button>
+      <button type="button" class="btn btn-ghost" id="btnRenameCamCancel">取消</button>
+      <button type="button" class="btn btn-primary" id="btnRenameCamSave">保存名称</button>
     </div>
   </dialog>
 
@@ -1379,6 +1703,6 @@
   </div>
 
   <div class="toast-container" id="toastContainer"></div>
-  <script src="app.js?v=2.2.1"></script>
+  <script src="app.js?v=2.4.0"></script>
 </body>
 </html>

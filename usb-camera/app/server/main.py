@@ -29,11 +29,19 @@ if str(SERVER_DIR) not in sys.path:
     sys.path.insert(0, str(SERVER_DIR))
 
 from auth_manager import AuthManager, hash_password, is_valid_pin, verify_password
-from storage import StorageManager, is_in_motion_schedule, normalize_auth_session_minutes, resolve_safe_child, test_custom_path
+from storage import (
+    StorageManager,
+    is_in_motion_schedule,
+    is_in_record_schedule,
+    normalize_auth_session_minutes,
+    resolve_safe_child,
+    test_custom_path,
+)
 from stream_manager import StreamManager
+from v4l2_probe import control_ptz, get_ptz_status
 
 WS_MAGIC_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
-APP_VERSION = "2.2.1"
+APP_VERSION = "2.4.0"
 
 MIME_OVERRIDES = {
     ".html": "text/html; charset=utf-8",
@@ -165,6 +173,8 @@ class CameraHTTPHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        if getattr(self, "close_connection", False):
+            self.send_header("Connection", "close")
         for k, v in extra_headers or []:
             self.send_header(k, v)
         self.end_headers()
@@ -172,6 +182,21 @@ class CameraHTTPHandler(BaseHTTPRequestHandler):
 
     def _cookie_header(self, token: str, max_age: int) -> tuple[str, str]:
         return ("Set-Cookie", f"usbcam_session={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={max_age}")
+
+    MEDIA_TICKET_PATHS = {
+        "/api/stream",
+        "/ws/stream",
+        "/api/captures/file",
+        "/api/records/stream",
+        "/api/records/thumb",
+        "/api/snapshot/download",
+    }
+
+    @staticmethod
+    def _safe_download_filename(name: str) -> str:
+        clean = os.path.basename(str(name or "download")).strip()
+        clean = "".join(ch if (ch not in '"\\\r\n;') else "_" for ch in clean)
+        return clean or "download"
 
     def _extract_auth_token(self, qs: dict[str, list[str]], allow_cookie: bool = True) -> str:
         hdr_tok = (self.headers.get("X-Auth-Token") or "").strip()
@@ -193,37 +218,60 @@ class CameraHTTPHandler(BaseHTTPRequestHandler):
         tok = (self.headers.get("X-Internal-Bridge-Token") or "").strip()
         return bool(tok and hmac.compare_digest(tok, self.ctx.auth.bridge_token))
 
-    def _is_authorized(self, qs: dict[str, list[str]]) -> bool:
+    def _is_authorized(self, qs: dict[str, list[str]], path: str = "") -> bool:
         st = self.ctx.storage.get_settings()
         if not bool(st.get("auth_enabled", False)):
             return True
         if self._is_internal_bridge():
             return True
         mins = int(st.get("auth_session_minutes", 0) or 0)
+        ver = int(st.get("auth_version", 1) or 1)
         tok = self._extract_auth_token(qs, allow_cookie=(mins > 0))
-        return self.ctx.auth.verify_token(tok, int(st.get("auth_version", 1) or 1))
-
-    def _require_auth(self, qs: dict[str, list[str]]) -> bool:
-        if self._is_authorized(qs):
+        if self.ctx.auth.verify_token(tok, ver):
             return True
+        if path in self.MEDIA_TICKET_PATHS:
+            ticket = (qs.get("ticket", [""])[0] or tok).strip()
+            if ticket and self.ctx.auth.verify_media_ticket(ticket, ver):
+                return True
+        return False
+
+    def _require_auth(self, qs: dict[str, list[str]], path: str = "") -> bool:
+        if self._is_authorized(qs, path=path):
+            return True
+        try:
+            clen = int(self.headers.get("Content-Length", "0") or 0)
+        except ValueError:
+            clen = 0
+        if clen > 0 or self.headers.get("Transfer-Encoding"):
+            self.close_connection = True
         self._send_json({"ok": False, "locked": True, "error": "应用已启用访问密码保护，请先解锁"}, status=401)
         return False
 
     def _client_rate_key(self) -> str:
         user = self._gateway_user()
-        fwd = (self.headers.get("X-Forwarded-For") or "").split(",")[0].strip() or "local"
-        return f"{user.get('uid', 'local')}:{fwd}"
+        real_ip = (self.headers.get("X-Real-IP") or "").strip()
+        if not real_ip:
+            raw_xff = self.headers.get("X-Forwarded-For") or ""
+            parts = [p.strip() for p in raw_xff.split(",") if p.strip()]
+            real_ip = parts[-1] if parts else (
+                self.client_address[0] if isinstance(self.client_address, tuple) and self.client_address else "local"
+            )
+        return f"{user.get('uid', 'local')}:{real_ip or 'local'}"[:64]
 
     def _send_error_json(self, status: int, message: str) -> None:
         self._send_json({"ok": False, "error": message}, status=status)
 
-    def _read_json_body(self) -> dict[str, Any]:
+    def _read_json_body(self) -> dict[str, Any] | None:
         try:
             length = int(self.headers.get("Content-Length", "0"))
         except ValueError:
             return {}
-        if length <= 0 or length > 1024 * 1024:
+        if length <= 0:
             return {}
+        if length > 1024 * 1024:
+            self.close_connection = True
+            self._send_error_json(413, "请求体过大（超过 1MB 上限）")
+            return None
         raw = self.rfile.read(length)
         try:
             obj = json.loads(raw.decode("utf-8"))
@@ -263,10 +311,18 @@ class CameraHTTPHandler(BaseHTTPRequestHandler):
             self.wfile.write(data)
 
     def do_HEAD(self) -> None:
-        path, _ = self._strip_prefix(self.path)
+        path, qs = self._strip_prefix(self.path)
         if path.startswith("/api/"):
+            if path != "/api/auth/status" and not self._is_authorized(qs, path=path):
+                self.send_response(401)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", "0")
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                return
             self.send_response(200)
             self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", "0")
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
             return
@@ -312,7 +368,8 @@ class CameraHTTPHandler(BaseHTTPRequestHandler):
         if status == 206:
             self.send_header("Content-Range", f"bytes {start}-{end}/{total_size}")
         if download_name:
-            self.send_header("Content-Disposition", f'attachment; filename="{download_name}"')
+            safe_dl = self._safe_download_filename(download_name)
+            self.send_header("Content-Disposition", f'attachment; filename="{safe_dl}"')
         self.end_headers()
 
         if chunk_len == 0:
@@ -345,6 +402,7 @@ class CameraHTTPHandler(BaseHTTPRequestHandler):
                 "session_hours": int(settings.get("auth_session_hours", 0) or 0),
             },
             "motion_schedule_active": is_in_motion_schedule(settings),
+            "record_schedule_active": is_in_record_schedule(settings),
             "ffmpeg_bin": self.ctx.streams.ffmpeg_bin,
             "ffmpeg_exists": os.path.exists(self.ctx.streams.ffmpeg_bin),
             "hw_encoder": active_enc.get("encoder", "libx264"),
@@ -398,12 +456,12 @@ class CameraHTTPHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/ws/stream" or self.headers.get("Upgrade", "").lower() == "websocket":
-            if not self._require_auth(qs):
+            if not self._require_auth(qs, path=path):
                 return
             self._handle_ws_stream(qs)
             return
 
-        if path.startswith("/api/") and not self._require_auth(qs):
+        if path.startswith("/api/") and not self._require_auth(qs, path=path):
             return
 
         if path == "/api/status":
@@ -437,7 +495,7 @@ class CameraHTTPHandler(BaseHTTPRequestHandler):
                     height=int(height) if height else None,
                 )
                 img = res["bytes"]
-                fname = res["meta"]["filename"]
+                fname = self._safe_download_filename(res["meta"]["filename"])
                 self.send_response(200)
                 self.send_header("Content-Type", "image/jpeg")
                 self.send_header("Content-Length", str(len(img)))
@@ -458,11 +516,16 @@ class CameraHTTPHandler(BaseHTTPRequestHandler):
             dir_id = qs.get("dir", [""])[0]
             name = qs.get("name", [""])[0]
             download = qs.get("download", ["0"])[0] == "1"
+            want_thumb = qs.get("thumb", ["0"])[0] in ("1", "true", "yes")
             loc = self.ctx.storage.resolve_location_by_id("captures", dir_id)
             target = resolve_safe_child(loc.path, name)
             if not target:
                 self.send_error(403, "Invalid filename")
                 return
+            if want_thumb and not download:
+                thumb_target = self.ctx.storage.resolve_capture_thumb(dir_id, name, self.ctx.streams.ffmpeg_bin)
+                if thumb_target:
+                    target = thumb_target
             self._serve_file_with_range(target, "image/jpeg", download_name=name if download else None)
             return
 
@@ -478,7 +541,21 @@ class CameraHTTPHandler(BaseHTTPRequestHandler):
             device = qs.get("device", [None])[0]
             raw_tags = qs.get("tags", [""])[0]
             tags = [t.strip() for t in raw_tags.split(",") if t.strip()] if raw_tags else None
-            data = self.ctx.storage.list_timeline(date_str=date_str, device=device, tags=tags)
+            try:
+                limit = max(0, min(500, int(qs.get("limit", ["0"])[0] or 0)))
+            except ValueError:
+                limit = 0
+            try:
+                offset = max(0, int(qs.get("offset", ["0"])[0] or 0))
+            except ValueError:
+                offset = 0
+            data = self.ctx.storage.list_timeline(
+                date_str=date_str,
+                device=device,
+                tags=tags,
+                limit=limit,
+                offset=offset,
+            )
             self._send_json({"ok": True, **data})
             return
 
@@ -523,6 +600,17 @@ class CameraHTTPHandler(BaseHTTPRequestHandler):
             self._send_json({"ok": True, "settings": self.ctx.storage.get_public_settings()})
             return
 
+        if path == "/api/ptz/status":
+            device = qs.get("device", [""])[0]
+            try:
+                cams = self.ctx.streams.get_cameras(force=False).get("cameras", [])
+                if not any(c["device"] == device for c in cams):
+                    raise ValueError(f"未找到可用摄像头设备: {device}")
+                self._send_json({"ok": True, "device": device, "ptz": get_ptz_status(device)})
+            except Exception as exc:
+                self._send_error_json(400, str(exc))
+            return
+
         self._serve_static(path)
 
     def do_POST(self) -> None:
@@ -530,6 +618,8 @@ class CameraHTTPHandler(BaseHTTPRequestHandler):
 
         if path == "/api/auth/unlock":
             body = self._read_json_body()
+            if body is None:
+                return
             st = self.ctx.storage.get_settings()
             mins = int(st.get("auth_session_minutes", 0) or 0)
             hrs = int(st.get("auth_session_hours", 0) or 0)
@@ -561,10 +651,24 @@ class CameraHTTPHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/auth/logout":
+            if self._read_json_body() is None:
+                return
             self._send_json({"ok": True}, extra_headers=[self._cookie_header("", 0)])
             return
 
-        if not self._require_auth(qs):
+        if not self._require_auth(qs, path=path):
+            return
+
+        if path == "/api/auth/ticket":
+            if self._read_json_body() is None:
+                return
+            st = self.ctx.storage.get_settings()
+            if not bool(st.get("auth_enabled", False)):
+                self._send_json({"ok": True, "ticket": "", "expires_in": 0})
+                return
+            ver = int(st.get("auth_version", 1) or 1)
+            ticket, ttl = self.ctx.auth.issue_media_ticket(ver, ttl_sec=30)
+            self._send_json({"ok": True, "ticket": ticket, "expires_in": ttl})
             return
 
         if path == "/api/ai/upload-model":
@@ -581,6 +685,8 @@ class CameraHTTPHandler(BaseHTTPRequestHandler):
             return
 
         body = self._read_json_body()
+        if body is None:
+            return
 
         if path == "/api/camera/switch-profile":
             device = str(body.get("device") or "")
@@ -788,6 +894,30 @@ class CameraHTTPHandler(BaseHTTPRequestHandler):
             if not res["ok"]:
                 payload["error"] = "；".join(r["message"] for r in res["results"] if not r["ok"]) or "推送测试失败"
             self._send_json(payload, status=200 if res["ok"] else 400)
+            return
+
+        if path == "/api/ptz/control":
+            device = str(body.get("device") or "")
+            action = str(body.get("action") or "")
+            step_scale = int(body.get("step_scale", 1) or 1)
+            pan = body.get("pan")
+            tilt = body.get("tilt")
+            zoom = body.get("zoom")
+            try:
+                cams = self.ctx.streams.get_cameras(force=False).get("cameras", [])
+                if not any(c["device"] == device for c in cams):
+                    raise ValueError(f"未找到可用摄像头设备: {device}")
+                ptz = control_ptz(
+                    device,
+                    action=action,
+                    step_scale=step_scale,
+                    pan=int(pan) if pan is not None else None,
+                    tilt=int(tilt) if tilt is not None else None,
+                    zoom=int(zoom) if zoom is not None else None,
+                )
+                self._send_json({"ok": True, "device": device, "ptz": ptz})
+            except Exception as exc:
+                self._send_error_json(400, str(exc))
             return
 
         if path == "/api/auth/config":
@@ -1017,6 +1147,8 @@ class CameraHTTPHandler(BaseHTTPRequestHandler):
         width = qs.get("width", [None])[0]
         height = qs.get("height", [None])[0]
         fps = qs.get("fps", [None])[0]
+        dbg_motion = qs.get("debug_motion", ["0"])[0] in ("1", "true", "yes")
+        dbg_ai = qs.get("debug_ai", ["0"])[0] in ("1", "true", "yes")
 
         accept_val = compute_ws_accept(ws_key)
         self.send_response(101, "Switching Protocols")
@@ -1060,6 +1192,8 @@ class CameraHTTPHandler(BaseHTTPRequestHandler):
             height=int(height) if height else None,
             fps=int(fps) if fps else None,
         )
+        if dbg_motion or dbg_ai:
+            sess.set_viewer_debug(viewer_id, dbg_motion, dbg_ai)
 
         def client_reader() -> None:
             try:
@@ -1076,39 +1210,50 @@ class CameraHTTPHandler(BaseHTTPRequestHandler):
                     elif opcode == 0x1:
                         try:
                             msg = json.loads(payload.decode("utf-8"))
-                            if isinstance(msg, dict) and msg.get("type") == "ping":
-                                ws_send(0x1, b'{"type":"pong"}')
+                            if isinstance(msg, dict):
+                                if msg.get("type") == "ping":
+                                    ws_send(0x1, b'{"type":"pong"}')
+                                elif msg.get("type") == "debug_opts":
+                                    sess.set_viewer_debug(
+                                        viewer_id,
+                                        debug_motion=bool(msg.get("motion")),
+                                        debug_ai=bool(msg.get("ai")),
+                                    )
+                                elif msg.get("type") == "visibility":
+                                    ch.set_paused_bg(bool(msg.get("hidden")))
                         except Exception:
                             pass
             except OSError:
                 pass
             finally:
-                ch.closed.set()
+                ch.close()
 
         reader = threading.Thread(target=client_reader, daemon=True)
         reader.start()
 
         try:
             last_keepalive = time.time()
+            last_seq = 0
             while not ch.closed.is_set():
-                for ev in ch.pop_events():
+                frame, events, last_seq = ch.wait_next(timeout=15.0, last_frame_seq=last_seq)
+                for ev in events:
                     if not ws_send(0x1, json.dumps(ev, ensure_ascii=False).encode("utf-8")):
-                        ch.closed.set()
+                        ch.close()
                         break
-
-                try:
-                    frame = ch.frames.get(timeout=0.5)
+                if ch.closed.is_set():
+                    break
+                if frame is not None:
                     if not ws_send(0x2, frame):
                         break
                     last_keepalive = time.time()
-                except queue.Empty:
+                elif not events:
                     now = time.time()
                     if now - last_keepalive >= 15.0:
                         if not ws_send(0x9, b"hb"):
                             break
                         last_keepalive = now
         finally:
-            ch.closed.set()
+            ch.close()
             sess.remove_viewer(viewer_id)
 
 

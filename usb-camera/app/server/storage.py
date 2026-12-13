@@ -6,6 +6,7 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import threading
 import time
 from dataclasses import dataclass
@@ -15,10 +16,10 @@ from typing import Any
 
 SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 VIDEO_META_RE = re.compile(
-    r"^(REC|MD|AI)_(\d{8})_(\d{6})_([A-Za-z0-9_-]+)(?:_\d+)?\.mp4$"
+    r"^(REC|MD|AI|SCH)_(\d{8})_(\d{6})_([A-Za-z0-9_-]+)(?:_\d+)?\.mp4$"
 )
 VIDEO_THUMB_RE = re.compile(
-    r"^(REC|MD|AI)_(\d{8})_(\d{6})_([A-Za-z0-9_-]+)(?:_\d+)?\.(?:jpg|jpeg)$",
+    r"^(REC|MD|AI|SCH)_(\d{8})_(\d{6})_([A-Za-z0-9_-]+)(?:_\d+)?\.(?:jpg|jpeg)$",
     re.IGNORECASE,
 )
 CAP_META_RE = re.compile(
@@ -106,9 +107,12 @@ def _split_colon_paths(raw: str) -> list[str]:
     return parts
 
 
-def _ensure_dir_writable(path: Path) -> bool:
+def _ensure_dir_writable(path: Path, probe_write: bool = False) -> bool:
     try:
-        path.mkdir(parents=True, exist_ok=True)
+        if not path.exists():
+            path.mkdir(parents=True, exist_ok=True)
+        if not probe_write:
+            return os.access(path, os.W_OK | os.X_OK)
         probe = path / ".write_probe"
         with open(probe, "w", encoding="utf-8") as fh:
             fh.write("ok")
@@ -122,7 +126,7 @@ def test_custom_path(path_str: str) -> dict[str, Any]:
     ok, err, p = validate_custom_path(path_str)
     if not ok or p is None:
         return {"ok": False, "path": path_str, "writable": False, "free_gb": 0.0, "message": err}
-    writable = _ensure_dir_writable(p)
+    writable = _ensure_dir_writable(p, probe_write=True)
     free_gb = 0.0
     try:
         usage = shutil.disk_usage(p if p.exists() else p.parent)
@@ -215,18 +219,21 @@ def normalize_schedule_days(raw: Any) -> list[int]:
     return sorted(days)
 
 
-def is_in_motion_schedule(settings: dict[str, Any], now_dt: datetime | None = None) -> bool:
-    """Check whether motion/background arming is currently active under schedule rules."""
-    if not bool(settings.get("motion_schedule_enabled", False)):
-        return True
-    days = normalize_schedule_days(settings.get("motion_schedule_days"))
+def is_in_time_window(
+    start_raw: Any,
+    end_raw: Any,
+    days_raw: Any,
+    now_dt: datetime | None = None,
+) -> bool:
+    """Evaluate weekday + HH:MM time window (supports same-day, equal 24h, and cross-midnight)."""
+    days = normalize_schedule_days(days_raw)
     if not days:
         return False
 
     from notifier import normalize_hhmm
 
-    start_s = normalize_hhmm(settings.get("motion_schedule_start"), "08:00")
-    end_s = normalize_hhmm(settings.get("motion_schedule_end"), "22:00")
+    start_s = normalize_hhmm(start_raw, "08:00")
+    end_s = normalize_hhmm(end_raw, "22:00")
     sm = int(start_s[:2]) * 60 + int(start_s[3:])
     em = int(end_s[:2]) * 60 + int(end_s[3:])
 
@@ -241,6 +248,172 @@ def is_in_motion_schedule(settings: dict[str, Any], now_dt: datetime | None = No
     # Cross-midnight window: evening portion on wd, early-morning portion belongs to previous weekday
     prev_wd = (wd - 1) % 7
     return ((wd in days) and (cm >= sm)) or ((prev_wd in days) and (cm < em))
+
+
+def is_in_motion_schedule(settings: dict[str, Any], now_dt: datetime | None = None) -> bool:
+    """Check whether motion/background arming is currently active under schedule rules."""
+    if not bool(settings.get("motion_schedule_enabled", False)):
+        return True
+    return is_in_time_window(
+        settings.get("motion_schedule_start"),
+        settings.get("motion_schedule_end"),
+        settings.get("motion_schedule_days"),
+        now_dt=now_dt,
+    )
+
+
+def is_in_record_schedule(settings: dict[str, Any], now_dt: datetime | None = None) -> bool:
+    """Check whether scheduled recording is currently within its active time window."""
+    if not bool(settings.get("record_schedule_enabled", False)):
+        return False
+    return is_in_time_window(
+        settings.get("record_schedule_start"),
+        settings.get("record_schedule_end"),
+        settings.get("record_schedule_days"),
+        now_dt=now_dt,
+    )
+
+
+def normalize_camera_aliases(raw: Any) -> dict[str, str]:
+    """Normalize custom camera alias mapping {stable_id_or_device: display_name}."""
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, str] = {}
+    for k, v in raw.items():
+        if len(out) >= 64:
+            break
+        key = str(k or "").strip()[:160]
+        val = str(v or "").strip()[:40]
+        if key and val:
+            out[key] = val
+    return out
+
+
+def resolve_camera_name(cam: dict[str, Any], settings: dict[str, Any]) -> str:
+    """Resolve display name using camera_aliases (id first, then device), falling back to hardware name."""
+    aliases = normalize_camera_aliases(settings.get("camera_aliases"))
+    cid = str(cam.get("id") or "").strip()
+    dev = str(cam.get("device") or "").strip()
+    if cid and cid in aliases:
+        return aliases[cid]
+    if dev and dev in aliases:
+        return aliases[dev]
+    return str(cam.get("raw_name") or cam.get("name") or dev or "USB 摄像头")
+
+
+PER_CAMERA_PROFILE_KEYS = {
+    "motion_enabled",
+    "motion_background_armed",
+    "motion_sensitivity",
+    "motion_cooldown_sec",
+    "motion_max_clip_sec",
+    "motion_light_suppression",
+    "motion_roi_mask",
+    "motion_roi_polygons",
+    "motion_roi_invert",
+    "motion_schedule_enabled",
+    "motion_schedule_start",
+    "motion_schedule_end",
+    "motion_schedule_days",
+    "record_schedule_enabled",
+    "record_schedule_mode",
+    "record_schedule_start",
+    "record_schedule_end",
+    "record_schedule_days",
+    "record_segment_sec",
+    "preferred_format",
+    "preferred_width",
+    "preferred_height",
+    "preferred_fps",
+}
+
+
+def normalize_camera_profiles(raw: Any) -> dict[str, dict[str, Any]]:
+    """Normalize per-camera profile overrides keyed by stable cam.id or device path."""
+    if not isinstance(raw, dict):
+        return {}
+    from notifier import normalize_hhmm
+
+    out: dict[str, dict[str, Any]] = {}
+    for k, prof in raw.items():
+        if len(out) >= 32:
+            break
+        key = str(k or "").strip()[:160]
+        if not key or not isinstance(prof, dict):
+            continue
+        cleaned: dict[str, Any] = {}
+        for pk, pv in prof.items():
+            if pk not in PER_CAMERA_PROFILE_KEYS:
+                continue
+            if pk in ("motion_enabled", "motion_background_armed", "motion_light_suppression", "motion_roi_invert", "motion_schedule_enabled", "record_schedule_enabled"):
+                cleaned[pk] = bool(pv)
+            elif pk == "motion_sensitivity":
+                try:
+                    cleaned[pk] = max(1, min(100, int(pv)))
+                except (TypeError, ValueError):
+                    pass
+            elif pk == "motion_cooldown_sec":
+                try:
+                    cleaned[pk] = max(3, min(120, int(pv)))
+                except (TypeError, ValueError):
+                    pass
+            elif pk == "motion_max_clip_sec":
+                try:
+                    cleaned[pk] = max(15, min(1800, int(pv)))
+                except (TypeError, ValueError):
+                    pass
+            elif pk == "motion_roi_mask":
+                cleaned[pk] = _normalize_roi_mask(pv)
+            elif pk == "motion_roi_polygons":
+                cleaned[pk] = _normalize_roi_polygons(pv)
+            elif pk in ("motion_schedule_start", "motion_schedule_end", "record_schedule_start", "record_schedule_end"):
+                cleaned[pk] = normalize_hhmm(pv, "08:00" if pk.endswith("start") else "22:00")
+            elif pk in ("motion_schedule_days", "record_schedule_days"):
+                cleaned[pk] = normalize_schedule_days(pv)
+            elif pk == "record_schedule_mode":
+                cleaned[pk] = pv if pv in ("continuous", "motion_only") else "motion_only"
+            elif pk == "record_segment_sec":
+                try:
+                    cleaned[pk] = max(60, min(3600, int(pv or 300)))
+                except (TypeError, ValueError):
+                    pass
+            elif pk == "preferred_format":
+                cleaned[pk] = str(pv or "").strip()[:24]
+            elif pk in ("preferred_width", "preferred_height", "preferred_fps"):
+                try:
+                    cleaned[pk] = max(1, int(pv))
+                except (TypeError, ValueError):
+                    pass
+        if cleaned:
+            out[key] = cleaned
+    return out
+
+
+def get_effective_camera_settings(
+    settings: dict[str, Any],
+    camera_id: str = "",
+    device: str = "",
+) -> dict[str, Any]:
+    """Return global settings overlaid with per-camera profile overrides when configured."""
+    merged = dict(settings)
+    profiles = settings.get("camera_profiles")
+    if not isinstance(profiles, dict):
+        return merged
+    cid = str(camera_id or "").strip()
+    dev = str(device or "").strip()
+    override = (profiles.get(cid) if cid else None) or (profiles.get(dev) if dev else None)
+    if isinstance(override, dict):
+        for k, v in override.items():
+            if k in PER_CAMERA_PROFILE_KEYS:
+                merged[k] = v
+    return merged
+
+
+def _dir_mtime_ns(path_str: str) -> int:
+    try:
+        return os.stat(path_str).st_mtime_ns
+    except OSError:
+        return -1
 
 
 class StorageManager:
@@ -271,7 +444,14 @@ class StorageManager:
 
         self.settings_file = self.etc_dir / "settings.json"
         self.index_file = self.data_var / "recordings.json"
+        self.db_file = self.data_var / "recordings.db"
         self._lock = threading.RLock()
+        self._conn = self._init_sqlite_db()
+        self._index_dirty = True
+        self._last_dir_sig: tuple[tuple[str, str, int], ...] = ()
+        self._last_reconcile_ts = 0.0
+        self._last_disk_free_ts = 0.0
+        self._cached_free_gb = 0.0
         self._settings = self._load_settings()
 
     def _default_settings(self) -> dict[str, Any]:
@@ -321,11 +501,24 @@ class StorageManager:
             "rtsp_enabled": False,
             "rtsp_port": 8554,
             "rtsp_api_port": 1984,
+            "rtsp_webrtc_port": 8555,
+            "rtsp_webrtc_candidates": "",
+            "rtsp_audio_enabled": False,
+            "rtsp_audio_device": "auto",
             "rtsp_download_url": "",
             "rtsp_path_prefix": "usbcam",
             "rtsp_auth_enabled": False,
             "rtsp_username": "admin",
             "rtsp_password": "",
+            # Camera Custom Aliases, Per-Camera Profiles & Scheduled Recording
+            "camera_aliases": {},
+            "camera_profiles": {},
+            "record_schedule_enabled": False,
+            "record_schedule_mode": "motion_only",  # motion_only | continuous
+            "record_schedule_start": "08:00",
+            "record_schedule_end": "22:00",
+            "record_schedule_days": [0, 1, 2, 3, 4, 5, 6],
+            "record_segment_sec": 300,
             # Camera preferences
             "preferred_device": "",
             "preferred_format": "",
@@ -337,6 +530,9 @@ class StorageManager:
             "notify_events": ["ai_person", "ai_pet", "motion"],
             "notify_cooldown_sec": 60,
             "notify_attach_image": True,
+            "notify_draw_boxes": True,
+            "notify_attach_video": True,
+            "notify_video_sec": 5,
             "notify_quiet_enabled": False,
             "notify_quiet_start": "23:00",
             "notify_quiet_end": "07:00",
@@ -371,6 +567,22 @@ class StorageManager:
         defaults["motion_schedule_start"] = normalize_hhmm(defaults.get("motion_schedule_start"), "08:00")
         defaults["motion_schedule_end"] = normalize_hhmm(defaults.get("motion_schedule_end"), "22:00")
         defaults["motion_schedule_days"] = normalize_schedule_days(defaults.get("motion_schedule_days"))
+        defaults["camera_aliases"] = normalize_camera_aliases(defaults.get("camera_aliases"))
+        defaults["camera_profiles"] = normalize_camera_profiles(defaults.get("camera_profiles"))
+        defaults["rtsp_webrtc_port"] = max(1024, min(65535, int(defaults.get("rtsp_webrtc_port", 8555) or 8555)))
+        defaults["rtsp_webrtc_candidates"] = str(defaults.get("rtsp_webrtc_candidates") or "").strip()[:400]
+        defaults["rtsp_audio_enabled"] = bool(defaults.get("rtsp_audio_enabled", False))
+        defaults["rtsp_audio_device"] = str(defaults.get("rtsp_audio_device") or "auto").strip()[:64] or "auto"
+        defaults["record_schedule_enabled"] = bool(defaults.get("record_schedule_enabled", False))
+        if defaults.get("record_schedule_mode") not in ("continuous", "motion_only"):
+            defaults["record_schedule_mode"] = "motion_only"
+        defaults["record_schedule_start"] = normalize_hhmm(defaults.get("record_schedule_start"), "08:00")
+        defaults["record_schedule_end"] = normalize_hhmm(defaults.get("record_schedule_end"), "22:00")
+        defaults["record_schedule_days"] = normalize_schedule_days(defaults.get("record_schedule_days"))
+        defaults["record_segment_sec"] = max(60, min(3600, int(defaults.get("record_segment_sec", 300) or 300)))
+        defaults["notify_draw_boxes"] = bool(defaults.get("notify_draw_boxes", True))
+        defaults["notify_attach_video"] = bool(defaults.get("notify_attach_video", True))
+        defaults["notify_video_sec"] = max(3, min(10, int(defaults.get("notify_video_sec", 5) or 5)))
         defaults["auth_enabled"] = bool(defaults.get("auth_enabled", False))
         defaults["auth_password_hash"] = str(defaults.get("auth_password_hash") or "")
         if "auth_session_minutes" in loaded_dict:
@@ -431,6 +643,9 @@ class StorageManager:
             self._settings["notify_events"] = normalize_notify_events(self._settings.get("notify_events"))
             self._settings["notify_cooldown_sec"] = max(10, min(3600, int(self._settings.get("notify_cooldown_sec", 60))))
             self._settings["notify_attach_image"] = bool(self._settings.get("notify_attach_image", True))
+            self._settings["notify_draw_boxes"] = bool(self._settings.get("notify_draw_boxes", True))
+            self._settings["notify_attach_video"] = bool(self._settings.get("notify_attach_video", True))
+            self._settings["notify_video_sec"] = max(3, min(10, int(self._settings.get("notify_video_sec", 5) or 5)))
             self._settings["notify_quiet_enabled"] = bool(self._settings.get("notify_quiet_enabled", False))
             self._settings["notify_quiet_start"] = normalize_hhmm(self._settings.get("notify_quiet_start"), "23:00")
             self._settings["notify_quiet_end"] = normalize_hhmm(self._settings.get("notify_quiet_end"), "07:00")
@@ -439,6 +654,30 @@ class StorageManager:
             self._settings["motion_schedule_start"] = normalize_hhmm(self._settings.get("motion_schedule_start"), "08:00")
             self._settings["motion_schedule_end"] = normalize_hhmm(self._settings.get("motion_schedule_end"), "22:00")
             self._settings["motion_schedule_days"] = normalize_schedule_days(self._settings.get("motion_schedule_days"))
+            self._settings["camera_aliases"] = normalize_camera_aliases(self._settings.get("camera_aliases"))
+            if isinstance(patch.get("camera_profile_patch"), dict):
+                cp_patch = patch["camera_profile_patch"]
+                cp_key = str(cp_patch.get("key") or "").strip()[:160]
+                cur_profiles = dict(self._settings.get("camera_profiles") or {})
+                if cp_key:
+                    if cp_patch.get("reset"):
+                        cur_profiles.pop(cp_key, None)
+                    elif isinstance(cp_patch.get("patch"), dict):
+                        merged_prof = {**(cur_profiles.get(cp_key) or {}), **cp_patch["patch"]}
+                        cur_profiles[cp_key] = merged_prof
+                self._settings["camera_profiles"] = cur_profiles
+            self._settings["camera_profiles"] = normalize_camera_profiles(self._settings.get("camera_profiles"))
+            self._settings["rtsp_webrtc_port"] = max(1024, min(65535, int(self._settings.get("rtsp_webrtc_port", 8555) or 8555)))
+            self._settings["rtsp_webrtc_candidates"] = str(self._settings.get("rtsp_webrtc_candidates") or "").strip()[:400]
+            self._settings["rtsp_audio_enabled"] = bool(self._settings.get("rtsp_audio_enabled", False))
+            self._settings["rtsp_audio_device"] = str(self._settings.get("rtsp_audio_device") or "auto").strip()[:64] or "auto"
+            self._settings["record_schedule_enabled"] = bool(self._settings.get("record_schedule_enabled", False))
+            if self._settings.get("record_schedule_mode") not in ("continuous", "motion_only"):
+                self._settings["record_schedule_mode"] = "motion_only"
+            self._settings["record_schedule_start"] = normalize_hhmm(self._settings.get("record_schedule_start"), "08:00")
+            self._settings["record_schedule_end"] = normalize_hhmm(self._settings.get("record_schedule_end"), "22:00")
+            self._settings["record_schedule_days"] = normalize_schedule_days(self._settings.get("record_schedule_days"))
+            self._settings["record_segment_sec"] = max(60, min(3600, int(self._settings.get("record_segment_sec", 300) or 300)))
             self._settings["auth_enabled"] = bool(self._settings.get("auth_enabled", False))
             self._settings["auth_password_hash"] = str(self._settings.get("auth_password_hash") or "")
             if allow_auth_keys:
@@ -454,6 +693,9 @@ class StorageManager:
             self._settings["notify_feishu_enabled"] = bool(self._settings.get("notify_feishu_enabled", False))
             self._settings["notify_feishu_webhook"] = str(self._settings.get("notify_feishu_webhook") or "").strip()
             self._settings["notify_feishu_secret"] = str(self._settings.get("notify_feishu_secret") or "").strip()
+
+            if any(k in patch for k in ("record_dir_id", "custom_record_path", "capture_dir_id", "custom_capture_path", "same_storage_dir")):
+                self._index_dirty = True
 
             tmp = self.settings_file.with_suffix(".tmp")
             with open(tmp, "w", encoding="utf-8") as fh:
@@ -702,7 +944,130 @@ class StorageManager:
             "has_thumb": True,
         }
 
-    # ---- Recordings Index & Unified Timeline ----
+    # ---- Recordings Index (SQLite), Directory-mtime Cache & Unified Timeline ----
+
+    def _init_sqlite_db(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(str(self.db_file), check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS recordings (
+                dir_id TEXT NOT NULL,
+                filename TEXT NOT NULL,
+                id TEXT NOT NULL,
+                kind TEXT NOT NULL DEFAULT 'video',
+                dir_label TEXT DEFAULT '',
+                device TEXT DEFAULT '',
+                camera_name TEXT DEFAULT '',
+                trigger TEXT DEFAULT 'manual',
+                ai_tags TEXT DEFAULT '[]',
+                ai_confidence REAL DEFAULT 0.0,
+                tags TEXT DEFAULT '[]',
+                encoder TEXT DEFAULT 'libx264',
+                date TEXT DEFAULT '',
+                start_ts REAL DEFAULT 0.0,
+                end_ts REAL DEFAULT 0.0,
+                duration REAL DEFAULT 0.0,
+                size_bytes INTEGER DEFAULT 0,
+                has_thumb INTEGER DEFAULT 0,
+                PRIMARY KEY (dir_id, filename)
+            )
+            """
+        )
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_recordings_date_ts ON recordings(date, start_ts DESC)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_recordings_start_ts ON recordings(start_ts DESC)")
+        conn.commit()
+        cur = conn.execute("SELECT COUNT(*) FROM recordings")
+        cnt = int(cur.fetchone()[0])
+        if cnt == 0 and self.index_file.exists():
+            legacy = self._load_index_raw()
+            if legacy:
+                self._upsert_sqlite_rows(conn, legacy)
+                conn.commit()
+        return conn
+
+    def close(self) -> None:
+        with self._lock:
+            if getattr(self, "_conn", None) is not None:
+                try:
+                    self._conn.close()
+                except Exception:
+                    pass
+                self._conn = None  # type: ignore[assignment]
+
+    def _row_to_item(self, row: sqlite3.Row) -> dict[str, Any]:
+        try:
+            ai_tags = json.loads(row["ai_tags"] or "[]")
+        except Exception:
+            ai_tags = []
+        try:
+            tags = json.loads(row["tags"] or "[]")
+        except Exception:
+            tags = []
+        item = {
+            "id": row["id"],
+            "kind": row["kind"] or "video",
+            "dir_id": row["dir_id"],
+            "dir_label": row["dir_label"] or "",
+            "filename": row["filename"],
+            "device": row["device"] or "",
+            "camera_name": row["camera_name"] or "",
+            "trigger": row["trigger"] or "manual",
+            "ai_tags": ai_tags if isinstance(ai_tags, list) else [],
+            "ai_confidence": float(row["ai_confidence"] or 0.0),
+            "encoder": row["encoder"] or "libx264",
+            "date": row["date"] or "",
+            "start_ts": float(row["start_ts"] or 0.0),
+            "end_ts": float(row["end_ts"] or 0.0),
+            "duration": float(row["duration"] or 0.0),
+            "size_bytes": int(row["size_bytes"] or 0),
+            "has_thumb": bool(row["has_thumb"]),
+        }
+        item["tags"] = tags if isinstance(tags, list) and tags else self._compute_item_tags(item)
+        return item
+
+    def _upsert_sqlite_rows(self, conn: sqlite3.Connection, items: list[dict[str, Any]]) -> None:
+        params = []
+        for it in items:
+            d_id = str(it.get("dir_id") or "")
+            fname = str(it.get("filename") or "")
+            if not d_id or not fname:
+                continue
+            tags = it.get("tags") or self._compute_item_tags(it)
+            params.append(
+                (
+                    d_id,
+                    fname,
+                    str(it.get("id") or f"{d_id}:{fname}"),
+                    str(it.get("kind") or "video"),
+                    str(it.get("dir_label") or ""),
+                    str(it.get("device") or ""),
+                    str(it.get("camera_name") or ""),
+                    str(it.get("trigger") or "manual"),
+                    json.dumps(list(it.get("ai_tags") or []), ensure_ascii=False),
+                    float(it.get("ai_confidence") or 0.0),
+                    json.dumps(list(tags), ensure_ascii=False),
+                    str(it.get("encoder") or "libx264"),
+                    str(it.get("date") or ""),
+                    float(it.get("start_ts") or 0.0),
+                    float(it.get("end_ts") or 0.0),
+                    float(it.get("duration") or 0.0),
+                    int(it.get("size_bytes") or 0),
+                    1 if it.get("has_thumb") else 0,
+                )
+            )
+        if params:
+            conn.executemany(
+                """
+                INSERT OR REPLACE INTO recordings (
+                    dir_id, filename, id, kind, dir_label, device, camera_name, trigger,
+                    ai_tags, ai_confidence, tags, encoder, date, start_ts, end_ts, duration, size_bytes, has_thumb
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                params,
+            )
 
     def _load_index_raw(self) -> list[dict[str, Any]]:
         if not self.index_file.exists():
@@ -716,38 +1081,47 @@ class StorageManager:
             pass
         return []
 
-    def _save_index_raw(self, items: list[dict[str, Any]]) -> None:
-        tmp = self.index_file.with_suffix(".tmp")
-        with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump(items, fh, ensure_ascii=False, indent=2)
-        os.replace(tmp, self.index_file)
+    def _query_sqlite_all_locked(self) -> list[dict[str, Any]]:
+        rows = self._conn.execute("SELECT * FROM recordings ORDER BY start_ts DESC").fetchall()
+        return [self._row_to_item(r) for r in rows]
 
     def resolve_record_thumb(self, dir_id: str, video_filename: str) -> Path | None:
         if not is_safe_filename(video_filename):
             return None
         loc = self.resolve_location_by_id("records", dir_id)
         stem = Path(video_filename).stem
-        # Prefer hidden .thumbs/ dir (V2)
         hidden_thumb = Path(loc.path) / ".thumbs" / f"{stem}.jpg"
         if hidden_thumb.exists() and hidden_thumb.is_file():
             return hidden_thumb
-        # Fallback to legacy V1 sibling .jpg
         legacy_thumb = resolve_safe_child(loc.path, f"{stem}.jpg")
         if legacy_thumb and legacy_thumb.exists() and legacy_thumb.is_file():
             return legacy_thumb
         return None
 
+    def resolve_capture_thumb(self, dir_id: str, capture_filename: str, ffmpeg_bin: str = "/usr/bin/ffmpeg") -> Path | None:
+        if not is_safe_filename(capture_filename):
+            return None
+        loc = self.resolve_location_by_id("captures", dir_id)
+        orig = resolve_safe_child(loc.path, capture_filename)
+        if not orig or not orig.exists() or not orig.is_file():
+            return None
+        thumbs_dir = Path(loc.path) / ".thumbs"
+        thumb = thumbs_dir / f"cap_{orig.stem}.jpg"
+        if thumb.exists() and thumb.is_file() and thumb.stat().st_size > 0:
+            return thumb
+        if orig.stat().st_size <= 64 * 1024:
+            return orig
+        if scale_jpeg_file(ffmpeg_bin, orig, thumb, max_width=400):
+            return thumb
+        return orig
+
     def add_recording_entry(self, entry: dict[str, Any]) -> None:
         with self._lock:
-            items = self._load_index_raw()
-            items = [
-                it
-                for it in items
-                if not (it.get("dir_id") == entry.get("dir_id") and it.get("filename") == entry.get("filename"))
-            ]
-            items.append(entry)
-            items.sort(key=lambda x: float(x.get("start_ts", 0)), reverse=True)
-            self._save_index_raw(items[:3000])
+            item = dict(entry)
+            item["tags"] = self._compute_item_tags(item)
+            self._upsert_sqlite_rows(self._conn, [item])
+            self._conn.commit()
+            self._index_dirty = True
 
     def delete_recording_entry(self, dir_id: str, filename: str) -> bool:
         loc = self.resolve_location_by_id("records", dir_id)
@@ -758,17 +1132,13 @@ class StorageManager:
         if target.exists() and target.is_file():
             target.unlink()
             deleted = True
-        # Clean both V2 .thumbs/ and V1 sibling thumb
         hidden_thumb = Path(loc.path) / ".thumbs" / f"{target.stem}.jpg"
         hidden_thumb.unlink(missing_ok=True)
         target.with_suffix(".jpg").unlink(missing_ok=True)
         with self._lock:
-            items = self._load_index_raw()
-            new_items = [
-                it for it in items if not (it.get("dir_id") == loc.id and it.get("filename") == filename)
-            ]
-            if len(new_items) != len(items):
-                self._save_index_raw(new_items)
+            self._conn.execute("DELETE FROM recordings WHERE dir_id = ? AND filename = ?", (loc.id, filename))
+            self._conn.commit()
+            self._index_dirty = True
         return deleted
 
     def delete_capture_file(self, dir_id: str, filename: str) -> bool:
@@ -777,12 +1147,14 @@ class StorageManager:
         if not target or not target.exists() or not target.is_file():
             return False
         target.unlink()
+        thumb = Path(loc.path) / ".thumbs" / f"cap_{target.stem}.jpg"
+        thumb.unlink(missing_ok=True)
         return True
 
     def _compute_item_tags(self, item: dict[str, Any]) -> list[str]:
         tags: list[str] = []
         trig = str(item.get("trigger") or "manual")
-        if trig in ("manual", "motion", "snapshot"):
+        if trig in ("manual", "motion", "snapshot", "schedule"):
             tags.append(trig)
         elif trig == "ai":
             tags.append("motion")
@@ -792,63 +1164,124 @@ class StorageManager:
                 tags.append(mapped)
         return tags
 
-    def _reconcile_videos_locked(self) -> list[dict[str, Any]]:
+    def _prune_orphan_thumbs_in_dir(self, base_dir: Path, valid_video_stems: set[str], valid_cap_stems: set[str], now: float) -> None:
+        thumbs_dir = base_dir / ".thumbs"
+        if not thumbs_dir.exists() or not thumbs_dir.is_dir():
+            return
+        try:
+            for th in thumbs_dir.iterdir():
+                if not th.is_file() or th.suffix.lower() not in (".jpg", ".jpeg"):
+                    continue
+                stem = th.stem
+                if stem.startswith("cap_"):
+                    orig_stem = stem[4:]
+                    if orig_stem not in valid_cap_stems:
+                        th.unlink(missing_ok=True)
+                elif stem not in valid_video_stems:
+                    try:
+                        if (now - th.stat().st_mtime) > 15.0:
+                            th.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+
+    def _reconcile_videos_locked(self, force: bool = False) -> list[dict[str, Any]]:
         locs = self.list_storage_locations()["records"]
+        dir_sig = tuple((loc.id, loc.path, _dir_mtime_ns(loc.path)) for loc in locs)
+        now_mono = time.monotonic()
+        if (
+            not force
+            and not self._index_dirty
+            and self._last_dir_sig == dir_sig
+            and (now_mono - self._last_reconcile_ts) < 300.0
+        ):
+            return self._query_sqlite_all_locked()
+
         loc_map = {loc.id: loc for loc in locs}
-        existing = self._load_index_raw()
+        existing = self._query_sqlite_all_locked()
         by_key: dict[tuple[str, str], dict[str, Any]] = {}
         seen_real: set[str] = set()
+        now_wall = time.time()
+        changed = False
 
         for item in existing:
             d_id = str(item.get("dir_id") or "")
             fname = str(item.get("filename") or "")
             loc = loc_map.get(d_id)
             if not loc:
+                changed = True
                 continue
             target = resolve_safe_child(loc.path, fname)
             if target and target.exists() and target.is_file() and target.stat().st_size > 0:
                 real = str(target.resolve())
                 if real in seen_real:
+                    changed = True
                     continue
                 seen_real.add(real)
+                sz = target.stat().st_size
+                has_thumb = self.resolve_record_thumb(d_id, fname) is not None
+                tags = self._compute_item_tags(item)
+                if item.get("size_bytes") != sz or item.get("has_thumb") != has_thumb or item.get("tags") != tags:
+                    changed = True
                 item["kind"] = "video"
-                item["size_bytes"] = target.stat().st_size
-                item["has_thumb"] = self.resolve_record_thumb(d_id, fname) is not None
-                item["tags"] = self._compute_item_tags(item)
+                item["size_bytes"] = sz
+                item["has_thumb"] = has_thumb
+                item["tags"] = tags
                 by_key[(d_id, fname)] = item
+            else:
+                changed = True
 
         for loc in locs:
             d = Path(loc.path)
             if not d.exists():
                 continue
+            valid_video_stems: set[str] = set()
+            valid_cap_stems: set[str] = set()
             try:
-                for entry in d.iterdir():
-                    if not entry.is_file() or entry.suffix.lower() != ".mp4":
-                        continue
-                    real = str(entry.resolve())
-                    if real in seen_real:
-                        continue
-                    st = entry.stat()
-                    if st.st_size <= 0:
-                        continue
-                    key = (loc.id, entry.name)
-                    if key in by_key:
-                        continue
-                    seen_real.add(real)
-                    by_key[key] = self._infer_recording_meta(loc, entry, st)
+                entries = list(d.iterdir())
             except OSError:
                 continue
+            for entry in entries:
+                if not entry.is_file():
+                    continue
+                suf = entry.suffix.lower()
+                if suf in (".jpg", ".jpeg", ".png") and CAP_META_RE.match(entry.name):
+                    valid_cap_stems.add(entry.stem)
+                    continue
+                if suf != ".mp4":
+                    continue
+                valid_video_stems.add(entry.stem)
+                real = str(entry.resolve())
+                if real in seen_real:
+                    continue
+                st = entry.stat()
+                if st.st_size <= 0:
+                    continue
+                key = (loc.id, entry.name)
+                if key in by_key:
+                    continue
+                seen_real.add(real)
+                by_key[key] = self._infer_recording_meta(loc, entry, st)
+                changed = True
+            self._prune_orphan_thumbs_in_dir(d, valid_video_stems, valid_cap_stems, now_wall)
 
         all_items = list(by_key.values())
         all_items.sort(key=lambda x: float(x.get("start_ts", 0)), reverse=True)
-        self._save_index_raw(all_items[:3000])
+        if changed or not existing:
+            self._conn.execute("DELETE FROM recordings")
+            self._upsert_sqlite_rows(self._conn, all_items)
+            self._conn.commit()
+        self._index_dirty = False
+        self._last_dir_sig = dir_sig
+        self._last_reconcile_ts = now_mono
         return all_items
 
     def reconcile_and_list_recordings(
-        self, date_str: str | None = None, device: str | None = None
+        self, date_str: str | None = None, device: str | None = None, force: bool = False
     ) -> dict[str, Any]:
         with self._lock:
-            all_items = self._reconcile_videos_locked()
+            all_items = self._reconcile_videos_locked(force=force)
 
         dates = sorted({str(it.get("date")) for it in all_items if it.get("date")}, reverse=True)
         filtered = all_items
@@ -864,17 +1297,18 @@ class StorageManager:
         date_str: str | None = None,
         device: str | None = None,
         tags: list[str] | None = None,
+        limit: int = 0,
+        offset: int = 0,
     ) -> dict[str, Any]:
-        """Unified timeline combining video recordings (manual/motion/AI) and snapshots with tag counts."""
+        """Unified timeline combining video recordings and snapshots with optional pagination."""
         with self._lock:
-            videos = self._reconcile_videos_locked()
+            videos = self._reconcile_videos_locked(force=False)
         captures = self.list_captures()
         all_items = videos + captures
         all_items.sort(key=lambda x: float(x.get("start_ts", 0)), reverse=True)
 
         dates = sorted({str(it.get("date")) for it in all_items if it.get("date")}, reverse=True)
 
-        # Base filter by date & device before counting tags
         scoped = all_items
         if date_str:
             scoped = [it for it in scoped if it.get("date") == date_str]
@@ -886,12 +1320,13 @@ class StorageManager:
             "snapshot": 0,
             "manual": 0,
             "motion": 0,
+            "schedule": 0,
             "ai_person": 0,
             "ai_pet": 0,
         }
         for it in scoped:
             item_tags = it.get("tags") or []
-            for key in ("snapshot", "manual", "motion", "ai_person", "ai_pet"):
+            for key in ("snapshot", "manual", "motion", "schedule", "ai_person", "ai_pet"):
                 if key in item_tags:
                     counts[key] += 1
 
@@ -901,24 +1336,56 @@ class StorageManager:
         else:
             filtered = scoped
 
+        total_filtered = len(filtered)
+        safe_off = max(0, int(offset or 0))
+        safe_lim = max(0, int(limit or 0))
+        if safe_lim > 0:
+            page_items = filtered[safe_off : safe_off + safe_lim]
+            has_more = (safe_off + safe_lim) < total_filtered
+        else:
+            page_items = filtered
+            has_more = False
+
+        ruler_items = [
+            {
+                "id": it.get("id"),
+                "kind": it.get("kind"),
+                "trigger": it.get("trigger"),
+                "tags": it.get("tags") or [],
+                "start_ts": it.get("start_ts"),
+                "end_ts": it.get("end_ts"),
+                "duration": it.get("duration"),
+                "filename": it.get("filename"),
+                "date": it.get("date"),
+            }
+            for it in filtered
+        ]
+
         return {
             "dates": dates,
             "counts": counts,
-            "items": filtered,
-            "total": len(filtered),
+            "items": page_items,
+            "ruler_items": ruler_items,
+            "total": total_filtered,
+            "offset": safe_off,
+            "limit": safe_lim,
+            "has_more": has_more,
         }
 
     def get_quota_stats(self) -> dict[str, Any]:
         with self._lock:
-            videos = self._reconcile_videos_locked()
+            videos = self._reconcile_videos_locked(force=False)
+            now_mono = time.monotonic()
+            if self._index_dirty or (now_mono - self._last_disk_free_ts) >= 30.0:
+                active_rec = self.get_active_record_dir()
+                try:
+                    usage = shutil.disk_usage(active_rec.path)
+                    self._cached_free_gb = round(usage.free / (1024**3), 2)
+                except OSError:
+                    pass
+                self._last_disk_free_ts = now_mono
+            free_gb = self._cached_free_gb
         total_bytes = sum(int(it.get("size_bytes", 0)) for it in videos)
-        active_rec = self.get_active_record_dir()
-        free_gb = 0.0
-        try:
-            usage = shutil.disk_usage(active_rec.path)
-            free_gb = round(usage.free / (1024**3), 2)
-        except OSError:
-            pass
         return {
             "clip_count": len(videos),
             "total_bytes": total_bytes,
@@ -937,7 +1404,7 @@ class StorageManager:
         now = time.time()
 
         with self._lock:
-            videos = self._reconcile_videos_locked()
+            videos = self._reconcile_videos_locked(force=True)
 
         # Process oldest first
         oldest_first = sorted(videos, key=lambda x: float(x.get("start_ts", 0)))
@@ -972,6 +1439,8 @@ class StorageManager:
                 trigger = "motion"
             elif prefix == "AI":
                 trigger = "ai"
+            elif prefix == "SCH":
+                trigger = "schedule"
             else:
                 trigger = "manual"
             dev_path = f"/dev/{dev_tag}" if dev_tag.startswith("video") else dev_tag
@@ -979,7 +1448,8 @@ class StorageManager:
             end_ts = float(st.st_mtime)
             start_ts = max(0.0, end_ts - 10.0)
             dt = datetime.fromtimestamp(start_ts)
-            trigger = "manual"
+            lower_name = entry.name.lower()
+            trigger = "schedule" if lower_name.startswith(("schedule_", "sched_")) else "manual"
             dev_path = ""
 
         item = {
@@ -1002,3 +1472,148 @@ class StorageManager:
         }
         item["tags"] = self._compute_item_tags(item)
         return item
+
+
+def scale_jpeg_file(ffmpeg_bin: str, src_path: Path, dst_path: Path, max_width: int = 400) -> bool:
+    """Create a scaled JPEG thumbnail atomically via ffmpeg; returns True on success."""
+    if not ffmpeg_bin or not src_path.exists():
+        return False
+    import subprocess
+
+    dst_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_dst = dst_path.with_suffix(".tmp.jpg")
+    cmd = [
+        ffmpeg_bin,
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-i",
+        str(src_path),
+        "-vf",
+        f"scale='min({int(max_width)},iw)':-2",
+        "-q:v",
+        "5",
+        "-frames:v",
+        "1",
+        str(tmp_dst),
+    ]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, timeout=5)
+        if proc.returncode == 0 and tmp_dst.exists() and tmp_dst.stat().st_size > 0:
+            os.replace(tmp_dst, dst_path)
+            return True
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    finally:
+        tmp_dst.unlink(missing_ok=True)
+    return False
+
+
+def scale_jpeg_bytes(ffmpeg_bin: str, jpeg_bytes: bytes, dst_path: Path, max_width: int = 480) -> bool:
+    """Create a scaled JPEG thumbnail from in-memory JPEG bytes via ffmpeg."""
+    if not ffmpeg_bin or not jpeg_bytes:
+        return False
+    import subprocess
+
+    dst_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_dst = dst_path.with_suffix(".tmp.jpg")
+    cmd = [
+        ffmpeg_bin,
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-f",
+        "image2pipe",
+        "-vcodec",
+        "mjpeg",
+        "-i",
+        "pipe:0",
+        "-vf",
+        f"scale='min({int(max_width)},iw)':-2",
+        "-q:v",
+        "5",
+        "-frames:v",
+        "1",
+        str(tmp_dst),
+    ]
+    try:
+        proc = subprocess.run(cmd, input=jpeg_bytes, capture_output=True, timeout=4)
+        if proc.returncode == 0 and tmp_dst.exists() and tmp_dst.stat().st_size > 0:
+            os.replace(tmp_dst, dst_path)
+            return True
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    finally:
+        tmp_dst.unlink(missing_ok=True)
+    return False
+
+
+def validate_remote_http_url(url: str) -> str:
+    """Validate public HTTP(S) URL and reject private, loopback, link-local, or reserved hosts (SSRF guard)."""
+    import ipaddress
+    import socket
+    import urllib.parse
+
+    clean = (url or "").strip()
+    if not clean:
+        raise ValueError("下载地址不能为空")
+    parsed = urllib.parse.urlsplit(clean)
+    if parsed.scheme.lower() not in ("http", "https"):
+        raise ValueError("下载地址必须以 http:// 或 https:// 开头")
+    host = (parsed.hostname or "").strip()
+    if not host:
+        raise ValueError("下载地址缺少主机名")
+    lower_host = host.lower()
+    if lower_host in ("localhost", "localhost.localdomain") or lower_host.endswith(".local"):
+        raise ValueError("出于安全限制，不允许访问本机或局域网主机")
+
+    def _check_ip(ip_text: str) -> None:
+        ip_obj = ipaddress.ip_address(ip_text)
+        if (
+            ip_obj.is_private
+            or ip_obj.is_loopback
+            or ip_obj.is_link_local
+            or ip_obj.is_multicast
+            or ip_obj.is_reserved
+            or ip_obj.is_unspecified
+        ):
+            raise ValueError(f"出于安全限制，禁止下载内网或保留地址 ({ip_text})")
+
+    try:
+        _check_ip(host)
+        return clean
+    except ValueError as exc:
+        if "禁止下载内网" in str(exc):
+            raise
+
+    try:
+        infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme.lower() == "https" else 80), type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise ValueError(f"无法解析主机名 {host}: {exc}") from exc
+    if not infos:
+        raise ValueError(f"无法解析主机名: {host}")
+    for info in infos:
+        sockaddr = info[4]
+        if sockaddr and isinstance(sockaddr, tuple):
+            _check_ip(str(sockaddr[0]).split("%", 1)[0])
+    return clean
+
+
+def safe_open_remote_url(url: str, timeout: float = 120.0):
+    """Open public HTTP(S) URL while re-validating every HTTP redirect hop against SSRF rules."""
+    import urllib.request
+
+    safe_url = validate_remote_http_url(url)
+
+    class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            next_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+            if next_req is not None:
+                validate_remote_http_url(next_req.full_url)
+            return next_req
+
+    opener = urllib.request.build_opener(_SafeRedirectHandler())
+    req = urllib.request.Request(safe_url, headers={"User-Agent": "Mozilla/5.0"})
+    return opener.open(req, timeout=timeout)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 import os
 import queue
 import select
@@ -13,7 +14,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from gpu_manager import build_hw_env
-from storage import StorageLocation, StorageManager
+from storage import StorageLocation, StorageManager, scale_jpeg_bytes
 
 
 def _point_in_polygon(x: float, y: float, poly: list[list[float]]) -> bool:
@@ -55,6 +56,7 @@ class MotionDetector:
         self._roi_polygons: list[list[list[float]]] = []
         self._roi_invert: bool = bool(roi_invert)
         self._active_indices: list[int] = list(range(self.FRAME_BYTES))
+        self._active_pairs: list[tuple[int, int]] = []
         self.set_roi_mask(roi_mask)
         if roi_polygons is not None:
             self.set_roi_polygons(roi_polygons, invert=roi_invert)
@@ -92,6 +94,13 @@ class MotionDetector:
         self._roi_invert = bool(invert)
         self._rebuild_active_indices()
 
+    def _rebuild_active_pairs(self) -> None:
+        w = self.FRAME_WIDTH
+        self._active_pairs = [
+            (idx, ((idx // w) >> 2) * 16 + ((idx % w) >> 2))
+            for idx in self._active_indices
+        ]
+
     def _rebuild_active_indices(self) -> None:
         if self._roi_polygons:
             indices: list[int] = []
@@ -105,10 +114,12 @@ class MotionDetector:
                     if keep:
                         indices.append(row_offset + x)
             self._active_indices = indices or list(range(self.FRAME_BYTES))
+            self._rebuild_active_pairs()
             return
 
         if all(self._roi_mask):
             self._active_indices = list(range(self.FRAME_BYTES))
+            self._rebuild_active_pairs()
             return
         indices = []
         cell_w = self.FRAME_WIDTH // self.ROI_COLS
@@ -121,6 +132,35 @@ class MotionDetector:
                 if self._roi_mask[cy * self.ROI_COLS + cx]:
                     indices.append(row_offset + x)
         self._active_indices = indices or list(range(self.FRAME_BYTES))
+        self._rebuild_active_pairs()
+
+    def has_roi(self) -> bool:
+        return bool(self._roi_polygons) or (not all(self._roi_mask))
+
+    def point_in_roi(self, nx: float, ny: float) -> bool:
+        x = max(0.0, min(1.0, float(nx)))
+        y = max(0.0, min(1.0, float(ny)))
+        if self._roi_polygons:
+            inside_any = any(_point_in_polygon(x, y, p) for p in self._roi_polygons)
+            return (not inside_any) if self._roi_invert else inside_any
+        if not all(self._roi_mask):
+            cx = min(self.ROI_COLS - 1, max(0, int(x * self.ROI_COLS)))
+            cy = min(self.ROI_ROWS - 1, max(0, int(y * self.ROI_ROWS)))
+            return bool(self._roi_mask[cy * self.ROI_COLS + cx])
+        return True
+
+    def bbox_in_roi(self, bbox: list[float] | tuple[float, ...] | None) -> bool:
+        if not self.has_roi():
+            return True
+        if not isinstance(bbox, (list, tuple)) or len(bbox) < 4:
+            return False
+        try:
+            x1, y1, x2, y2 = float(bbox[0]), float(bbox[1]), float(bbox[2]), float(bbox[3])
+        except (TypeError, ValueError):
+            return False
+        cx = (x1 + x2) * 0.5
+        cy = (y1 + y2) * 0.5
+        return self.point_in_roi(cx, cy) or self.point_in_roi(cx, y2)
 
     def reset(self) -> None:
         self._prev_frame = None
@@ -128,44 +168,73 @@ class MotionDetector:
         self._last_changed_ratio = 0.0
 
     def process_frame(self, gray_frame: bytes, now: float | None = None) -> dict[str, Any]:
+        pixel_thresh = max(10, int(46 - (self.sensitivity * 0.34)))
+        ratio_thresh = max(0.006, 0.105 - (self.sensitivity * 0.00097))
+        ratio_thresh_pct = round(ratio_thresh * 100.0, 2)
+        roi_active_pct = round((len(self._active_indices) / self.FRAME_BYTES) * 100.0, 1)
+
         if len(gray_frame) != self.FRAME_BYTES:
-            return {"triggered": False, "score": 0.0, "changed_ratio": 0.0, "light_jump": False}
+            return {
+                "triggered": False,
+                "score": 0.0,
+                "changed_ratio": 0.0,
+                "light_jump": False,
+                "global_shift": 0.0,
+                "boxes": [],
+                "ratio_thresh": ratio_thresh_pct,
+                "pixel_thresh": pixel_thresh,
+                "roi_active_pct": roi_active_pct,
+            }
 
         now_ts = now if now is not None else time.time()
         if self._prev_frame is None:
             self._prev_frame = gray_frame
-            return {"triggered": False, "score": 0.0, "changed_ratio": 0.0, "light_jump": False}
-
-        pixel_thresh = max(10, int(46 - (self.sensitivity * 0.34)))
-        ratio_thresh = max(0.006, 0.105 - (self.sensitivity * 0.00097))
+            return {
+                "triggered": False,
+                "score": 0.0,
+                "changed_ratio": 0.0,
+                "light_jump": False,
+                "global_shift": 0.0,
+                "boxes": [],
+                "ratio_thresh": ratio_thresh_pct,
+                "pixel_thresh": pixel_thresh,
+                "roi_active_pct": roi_active_pct,
+            }
 
         prev = self._prev_frame
-        indices = self._active_indices
+        pairs = self._active_pairs
         changed = 0
         pos_changes = 0
         neg_changes = 0
         total_diff = 0
+        signed_sum = 0
+        grid_cols = 16
+        grid_rows = 12
+        cell_counts = [0] * (grid_cols * grid_rows)
 
-        for idx in indices:
+        for idx, cell_i in pairs:
             a = prev[idx]
             b = gray_frame[idx]
-            if b >= a:
-                d = b - a
+            signed = b - a
+            signed_sum += signed
+            if signed >= 0:
+                d = signed
                 if d >= pixel_thresh:
                     changed += 1
                     pos_changes += 1
+                    cell_counts[cell_i] += 1
             else:
-                d = a - b
+                d = -signed
                 if d >= pixel_thresh:
                     changed += 1
                     neg_changes += 1
+                    cell_counts[cell_i] += 1
             total_diff += d
 
         self._prev_frame = gray_frame
-        active_count = max(1, len(indices))
+        active_count = max(1, len(pairs))
         changed_ratio = changed / active_count
         mean_diff = total_diff / active_count
-        score = min(100.0, round((changed_ratio / max(0.001, ratio_thresh)) * 50.0, 1))
 
         # Detect sudden uniform lighting jumps (e.g. room lights switched on/off)
         light_jump = False
@@ -174,7 +243,92 @@ class MotionDetector:
             if dominant >= 0.85:
                 light_jump = True
 
+        # Compensate moderate global AE/AWB brightness drift within ROI via O(N) median shift
+        global_shift = 0.0
+        if self.light_suppression and (not light_jump) and changed > 0 and abs(signed_sum / active_count) >= 2.0:
+            hist = [0] * 511
+            for idx, _cell_i in pairs:
+                hist[gray_frame[idx] - prev[idx] + 255] += 1
+            half_rank = (active_count - 1) // 2 + 1
+            acc = 0
+            median_shift = 0
+            for bkt, cnt in enumerate(hist):
+                acc += cnt
+                if acc >= half_rank:
+                    median_shift = bkt - 255
+                    break
+            if abs(median_shift) >= 3:
+                global_shift = float(median_shift)
+                changed = 0
+                pos_changes = 0
+                neg_changes = 0
+                total_diff = 0
+                cell_counts = [0] * (grid_cols * grid_rows)
+                for idx, cell_i in pairs:
+                    signed_adj = (gray_frame[idx] - prev[idx]) - median_shift
+                    if signed_adj >= 0:
+                        d = signed_adj
+                        if d >= pixel_thresh:
+                            changed += 1
+                            pos_changes += 1
+                            cell_counts[cell_i] += 1
+                    else:
+                        d = -signed_adj
+                        if d >= pixel_thresh:
+                            changed += 1
+                            neg_changes += 1
+                            cell_counts[cell_i] += 1
+                    total_diff += d
+                changed_ratio = changed / active_count
+                mean_diff = total_diff / active_count
+
+        score = min(100.0, round((changed_ratio / max(0.001, ratio_thresh)) * 50.0, 1))
         triggered = (not light_jump) and changed_ratio >= ratio_thresh and mean_diff >= 1.2
+
+        boxes: list[dict[str, Any]] = []
+        if (not light_jump) and changed > 0:
+            min_hits = 2 if any(c >= 2 for c in cell_counts) else 1
+            visited = [False] * (grid_cols * grid_rows)
+            for gy in range(grid_rows):
+                for gx in range(grid_cols):
+                    start_i = gy * grid_cols + gx
+                    if visited[start_i] or cell_counts[start_i] < min_hits:
+                        continue
+                    visited[start_i] = True
+                    q = deque([(gx, gy)])
+                    min_x = max_x = gx
+                    min_y = max_y = gy
+                    comp_cells = 0
+                    while q:
+                        cx, cy = q.popleft()
+                        comp_cells += 1
+                        if cx < min_x:
+                            min_x = cx
+                        if cx > max_x:
+                            max_x = cx
+                        if cy < min_y:
+                            min_y = cy
+                        if cy > max_y:
+                            max_y = cy
+                        for dy in (-1, 0, 1):
+                            for dx in (-1, 0, 1):
+                                if dx == 0 and dy == 0:
+                                    continue
+                                nx, ny = cx + dx, cy + dy
+                                if 0 <= nx < grid_cols and 0 <= ny < grid_rows:
+                                    ni = ny * grid_cols + nx
+                                    if not visited[ni] and cell_counts[ni] >= min_hits:
+                                        visited[ni] = True
+                                        q.append((nx, ny))
+                    bbox = [
+                        round(min_x / grid_cols, 4),
+                        round(min_y / grid_rows, 4),
+                        round((max_x + 1) / grid_cols, 4),
+                        round((max_y + 1) / grid_rows, 4),
+                    ]
+                    boxes.append({"bbox": bbox, "cells": comp_cells})
+            boxes.sort(key=lambda b: (b["bbox"][2] - b["bbox"][0]) * (b["bbox"][3] - b["bbox"][1]), reverse=True)
+            boxes = boxes[:6]
 
         self._last_score = score
         self._last_changed_ratio = round(changed_ratio * 100.0, 2)
@@ -184,8 +338,13 @@ class MotionDetector:
         return {
             "triggered": triggered,
             "light_jump": light_jump,
+            "global_shift": round(global_shift, 1),
             "score": score,
             "changed_ratio": self._last_changed_ratio,
+            "ratio_thresh": ratio_thresh_pct,
+            "pixel_thresh": pixel_thresh,
+            "roi_active_pct": roi_active_pct,
+            "boxes": boxes,
             "last_motion_ts": self._last_motion_ts,
         }
 
@@ -217,7 +376,11 @@ class Mp4Recorder:
 
         now_ts = time.time()
         dt = datetime.fromtimestamp(now_ts)
-        prefix = "MD" if trigger == "motion" else ("AI" if trigger == "ai" else "REC")
+        prefix = (
+            "SCH"
+            if trigger == "schedule"
+            else ("MD" if trigger == "motion" else ("AI" if trigger == "ai" else "REC"))
+        )
         dev_tag = Path(device).name or "cam"
         self.filename = f"{prefix}_{dt.strftime('%Y%m%d_%H%M%S')}_{dev_tag}.mp4"
         out_dir = Path(loc.path)
@@ -288,7 +451,7 @@ class Mp4Recorder:
         elif encoder == "h264_nvenc":
             cmd.extend(["-c:v", "h264_nvenc", "-preset", "p4", "-cq", "24", "-pix_fmt", "yuv420p"])
         else:
-            cmd.extend(["-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p"])
+            cmd.extend(["-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-threads", "2", "-pix_fmt", "yuv420p"])
 
         cmd.extend(["-movflags", "+frag_keyframe+empty_moov+default_base_moof", str(filepath)])
         return cmd, proc_env
@@ -312,6 +475,12 @@ class Mp4Recorder:
                 self.thumb_path.write_bytes(jpeg_bytes)
             except OSError:
                 pass
+            if len(jpeg_bytes) > 64 * 1024:
+                threading.Thread(
+                    target=scale_jpeg_bytes,
+                    args=(self.ffmpeg_bin, jpeg_bytes, self.thumb_path, 480),
+                    daemon=True,
+                ).start()
         try:
             self._queue.put_nowait(jpeg_bytes)
         except queue.Full:
@@ -381,7 +550,7 @@ class Mp4Recorder:
 
         size_bytes = self.filepath.stat().st_size
         tags = []
-        if self.trigger in ("manual", "motion"):
+        if self.trigger in ("manual", "motion", "schedule"):
             tags.append(self.trigger)
         elif self.trigger == "ai":
             tags.append("motion")
@@ -435,14 +604,18 @@ class MotionSampler:
         on_gray_frame: Callable[[bytes], None],
         on_tick: Callable[[], None] | None = None,
         sample_interval: float = 0.5,
+        on_gray_with_jpeg: Callable[[bytes, bytes], None] | None = None,
     ) -> None:
         self.ffmpeg_bin = ffmpeg_bin
         self.on_gray_frame = on_gray_frame
+        self.on_gray_with_jpeg = on_gray_with_jpeg
         self.on_tick = on_tick
         self.sample_interval = max(0.1, float(sample_interval))
 
         self._last_submit_ts = 0.0
         self._queue: queue.Queue[bytes | None] = queue.Queue(maxsize=2)
+        self._ring_lock = threading.Lock()
+        self._sent_ring: deque[bytes] = deque(maxlen=8)
         self._stop_event = threading.Event()
         self._proc: subprocess.Popen[bytes] | None = None
         self._writer_thread: threading.Thread | None = None
@@ -460,6 +633,8 @@ class MotionSampler:
             "0",
             "-fflags",
             "nobuffer",
+            "-threads",
+            "1",
             "-lowres",
             "3",
             "-f",
@@ -525,6 +700,8 @@ class MotionSampler:
                     continue
                 if item is None:
                     break
+                with self._ring_lock:
+                    self._sent_ring.append(item)
                 proc.stdin.write(item)
                 proc.stdin.flush()
         except (BrokenPipeError, OSError):
@@ -556,8 +733,13 @@ class MotionSampler:
                 while len(buf) >= frame_bytes:
                     gray = bytes(buf[:frame_bytes])
                     del buf[:frame_bytes]
+                    with self._ring_lock:
+                        src_jpeg = self._sent_ring.popleft() if self._sent_ring else b""
                     if not self._stop_event.is_set():
-                        self.on_gray_frame(gray)
+                        if self.on_gray_with_jpeg is not None:
+                            self.on_gray_with_jpeg(gray, src_jpeg)
+                        else:
+                            self.on_gray_frame(gray)
         except OSError:
             pass
 

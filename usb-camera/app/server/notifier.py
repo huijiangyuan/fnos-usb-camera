@@ -4,19 +4,26 @@ from __future__ import annotations
 
 import base64
 import collections
+import concurrent.futures
 import datetime as _dt
 import hashlib
 import hmac
 import json
+import os
 import re
+import subprocess
+import tempfile
 import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Any
+import uuid
+from pathlib import Path
+from typing import Any, Callable
 
 MAX_WECOM_IMAGE_BYTES = 2 * 1024 * 1024
+MAX_WECOM_VIDEO_BYTES = 18 * 1024 * 1024
 HHMM_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
 VALID_NOTIFY_EVENTS = ("ai_person", "ai_pet", "motion")
 
@@ -24,6 +31,7 @@ EVENT_LABELS = {
     "ai_person": "AI 检测到人形",
     "ai_pet": "AI 检测到宠物",
     "motion": "触发移动侦测",
+    "schedule": "定时录像",
     "test": "推送通道测试",
 }
 
@@ -120,40 +128,299 @@ def _safe_host(url: str) -> str:
         return "webhook"
 
 
-def _post_json(url: str, payload: dict[str, Any], timeout: float = 10.0) -> tuple[bool, dict[str, Any] | None, str]:
-    """POST JSON payload while keeping secret query/token values out of error text."""
-    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-    req = urllib.request.Request(
-        url,
-        data=body,
-        method="POST",
-        headers={
-            "Content-Type": "application/json; charset=utf-8",
-            "User-Agent": "fnos-usb-camera/2.1",
-        },
-    )
-    host = _safe_host(url)
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw_text = resp.read().decode("utf-8", errors="replace")
-            try:
-                parsed = json.loads(raw_text) if raw_text else {}
-            except json.JSONDecodeError:
-                parsed = None
-            if not isinstance(parsed, dict):
-                return False, None, f"{host} 返回非 JSON 响应 (HTTP {resp.status})"
-            return True, parsed, ""
-    except urllib.error.HTTPError as exc:
-        err_body = ""
+def _wecom_upload_url(webhook_url: str, media_type: str = "file") -> str:
+    parsed = urllib.parse.urlsplit((webhook_url or "").strip())
+    qs = urllib.parse.parse_qs(parsed.query)
+    key = next((v.strip() for v in qs.get("key", []) if v.strip()), "")
+    if not key:
+        raise ValueError("企业微信 Webhook 缺少 key 参数")
+    return f"https://qyapi.weixin.qq.com/cgi-bin/webhook/upload_media?key={urllib.parse.quote(key, safe='')}&type={media_type}"
+
+
+def annotate_jpeg_boxes(
+    ffmpeg_bin: str,
+    jpeg_bytes: bytes,
+    boxes: list[list[float]] | None,
+    color: str = "0x10B981",
+) -> bytes:
+    """Burn normalized [x1, y1, x2, y2] target boxes onto JPEG frame using ffmpeg drawbox."""
+    if not jpeg_bytes:
+        return b""
+    filters: list[str] = []
+    for box in (boxes or [])[:5]:
+        if not isinstance(box, (list, tuple)) or len(box) < 4:
+            continue
         try:
-            err_body = exc.read().decode("utf-8", errors="replace")[:180]
-        except OSError:
+            x1 = max(0.0, min(0.99, float(box[0])))
+            y1 = max(0.0, min(0.99, float(box[1])))
+            x2 = max(x1 + 0.01, min(1.0, float(box[2])))
+            y2 = max(y1 + 0.01, min(1.0, float(box[3])))
+        except (TypeError, ValueError):
+            continue
+        bw = max(0.01, x2 - x1)
+        bh = max(0.01, y2 - y1)
+        filters.append(f"drawbox=x=iw*{x1:.4f}:y=ih*{y1:.4f}:w=iw*{bw:.4f}:h=ih*{bh:.4f}:color={color}@0.95:t=4")
+    if len(jpeg_bytes) > MAX_WECOM_IMAGE_BYTES:
+        filters.append("scale='trunc(min(1280,iw)/2)*2':-2")
+    if not filters:
+        return jpeg_bytes
+    cmd = [
+        ffmpeg_bin,
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-f",
+        "image2pipe",
+        "-vcodec",
+        "mjpeg",
+        "-i",
+        "pipe:0",
+        "-vf",
+        ",".join(filters),
+        "-q:v",
+        "4",
+        "-f",
+        "image2pipe",
+        "-vcodec",
+        "mjpeg",
+        "pipe:1",
+    ]
+    try:
+        proc = subprocess.run(cmd, input=jpeg_bytes, capture_output=True, timeout=5)
+        if proc.returncode == 0 and proc.stdout.startswith(b"\xff\xd8"):
+            out = proc.stdout
+            if len(out) > MAX_WECOM_IMAGE_BYTES:
+                return compress_jpeg_for_wecom(ffmpeg_bin, out, MAX_WECOM_IMAGE_BYTES)
+            return out
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    if len(jpeg_bytes) > MAX_WECOM_IMAGE_BYTES:
+        return compress_jpeg_for_wecom(ffmpeg_bin, jpeg_bytes, MAX_WECOM_IMAGE_BYTES)
+    return jpeg_bytes
+
+
+def compress_jpeg_for_wecom(
+    ffmpeg_bin: str,
+    jpeg_bytes: bytes,
+    max_bytes: int = MAX_WECOM_IMAGE_BYTES,
+) -> bytes:
+    """Progressively downscale/recompress JPEG until it fits within WeCom's 2MB image limit."""
+    if not jpeg_bytes or len(jpeg_bytes) <= max_bytes:
+        return jpeg_bytes
+    best = jpeg_bytes
+    for max_w, qv in ((1280, 5), (960, 6), (720, 8), (640, 10)):
+        cmd = [
+            ffmpeg_bin,
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "image2pipe",
+            "-vcodec",
+            "mjpeg",
+            "-i",
+            "pipe:0",
+            "-vf",
+            f"scale='trunc(min({max_w},iw)/2)*2':-2",
+            "-q:v",
+            str(qv),
+            "-f",
+            "image2pipe",
+            "-vcodec",
+            "mjpeg",
+            "pipe:1",
+        ]
+        try:
+            proc = subprocess.run(cmd, input=jpeg_bytes, capture_output=True, timeout=5)
+            if proc.returncode == 0 and proc.stdout.startswith(b"\xff\xd8"):
+                if len(proc.stdout) < len(best):
+                    best = proc.stdout
+                if len(best) <= max_bytes:
+                    return best
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+    return best
+
+
+def encode_alert_clip(ffmpeg_bin: str, frames: list[bytes], fps: float = 10.0) -> bytes:
+    """Encode collected MJPEG frames into a compact faststart H.264 MP4 clip for alert push."""
+    if not frames or len(frames) < 4:
+        return b""
+    use_fps = max(2.0, min(20.0, float(fps or 10.0)))
+    payload = b"".join(frames)
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        out_mp4 = Path(tmp_dir) / "alert.mp4"
+        cmd = [
+            ffmpeg_bin,
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "image2pipe",
+            "-vcodec",
+            "mjpeg",
+            "-framerate",
+            f"{use_fps:.2f}",
+            "-i",
+            "pipe:0",
+            "-vf",
+            "scale='trunc(min(960,iw)/2)*2':-2",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-crf",
+            "28",
+            "-pix_fmt",
+            "yuv420p",
+            "-movflags",
+            "+faststart",
+            str(out_mp4),
+        ]
+        try:
+            proc = subprocess.run(cmd, input=payload, capture_output=True, timeout=20)
+            if proc.returncode == 0 and out_mp4.exists():
+                sz = out_mp4.stat().st_size
+                if 0 < sz <= MAX_WECOM_VIDEO_BYTES:
+                    return out_mp4.read_bytes()
+        except (OSError, subprocess.TimeoutExpired):
             pass
-        return False, None, f"请求 {host} 失败 (HTTP {exc.code}): {err_body or exc.reason}"
-    except urllib.error.URLError as exc:
-        return False, None, f"连接 {host} 失败: {exc.reason}"
-    except OSError as exc:
-        return False, None, f"请求 {host} 网络异常: {exc}"
+    return b""
+
+
+def send_wecom_file(
+    webhook_url: str,
+    filename: str,
+    file_bytes: bytes,
+    content_type: str = "video/mp4",
+    timeout: float = 20.0,
+) -> tuple[bool, str]:
+    """Upload MP4/file to WeCom webhook media API (5B..20MB) and push as file message."""
+    url = (webhook_url or "").strip()
+    ok, err = validate_wecom_url(url)
+    if not ok:
+        return False, err
+    if not file_bytes or len(file_bytes) < 5:
+        return False, "告警视频为空"
+    if len(file_bytes) > MAX_WECOM_VIDEO_BYTES:
+        return False, "告警视频超出企业微信 20MB 限制"
+
+    upload_url = _wecom_upload_url(url, media_type="file")
+    host = _safe_host(url)
+    safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", filename or "alert.mp4")
+    boundary = f"----FnUsbCam{uuid.uuid4().hex}"
+    part_head = (
+        f"--{boundary}\r\n"
+        f'Content-Disposition: form-data; name="media"; filename="{safe_name}"; filelength={len(file_bytes)}\r\n'
+        f"Content-Type: {content_type}\r\n\r\n"
+    ).encode("utf-8")
+    part_tail = f"\r\n--{boundary}--\r\n".encode("utf-8")
+    body = part_head + file_bytes + part_tail
+
+    parsed: Any = None
+    last_err = ""
+    for attempt in range(2):
+        req = urllib.request.Request(
+            upload_url,
+            data=body,
+            method="POST",
+            headers={
+                "Content-Type": f"multipart/form-data; boundary={boundary}",
+                "Content-Length": str(len(body)),
+                "User-Agent": "fnos-usb-camera/2.4",
+            },
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                parsed = json.loads(resp.read().decode("utf-8", errors="replace"))
+            break
+        except urllib.error.HTTPError as exc:
+            last_err = f"上传视频至 {host} 失败 (HTTP {exc.code})"
+            if attempt == 0 and exc.code in (429, 500, 502, 503, 504):
+                time.sleep(0.6)
+                continue
+            return False, last_err
+        except urllib.error.URLError as exc:
+            last_err = f"连接 {host} 失败: {exc.reason}"
+            if attempt == 0:
+                time.sleep(0.6)
+                continue
+            return False, last_err
+        except (OSError, json.JSONDecodeError) as exc:
+            last_err = f"上传视频至 {host} 异常: {exc}"
+            if attempt == 0 and isinstance(exc, OSError):
+                time.sleep(0.6)
+                continue
+            return False, last_err
+
+    if not isinstance(parsed, dict) or parsed.get("errcode") != 0 or not parsed.get("media_id"):
+        msg = parsed.get("errmsg", "未知错误") if isinstance(parsed, dict) else "响应格式异常"
+        return False, f"企业微信上传视频失败: {msg}"
+
+    media_id = str(parsed["media_id"])
+    ok_send, send_parsed, send_err = _post_json(
+        url,
+        {"msgtype": "file", "file": {"media_id": media_id}},
+        timeout=timeout,
+    )
+    if not ok_send or not send_parsed:
+        return False, send_err
+    if send_parsed.get("errcode") != 0:
+        return False, f"企业微信推送视频失败 ({send_parsed.get('errcode')}): {send_parsed.get('errmsg', '未知错误')}"
+    return True, "企业微信短视频发送成功"
+
+
+def _post_json(
+    url: str,
+    payload: dict[str, Any],
+    timeout: float = 10.0,
+    retries: int = 1,
+) -> tuple[bool, dict[str, Any] | None, str]:
+    """POST JSON payload with 1 transient retry while keeping secret query/token values out of errors."""
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    host = _safe_host(url)
+    for attempt in range(max(1, int(retries) + 1)):
+        req = urllib.request.Request(
+            url,
+            data=body,
+            method="POST",
+            headers={
+                "Content-Type": "application/json; charset=utf-8",
+                "User-Agent": "fnos-usb-camera/2.4",
+            },
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                raw_text = resp.read().decode("utf-8", errors="replace")
+                try:
+                    parsed = json.loads(raw_text) if raw_text else {}
+                except json.JSONDecodeError:
+                    parsed = None
+                if not isinstance(parsed, dict):
+                    return False, None, f"{host} 返回非 JSON 响应 (HTTP {resp.status})"
+                return True, parsed, ""
+        except urllib.error.HTTPError as exc:
+            err_body = ""
+            try:
+                err_body = exc.read().decode("utf-8", errors="replace")[:180]
+            except OSError:
+                pass
+            if attempt < retries and exc.code in (429, 500, 502, 503, 504):
+                time.sleep(0.6)
+                continue
+            return False, None, f"请求 {host} 失败 (HTTP {exc.code}): {err_body or exc.reason}"
+        except urllib.error.URLError as exc:
+            if attempt < retries:
+                time.sleep(0.6)
+                continue
+            return False, None, f"连接 {host} 失败: {exc.reason}"
+        except OSError as exc:
+            if attempt < retries:
+                time.sleep(0.6)
+                continue
+            return False, None, f"请求 {host} 网络异常: {exc}"
+    return False, None, f"请求 {host} 失败"
 
 
 def send_wecom(
@@ -268,12 +535,48 @@ def send_feishu(
 class AlertNotifier:
     """Coordinates alert cooldowns, quiet hours, async multi-channel delivery, and recent history."""
 
-    def __init__(self) -> None:
+    def __init__(self, data_var: Path | None = None) -> None:
         self._lock = threading.Lock()
         self._last_sent: dict[str, tuple[float, str]] = {}
         self._last_ai_sent: dict[str, float] = {}
         self._history: collections.deque[dict[str, Any]] = collections.deque(maxlen=20)
         self._stats = {"sent": 0, "failed": 0}
+        self._history_file: Path | None = (Path(data_var) / "notify_history.json") if data_var else None
+        self._executor = concurrent.futures.ThreadPoolExecutor(max_workers=2, thread_name_prefix="alert-notify")
+        self._load_history()
+
+    def shutdown(self, wait: bool = False) -> None:
+        self._executor.shutdown(wait=wait, cancel_futures=True)
+
+    def _load_history(self) -> None:
+        if not self._history_file or not self._history_file.exists():
+            return
+        try:
+            data = json.loads(self._history_file.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                for item in (data.get("history") or [])[:20]:
+                    if isinstance(item, dict):
+                        self._history.append(item)
+                stats = data.get("stats") or {}
+                self._stats["sent"] = int(stats.get("sent", 0) or 0)
+                self._stats["failed"] = int(stats.get("failed", 0) or 0)
+        except Exception:
+            pass
+
+    def _save_history_locked(self) -> None:
+        if not self._history_file:
+            return
+        try:
+            self._history_file.parent.mkdir(parents=True, exist_ok=True)
+            payload = json.dumps(
+                {"history": list(self._history), "stats": dict(self._stats)},
+                ensure_ascii=False,
+            )
+            tmp = self._history_file.with_suffix(".tmp")
+            tmp.write_text(payload, encoding="utf-8")
+            os.replace(tmp, self._history_file)
+        except OSError:
+            pass
 
     def _record_history(
         self,
@@ -283,6 +586,7 @@ class AlertNotifier:
         ok: bool,
         image_sent: bool,
         message: str,
+        video_sent: bool = False,
     ) -> None:
         entry = {
             "ts": round(time.time(), 3),
@@ -294,6 +598,7 @@ class AlertNotifier:
             "camera_name": camera_name,
             "ok": bool(ok),
             "image_sent": bool(image_sent),
+            "video_sent": bool(video_sent),
             "message": str(message or "")[:180],
         }
         with self._lock:
@@ -302,6 +607,7 @@ class AlertNotifier:
                 self._stats["sent"] += 1
             else:
                 self._stats["failed"] += 1
+            self._save_history_locked()
 
     @staticmethod
     def _has_active_channel(settings: dict[str, Any]) -> bool:
@@ -352,6 +658,7 @@ class AlertNotifier:
         event_kind: str,
         detail: str,
         has_image: bool,
+        has_video: bool = False,
     ) -> tuple[str, list[str], str]:
         now_str = _dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         title_map = {
@@ -374,7 +681,9 @@ class AlertNotifier:
             f"- 触发时间：{now_str}",
         ]
         if has_image:
-            lines.append("- 现场抓拍：已附带当前画面")
+            lines.append("- 现场抓拍：已附带目标框选画面")
+        if has_video:
+            lines.append("- 现场视频：稍后将追加发送告警短视频")
         return title_map.get(event_kind, "USB 摄像头监控告警"), lines, template_map.get(event_kind, "red")
 
     def dispatch_event(
@@ -385,13 +694,20 @@ class AlertNotifier:
         event_kind: str,
         detail: str,
         jpeg_bytes: bytes | None = None,
+        boxes: list[list[float]] | None = None,
+        ffmpeg_bin: str = "/usr/bin/ffmpeg",
+        video_collector: Callable[[int], tuple[list[bytes], float]] | None = None,
     ) -> bool:
-        """Asynchronously push an alert event if all policy gates allow it."""
+        """Asynchronously push an alert event (with optional target boxes & short MP4 clip)."""
         if not self.should_dispatch(settings, device, event_kind):
             return False
 
         attach = bool(settings.get("notify_attach_image", True))
-        snap = jpeg_bytes if (attach and jpeg_bytes) else None
+        draw_boxes = bool(settings.get("notify_draw_boxes", True))
+        attach_video = bool(settings.get("notify_attach_video", True))
+        video_sec = max(3, min(10, int(settings.get("notify_video_sec", 5) or 5)))
+        raw_snap = jpeg_bytes if (attach and jpeg_bytes) else None
+        box_list = list(boxes or [])
         wecom_on = bool(settings.get("notify_wecom_enabled")) and bool((settings.get("notify_wecom_webhook") or "").strip())
         feishu_on = bool(settings.get("notify_feishu_enabled")) and bool((settings.get("notify_feishu_webhook") or "").strip())
         wecom_url = str(settings.get("notify_wecom_webhook") or "").strip()
@@ -403,10 +719,18 @@ class AlertNotifier:
             device=device,
             event_kind=event_kind,
             detail=detail,
-            has_image=bool(snap) and wecom_on,
+            has_image=bool(raw_snap) and wecom_on,
+            has_video=bool(attach_video and video_collector is not None and wecom_on),
         )
 
         def runner() -> None:
+            snap = raw_snap
+            if snap and draw_boxes and box_list:
+                color = "0x10B981" if event_kind == "ai_person" else ("0xF59E0B" if event_kind == "ai_pet" else "0xEF4444")
+                snap = annotate_jpeg_boxes(ffmpeg_bin, snap, box_list, color=color)
+            elif snap and len(snap) > MAX_WECOM_IMAGE_BYTES:
+                snap = compress_jpeg_for_wecom(ffmpeg_bin, snap, MAX_WECOM_IMAGE_BYTES)
+
             if wecom_on:
                 res = send_wecom(wecom_url, title, lines, jpeg_bytes=snap)
                 self._record_history(
@@ -427,8 +751,30 @@ class AlertNotifier:
                     False,
                     res["message"],
                 )
+            if wecom_on and attach_video and video_collector is not None:
+                try:
+                    frames, clip_fps = video_collector(video_sec)
+                    mp4_bytes = encode_alert_clip(ffmpeg_bin, frames, fps=clip_fps)
+                    if mp4_bytes:
+                        ts_tag = _dt.datetime.now().strftime("%Y%m%d_%H%M%S")
+                        v_ok, v_msg = send_wecom_file(
+                            wecom_url,
+                            filename=f"alert_{event_kind}_{ts_tag}.mp4",
+                            file_bytes=mp4_bytes,
+                        )
+                        self._record_history(
+                            "wecom",
+                            event_kind,
+                            camera_name,
+                            v_ok,
+                            False,
+                            v_msg,
+                            video_sent=v_ok,
+                        )
+                except Exception:
+                    pass
 
-        threading.Thread(target=runner, daemon=True).start()
+        self._executor.submit(runner)
         return True
 
     def send_test(

@@ -6,18 +6,16 @@ users explicitly install the runtime and download, upload, or import their `.onn
 
 from __future__ import annotations
 
-import base64
 import json
 import os
 import shutil
 import subprocess
 import sys
 import threading
-import urllib.request
 from pathlib import Path
 from typing import Any, BinaryIO
 
-from storage import validate_custom_path
+from storage import safe_open_remote_url, validate_custom_path, validate_remote_http_url
 
 DEFAULT_MODEL_URL = "https://hf-mirror.com/Kalray/yolov8/resolve/main/yolov8n.onnx"
 PIP_MIRROR = "https://pypi.tuna.tsinghua.edu.cn/simple"
@@ -28,6 +26,14 @@ MAX_MODEL_BYTES = 150 * 1024 * 1024
 def _is_valid_http_url(url: str) -> bool:
     u = (url or "").strip().lower()
     return u.startswith("https://") or u.startswith("http://")
+
+
+def _validate_onnx_header(head_bytes: bytes) -> None:
+    stripped = (head_bytes or b"").lstrip()[:64].lower()
+    if stripped.startswith((b"<!doctype", b"<html", b"<?xml", b"{")):
+        raise ValueError("文件内容疑似网页或 JSON 错误响应，不是有效的 .onnx 模型")
+    if len(head_bytes) < 16:
+        raise ValueError("模型文件头部过短，不是有效的 .onnx 模型")
 
 
 def _dir_size_bytes(path: Path) -> int:
@@ -56,7 +62,7 @@ class AiManager:
         self.worker_script = self.server_dir / "ai_worker.py"
 
         self._lock = threading.Lock()
-        self._proc: subprocess.Popen[str] | None = None
+        self._proc: subprocess.Popen[bytes] | None = None
         self._installing = False
         self._install_log: list[str] = []
         self._install_error = ""
@@ -98,8 +104,11 @@ class AiManager:
 
     def install_runtime_async(self, download_model: bool = False, model_url: str = "") -> dict[str, Any]:
         clean_url = (model_url or "").strip()
-        if download_model and clean_url and not _is_valid_http_url(clean_url):
-            return {"started": False, "message": "模型下载地址必须以 http:// 或 https:// 开头"}
+        if download_model and clean_url:
+            try:
+                validate_remote_http_url(clean_url)
+            except ValueError as exc:
+                return {"started": False, "message": str(exc)}
         with self._lock:
             if self._installing:
                 return {"started": False, "message": "AI 组件正在安装中，请稍候"}
@@ -115,9 +124,7 @@ class AiManager:
         return {"started": True, "message": "已启动后台安装"}
 
     def download_model_async(self, model_url: str) -> dict[str, Any]:
-        url = (model_url or "").strip()
-        if not url or not _is_valid_http_url(url):
-            raise ValueError("请输入以 http:// 或 https:// 开头的模型文件地址")
+        url = validate_remote_http_url(model_url)
         with self._lock:
             if self._installing:
                 return {"started": False, "message": "当前已有下载/安装任务正在执行"}
@@ -130,20 +137,23 @@ class AiManager:
     def _download_model_to_disk(self, url: str) -> None:
         self.model_dir.mkdir(parents=True, exist_ok=True)
         tmp_model = self.model_path.with_suffix(".tmp")
-        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
         total = 0
+        head_sample = bytearray()
         try:
-            with urllib.request.urlopen(req, timeout=180) as resp, open(tmp_model, "wb") as out:
+            with safe_open_remote_url(url, timeout=180) as resp, open(tmp_model, "wb") as out:
                 while True:
                     chunk = resp.read(65536)
                     if not chunk:
                         break
+                    if len(head_sample) < 128:
+                        head_sample.extend(chunk[: 128 - len(head_sample)])
                     total += len(chunk)
                     if total > MAX_MODEL_BYTES:
                         raise RuntimeError("模型文件超过 150 MB 限制")
                     out.write(chunk)
             if total < MIN_MODEL_BYTES:
                 raise RuntimeError("下载的文件过小，不是有效的 ONNX 模型")
+            _validate_onnx_header(bytes(head_sample))
             with self._lock:
                 self._stop_worker_locked()
                 os.replace(tmp_model, self.model_path)
@@ -218,17 +228,21 @@ class AiManager:
         tmp_model = self.model_path.with_suffix(".upload.tmp")
         remaining = content_length
         received = 0
+        head_sample = bytearray()
         try:
             with open(tmp_model, "wb") as out:
                 while remaining > 0:
                     chunk = stream.read(min(65536, remaining))
                     if not chunk:
                         break
+                    if len(head_sample) < 128:
+                        head_sample.extend(chunk[: 128 - len(head_sample)])
                     out.write(chunk)
                     received += len(chunk)
                     remaining -= len(chunk)
             if received != content_length:
                 raise ValueError("模型文件上传不完整，请重试")
+            _validate_onnx_header(bytes(head_sample))
             with self._lock:
                 self._stop_worker_locked()
                 os.replace(tmp_model, self.model_path)
@@ -249,6 +263,8 @@ class AiManager:
         sz = src.stat().st_size
         if sz < MIN_MODEL_BYTES or sz > MAX_MODEL_BYTES:
             raise ValueError("模型文件大小需在 100 KB ~ 150 MB 之间")
+        with open(src, "rb") as fh:
+            _validate_onnx_header(fh.read(128))
 
         self.model_dir.mkdir(parents=True, exist_ok=True)
         tmp_model = self.model_path.with_suffix(".import.tmp")
@@ -273,7 +289,7 @@ class AiManager:
             self._install_error = ""
         return {"uninstalled": True, "freed_bytes": freed}
 
-    def _ensure_worker_locked(self) -> subprocess.Popen[str]:
+    def _ensure_worker_locked(self) -> subprocess.Popen[bytes]:
         if not self.is_ready():
             raise RuntimeError("AI 运行时或 ONNX 模型尚未就绪")
         if self._proc is not None and self._proc.poll() is None:
@@ -284,37 +300,32 @@ class AiManager:
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            text=True,
-            bufsize=1,
+            bufsize=0,
         )
         if not proc.stdout:
             raise RuntimeError("无法读取 AI worker 输出")
-        ready_line = proc.stdout.readline().strip()
+        ready_line = proc.stdout.readline().decode("utf-8", errors="replace").strip()
         if not ready_line:
-            err = (proc.stderr.read() if proc.stderr else "")[:400]
+            err = (proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else "")[:400]
             proc.kill()
             raise RuntimeError(f"AI worker 启动失败: {err}")
         self._proc = proc
         return proc
 
     def detect(self, jpeg_bytes: bytes, conf: float = 0.45, targets: list[str] | None = None) -> dict[str, Any]:
-        """Run person/pet inference on one JPEG frame (lazy-starts worker if needed)."""
+        """Run person/pet inference on one JPEG frame via zero-overhead binary pipe."""
         if not jpeg_bytes:
             return {"ok": False, "detections": [], "tags": [], "error": "empty frame"}
-        payload = json.dumps(
-            {
-                "jpeg_b64": base64.b64encode(jpeg_bytes).decode("ascii"),
-                "conf": float(conf),
-                "targets": targets or ["person", "pet"],
-            }
-        )
+        tgt_csv = ",".join(str(t).strip() for t in (targets or ["person", "pet"]) if str(t).strip()) or "person,pet"
+        hdr = f"BIN {len(jpeg_bytes)} {float(conf):.4f} {tgt_csv}\n".encode("ascii")
         with self._lock:
             proc = self._ensure_worker_locked()
             assert proc.stdin is not None and proc.stdout is not None
             try:
-                proc.stdin.write(payload + "\n")
+                proc.stdin.write(hdr)
+                proc.stdin.write(jpeg_bytes)
                 proc.stdin.flush()
-                line = proc.stdout.readline()
+                line = proc.stdout.readline().decode("utf-8", errors="replace")
                 if not line:
                     raise BrokenPipeError("AI worker closed stdout")
                 return json.loads(line)
@@ -328,7 +339,7 @@ class AiManager:
         if proc and proc.poll() is None:
             try:
                 if proc.stdin:
-                    proc.stdin.write('{"cmd":"quit"}\n')
+                    proc.stdin.write(b'{"cmd":"quit"}\n')
                     proc.stdin.flush()
                     proc.stdin.close()
             except OSError:

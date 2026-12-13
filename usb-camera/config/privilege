@@ -5,6 +5,7 @@
   "join-groups": [
     "video",
     "plugdev",
-    "render"
+    "render",
+    "audio"
   ]
 }

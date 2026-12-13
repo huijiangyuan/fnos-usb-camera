@@ -9,14 +9,34 @@ import hashlib
 import os
 import re
 import subprocess
+import time
 from pathlib import Path
 from typing import Any
 
 # Linux V4L2 ioctl constants (standard across x86_64 and aarch64)
 VIDIOC_QUERYCAP = 0x80685600
 VIDIOC_ENUM_FMT = 0xC0405602
+VIDIOC_G_CTRL = 0xC008561B
+VIDIOC_S_CTRL = 0xC008561C
+VIDIOC_QUERYCTRL = 0xC0445624
 VIDIOC_ENUM_FRAMESIZES = 0xC02C564A
 VIDIOC_ENUM_FRAMEINTERVALS = 0xC034564B
+
+V4L2_CTRL_FLAG_DISABLED = 0x0001
+V4L2_CTRL_FLAG_READ_ONLY = 0x0004
+V4L2_CTRL_FLAG_WRITE_ONLY = 0x0040
+
+V4L2_CID_PAN_RELATIVE = 0x009A0904
+V4L2_CID_TILT_RELATIVE = 0x009A0905
+V4L2_CID_PAN_RESET = 0x009A0906
+V4L2_CID_TILT_RESET = 0x009A0907
+V4L2_CID_PAN_ABSOLUTE = 0x009A0908
+V4L2_CID_TILT_ABSOLUTE = 0x009A0909
+V4L2_CID_ZOOM_ABSOLUTE = 0x009A090D
+V4L2_CID_ZOOM_RELATIVE = 0x009A090E
+V4L2_CID_ZOOM_CONTINUOUS = 0x009A090F
+V4L2_CID_PAN_SPEED = 0x009A0920
+V4L2_CID_TILT_SPEED = 0x009A0921
 
 V4L2_BUF_TYPE_VIDEO_CAPTURE = 1
 V4L2_CAP_VIDEO_CAPTURE = 0x00000001
@@ -137,6 +157,258 @@ class V4L2FrmIvalEnum(ctypes.Structure):
         ("u", _FrmIvalUnion),
         ("reserved", ctypes.c_uint32 * 2),
     ]
+
+
+class V4L2QueryCtrl(ctypes.Structure):
+    _fields_ = [
+        ("id", ctypes.c_uint32),
+        ("type", ctypes.c_uint32),
+        ("name", ctypes.c_char * 32),
+        ("minimum", ctypes.c_int32),
+        ("maximum", ctypes.c_int32),
+        ("step", ctypes.c_int32),
+        ("default_value", ctypes.c_int32),
+        ("flags", ctypes.c_uint32),
+        ("reserved", ctypes.c_uint32 * 2),
+    ]
+
+
+class V4L2Control(ctypes.Structure):
+    _fields_ = [
+        ("id", ctypes.c_uint32),
+        ("value", ctypes.c_int32),
+    ]
+
+
+def _query_ctrl(fd: int, cid: int) -> V4L2QueryCtrl | None:
+    q = V4L2QueryCtrl()
+    q.id = int(cid)
+    try:
+        fcntl.ioctl(fd, VIDIOC_QUERYCTRL, q)
+    except OSError:
+        return None
+    if q.flags & (V4L2_CTRL_FLAG_DISABLED | V4L2_CTRL_FLAG_READ_ONLY):
+        return None
+    return q
+
+
+def _get_ctrl(fd: int, cid: int) -> int | None:
+    c = V4L2Control()
+    c.id = int(cid)
+    try:
+        fcntl.ioctl(fd, VIDIOC_G_CTRL, c)
+        return int(c.value)
+    except OSError:
+        return None
+
+
+def _set_ctrl(fd: int, cid: int, value: int) -> None:
+    c = V4L2Control()
+    c.id = int(cid)
+    c.value = int(value)
+    fcntl.ioctl(fd, VIDIOC_S_CTRL, c)
+
+
+def _pick_ptz_axis(fd: int, candidates: list[tuple[int, str]]) -> dict[str, Any] | None:
+    for cid, mode in candidates:
+        q = _query_ctrl(fd, cid)
+        if q is None:
+            continue
+        mn = int(q.minimum)
+        mx = int(q.maximum)
+        step = int(q.step)
+        if mode == "absolute" and mx <= mn:
+            continue
+        val = None if (q.flags & V4L2_CTRL_FLAG_WRITE_ONLY) else _get_ctrl(fd, cid)
+        return {
+            "mode": mode,
+            "cid": int(cid),
+            "min": mn,
+            "max": mx,
+            "step": max(1, step),
+            "default": int(q.default_value),
+            "value": val,
+        }
+    return None
+
+
+def probe_ptz_controls(fd: int) -> dict[str, Any]:
+    """Probe Pan / Tilt / Zoom UVC controls via pure-Python V4L2 ioctl."""
+    pan = _pick_ptz_axis(
+        fd,
+        [
+            (V4L2_CID_PAN_ABSOLUTE, "absolute"),
+            (V4L2_CID_PAN_RELATIVE, "relative"),
+            (V4L2_CID_PAN_SPEED, "speed"),
+        ],
+    )
+    tilt = _pick_ptz_axis(
+        fd,
+        [
+            (V4L2_CID_TILT_ABSOLUTE, "absolute"),
+            (V4L2_CID_TILT_RELATIVE, "relative"),
+            (V4L2_CID_TILT_SPEED, "speed"),
+        ],
+    )
+    zoom = _pick_ptz_axis(
+        fd,
+        [
+            (V4L2_CID_ZOOM_ABSOLUTE, "absolute"),
+            (V4L2_CID_ZOOM_RELATIVE, "relative"),
+            (V4L2_CID_ZOOM_CONTINUOUS, "speed"),
+        ],
+    )
+    pan_reset = _query_ctrl(fd, V4L2_CID_PAN_RESET)
+    tilt_reset = _query_ctrl(fd, V4L2_CID_TILT_RESET)
+    pan_reset_cid = int(V4L2_CID_PAN_RESET) if pan_reset is not None else None
+    tilt_reset_cid = int(V4L2_CID_TILT_RESET) if tilt_reset is not None else None
+    supported = any(x is not None for x in (pan, tilt, zoom))
+    can_reset = bool(
+        pan_reset_cid
+        or tilt_reset_cid
+        or any(ax is not None and ax["mode"] == "absolute" for ax in (pan, tilt, zoom))
+    )
+    return {
+        "supported": supported,
+        "pan": pan,
+        "tilt": tilt,
+        "zoom": zoom,
+        "can_reset": can_reset,
+        "pan_reset_cid": pan_reset_cid,
+        "tilt_reset_cid": tilt_reset_cid,
+    }
+
+
+def _empty_ptz_caps() -> dict[str, Any]:
+    return {
+        "supported": False,
+        "pan": None,
+        "tilt": None,
+        "zoom": None,
+        "can_reset": False,
+        "pan_reset_cid": None,
+        "tilt_reset_cid": None,
+    }
+
+
+def get_ptz_status(device_path: str) -> dict[str, Any]:
+    """Read current PTZ capabilities & live axis values from a /dev/videoX device."""
+    if not device_path or not os.path.exists(device_path):
+        raise ValueError(f"摄像头设备不存在: {device_path}")
+    try:
+        fd = os.open(device_path, os.O_RDWR | os.O_NONBLOCK)
+    except OSError:
+        try:
+            fd = os.open(device_path, os.O_RDONLY | os.O_NONBLOCK)
+        except OSError as exc:
+            raise RuntimeError(f"无法打开摄像头控制句柄: {exc}") from exc
+    try:
+        return probe_ptz_controls(fd)
+    finally:
+        os.close(fd)
+
+
+def _step_axis(fd: int, ctrl: dict[str, Any], direction: int, step_scale: int) -> None:
+    mode = ctrl["mode"]
+    cid = int(ctrl["cid"])
+    step = max(1, int(ctrl.get("step", 1)))
+    mn = int(ctrl["min"])
+    mx = int(ctrl["max"])
+    if mode == "absolute":
+        cur = ctrl.get("value")
+        if cur is None:
+            cur = int(ctrl.get("default", (mn + mx) // 2))
+        span = max(1, mx - mn)
+        delta = max(step, int(round(span * 0.06 * step_scale)))
+        delta = ((delta + step - 1) // step) * step
+        target = max(mn, min(mx, int(cur) + direction * delta))
+        _set_ctrl(fd, cid, target)
+    elif mode == "relative":
+        _set_ctrl(fd, cid, direction * step * step_scale)
+    else:
+        speed = direction * step
+        _set_ctrl(fd, cid, speed)
+        time.sleep(0.25)
+        try:
+            _set_ctrl(fd, cid, 0)
+        except OSError:
+            pass
+
+
+def control_ptz(
+    device_path: str,
+    action: str,
+    step_scale: int = 1,
+    pan: int | None = None,
+    tilt: int | None = None,
+    zoom: int | None = None,
+) -> dict[str, Any]:
+    """Execute pan/tilt/zoom/reset/set command on a UVC PTZ device and return refreshed status."""
+    act = (action or "").strip().lower()
+    if act not in ("left", "right", "up", "down", "zoom_in", "zoom_out", "reset", "set"):
+        raise ValueError(f"不支持的云台指令: {action}")
+    scale = max(1, min(5, int(step_scale or 1)))
+    if not device_path or not os.path.exists(device_path):
+        raise ValueError(f"摄像头设备不存在: {device_path}")
+
+    try:
+        fd = os.open(device_path, os.O_RDWR | os.O_NONBLOCK)
+    except OSError as exc:
+        raise RuntimeError(f"无法打开设备进行云台控制: {exc}") from exc
+
+    try:
+        caps = probe_ptz_controls(fd)
+        if not caps.get("supported"):
+            raise ValueError("当前摄像头不支持 UVC 云台 (PTZ) 控制")
+
+        if act in ("left", "right"):
+            ax = caps.get("pan")
+            if not ax:
+                raise ValueError("当前设备不支持水平转动 (Pan)")
+            _step_axis(fd, ax, -1 if act == "left" else 1, scale)
+        elif act in ("up", "down"):
+            ax = caps.get("tilt")
+            if not ax:
+                raise ValueError("当前设备不支持垂直俯仰 (Tilt)")
+            _step_axis(fd, ax, 1 if act == "up" else -1, scale)
+        elif act in ("zoom_in", "zoom_out"):
+            ax = caps.get("zoom")
+            if not ax:
+                raise ValueError("当前设备不支持光学/数字变焦 (Zoom)")
+            _step_axis(fd, ax, 1 if act == "zoom_in" else -1, scale)
+        elif act == "reset":
+            did_reset = False
+            if caps.get("pan_reset_cid"):
+                _set_ctrl(fd, int(caps["pan_reset_cid"]), 1)
+                did_reset = True
+            if caps.get("tilt_reset_cid"):
+                _set_ctrl(fd, int(caps["tilt_reset_cid"]), 1)
+                did_reset = True
+            for key in ("pan", "tilt", "zoom"):
+                ax = caps.get(key)
+                if ax and ax["mode"] == "absolute":
+                    if (key == "pan" and caps.get("pan_reset_cid")) or (key == "tilt" and caps.get("tilt_reset_cid")):
+                        continue
+                    def_val = max(int(ax["min"]), min(int(ax["max"]), int(ax["default"])))
+                    _set_ctrl(fd, int(ax["cid"]), def_val)
+                    did_reset = True
+            if not did_reset:
+                raise ValueError("当前设备不支持云台一键归位")
+        elif act == "set":
+            for key, req_val in (("pan", pan), ("tilt", tilt), ("zoom", zoom)):
+                if req_val is None:
+                    continue
+                ax = caps.get(key)
+                if not ax:
+                    raise ValueError(f"当前设备不支持 {key} 控制")
+                clamped = max(int(ax["min"]), min(int(ax["max"]), int(req_val)))
+                _set_ctrl(fd, int(ax["cid"]), clamped)
+
+        return probe_ptz_controls(fd)
+    except OSError as exc:
+        raise RuntimeError(f"云台控制指令执行失败: {exc}") from exc
+    finally:
+        os.close(fd)
 
 
 def fourcc_to_str(code: int) -> str:
@@ -282,6 +554,7 @@ def _probe_via_ioctl(device_path: str) -> dict[str, Any] | None:
                 )
             fmt_idx += 1
 
+        ptz_caps = probe_ptz_controls(fd)
         formats.sort(key=lambda f: FORMAT_PRIORITY.get(f["ffmpeg_format"], 99))
         return {
             "is_capture": True,
@@ -290,6 +563,7 @@ def _probe_via_ioctl(device_path: str) -> dict[str, Any] | None:
             "name": card,
             "bus_info": bus_info,
             "formats": formats,
+            "ptz": ptz_caps,
         }
     except OSError:
         return None
@@ -377,11 +651,77 @@ def _video_sort_key(path: str) -> int:
     return int(m.group(1)) if m else 9999
 
 
-def scan_cameras(ffmpeg_bin: str = "/usr/bin/ffmpeg") -> dict[str, Any]:
+def _build_node_snapshot(video_nodes: list[str], by_id: dict[str, str], by_path: dict[str, str]) -> tuple[Any, ...]:
+    node_items: list[tuple[str, str]] = []
+    for dev in video_nodes:
+        try:
+            node_items.append((dev, os.path.realpath(dev)))
+        except OSError:
+            node_items.append((dev, dev))
+    return (
+        tuple(node_items),
+        tuple(sorted(by_id.items())),
+        tuple(sorted(by_path.items())),
+    )
+
+
+def discover_alsa_capture_devices() -> list[dict[str, Any]]:
+    """Discover ALSA capture devices from /proc/asound/pcm without spawning external tools."""
+    devices: list[dict[str, Any]] = []
+    pcm_file = Path("/proc/asound/pcm")
+    cards_file = Path("/proc/asound/cards")
+    if not pcm_file.exists():
+        return devices
+
+    card_names: dict[int, str] = {}
+    if cards_file.exists():
+        try:
+            for line in cards_file.read_text(encoding="utf-8", errors="ignore").splitlines():
+                m = re.match(r"^\s*(\d+)\s+\[[^\]]+\]:\s*(.+)$", line)
+                if m:
+                    card_names[int(m.group(1))] = m.group(2).strip()
+        except OSError:
+            pass
+
+    try:
+        for line in pcm_file.read_text(encoding="utf-8", errors="ignore").splitlines():
+            if "capture" not in line.lower():
+                continue
+            m = re.match(r"^(\d+)-(\d+):\s*([^:]+):\s*([^:]+)", line.strip())
+            if not m:
+                continue
+            card_num = int(m.group(1))
+            dev_num = int(m.group(2))
+            pcm_name = m.group(3).strip()
+            snd_node = Path(f"/dev/snd/pcmC{card_num}D{dev_num}c")
+            accessible = snd_node.exists() and os.access(snd_node, os.R_OK)
+            hw_id = f"hw:{card_num},{dev_num}"
+            card_label = card_names.get(card_num, f"Card {card_num}")
+            devices.append(
+                {
+                    "id": hw_id,
+                    "card": card_num,
+                    "device": dev_num,
+                    "label": f"{card_label} · {pcm_name} ({hw_id})",
+                    "accessible": accessible,
+                }
+            )
+    except OSError:
+        pass
+    return devices
+
+
+def scan_cameras(
+    ffmpeg_bin: str = "/usr/bin/ffmpeg",
+    cached_scan: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """Scan /dev/video* and return capture-capable camera descriptors + hotplug fingerprint."""
     video_nodes = sorted(glob.glob("/dev/video*"), key=_video_sort_key)
     by_id = _build_symlink_map("/dev/v4l/by-id")
     by_path = _build_symlink_map("/dev/v4l/by-path")
+    snap = _build_node_snapshot(video_nodes, by_id, by_path)
+    if cached_scan and cached_scan.get("_node_snapshot") == snap:
+        return dict(cached_scan)
 
     cameras: list[dict[str, Any]] = []
     errors: list[dict[str, str]] = []
@@ -408,17 +748,18 @@ def scan_cameras(ffmpeg_bin: str = "/usr/bin/ffmpeg") -> dict[str, Any]:
         friendly = info.get("name") or sys_name or dev_base
         stable_id = by_id.get(real) or by_path.get(real) or dev_base
 
-        # Skip vivid non-webcam outputs if driver is vivid and name indicates non-capture? No, vivid cap00 is useful!
         cameras.append(
             {
                 "id": stable_id,
                 "device": dev,
                 "name": friendly,
+                "raw_name": friendly,
                 "driver": info.get("driver", ""),
                 "bus_info": info.get("bus_info", ""),
                 "is_usb": "usb" in str(info.get("bus_info", "")).lower() or real in by_id,
                 "formats": formats,
                 "recommended": pick_recommended_profile(formats),
+                "ptz": info.get("ptz") or _empty_ptz_caps(),
             }
         )
 
@@ -430,4 +771,5 @@ def scan_cameras(ffmpeg_bin: str = "/usr/bin/ffmpeg") -> dict[str, Any]:
         "errors": errors,
         "fingerprint": fingerprint,
         "raw_nodes": video_nodes,
+        "_node_snapshot": snap,
     }

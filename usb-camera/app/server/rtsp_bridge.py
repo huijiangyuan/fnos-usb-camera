@@ -25,7 +25,7 @@ def _read_bridge_token(token_file: str) -> str:
         return ""
 
 
-def fetch_encoder_config(sock_path: str, token: str = "") -> dict:
+def fetch_bridge_context(sock_path: str, device: str, token: str = "") -> tuple[dict, dict]:
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     s.settimeout(5)
     s.connect(sock_path)
@@ -40,10 +40,34 @@ def fetch_encoder_config(sock_path: str, token: str = "") -> dict:
     s.close()
     _, _, body = bytes(buf).partition(b"\r\n\r\n")
     data = json.loads(body.decode("utf-8"))
-    return data.get("active_encoder") or {"encoder": "libx264", "device": ""}
+    enc = data.get("active_encoder") or {"encoder": "libx264", "device": ""}
+    st = data.get("settings") or {}
+    profile: dict = {}
+    sess_list = (data.get("runtime") or {}).get("sessions") or []
+    active_sess = next((ss for ss in sess_list if ss.get("device") == device and ss.get("running")), None)
+    if active_sess:
+        profile = {
+            "format": active_sess.get("format"),
+            "width": active_sess.get("width"),
+            "height": active_sess.get("height"),
+            "fps": active_sess.get("fps"),
+        }
+    elif st.get("preferred_width") and st.get("preferred_height"):
+        profile = {
+            "format": st.get("preferred_format") or "",
+            "width": st.get("preferred_width"),
+            "height": st.get("preferred_height"),
+            "fps": st.get("preferred_fps") or 30,
+        }
+    return enc, profile
 
 
-def build_rtsp_ffmpeg_cmd(ffmpeg_bin: str, enc_cfg: dict, rtsp_url: str) -> list[str]:
+def build_rtsp_ffmpeg_cmd(
+    ffmpeg_bin: str,
+    enc_cfg: dict,
+    rtsp_url: str,
+    audio_dev: str = "",
+) -> list[str]:
     enc = enc_cfg.get("encoder", "libx264")
     dev = enc_cfg.get("device", "")
     cmd = [
@@ -59,6 +83,8 @@ def build_rtsp_ffmpeg_cmd(ffmpeg_bin: str, enc_cfg: dict, rtsp_url: str) -> list
         cmd.extend(["-init_hw_device", f"qsv=hw:{dev}", "-filter_hw_device", "hw"])
 
     cmd.extend(["-use_wallclock_as_timestamps", "1", "-f", "image2pipe", "-vcodec", "mjpeg", "-i", "pipe:0"])
+    if audio_dev:
+        cmd.extend(["-thread_queue_size", "256", "-f", "alsa", "-ac", "1", "-i", audio_dev])
 
     if enc == "h264_vaapi" and dev:
         cmd.extend(["-vf", "format=nv12,hwupload", "-c:v", "h264_vaapi", "-qp", "25"])
@@ -67,7 +93,10 @@ def build_rtsp_ffmpeg_cmd(ffmpeg_bin: str, enc_cfg: dict, rtsp_url: str) -> list
     elif enc == "h264_nvenc":
         cmd.extend(["-c:v", "h264_nvenc", "-preset", "p4", "-tune", "ll", "-cq", "25", "-pix_fmt", "yuv420p"])
     else:
-        cmd.extend(["-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-crf", "24", "-pix_fmt", "yuv420p"])
+        cmd.extend(["-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-crf", "24", "-threads", "2", "-pix_fmt", "yuv420p"])
+
+    if audio_dev:
+        cmd.extend(["-map", "0:v:0", "-map", "1:a:0", "-c:a", "aac", "-b:a", "64k", "-ar", "16000"])
 
     cmd.extend(["-g", "30", "-f", "rtsp", "-rtsp_transport", "tcp", rtsp_url])
     return cmd
@@ -80,16 +109,17 @@ def main() -> None:
     parser.add_argument("--rtsp-url", required=True)
     parser.add_argument("--ffmpeg", default="/usr/bin/ffmpeg")
     parser.add_argument("--token-file", default="")
+    parser.add_argument("--audio-dev", default="")
     args = parser.parse_args()
 
     token = _read_bridge_token(args.token_file)
-    enc_cfg = fetch_encoder_config(args.socket, token=token)
+    enc_cfg, profile = fetch_bridge_context(args.socket, args.device, token=token)
     env = dict(os.environ)
     if not env.get("LIBVA_DRIVERS_PATH"):
         env["LIBVA_DRIVERS_PATH"] = DEFAULT_LIBVA_DRIVERS_PATH
 
     ff_proc = subprocess.Popen(
-        build_rtsp_ffmpeg_cmd(args.ffmpeg, enc_cfg, args.rtsp_url),
+        build_rtsp_ffmpeg_cmd(args.ffmpeg, enc_cfg, args.rtsp_url, audio_dev=args.audio_dev),
         stdin=subprocess.PIPE,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
@@ -98,7 +128,15 @@ def main() -> None:
 
     stream_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     stream_sock.connect(args.socket)
-    qs = urllib.parse.urlencode({"device": args.device})
+    qs_dict = {"device": args.device}
+    if profile.get("format"):
+        qs_dict["format"] = str(profile["format"])
+    if profile.get("width") and profile.get("height"):
+        qs_dict["width"] = str(profile["width"])
+        qs_dict["height"] = str(profile["height"])
+    if profile.get("fps"):
+        qs_dict["fps"] = str(profile["fps"])
+    qs = urllib.parse.urlencode(qs_dict)
     auth_hdr = f"X-Internal-Bridge-Token: {token}\r\n" if token else ""
     stream_sock.sendall(
         f"GET /app/usb-camera/api/stream?{qs} HTTP/1.1\r\nHost: localhost\r\n{auth_hdr}Connection: close\r\n\r\n".encode("ascii")

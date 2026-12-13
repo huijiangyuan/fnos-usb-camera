@@ -132,10 +132,65 @@ class AuthManager:
         cur = time.time() if now is None else float(now)
         return cur < exp_ts
 
+    def issue_media_ticket(
+        self,
+        auth_version: int,
+        ttl_sec: int = 30,
+        now: float | None = None,
+    ) -> tuple[str, int]:
+        """Issue short-lived HMAC-SHA256 media/WebSocket ticket valid only for media streams/files."""
+        cur = time.time() if now is None else float(now)
+        ttl = max(5, min(120, int(ttl_sec or 30)))
+        exp_ts = int(cur) + ttl
+        nonce = secrets.token_hex(6)
+        payload = f"ticket:{int(auth_version)}:{exp_ts}:{nonce}".encode("utf-8")
+        payload_b64 = base64.urlsafe_b64encode(payload).decode("ascii").rstrip("=")
+        sig = hmac.new(self._signing_secret, payload_b64.encode("ascii"), hashlib.sha256).hexdigest()
+        return f"{payload_b64}.{sig}", ttl
+
+    def verify_media_ticket(self, ticket: str, expected_version: int, now: float | None = None) -> bool:
+        """Verify short-lived media ticket signature, auth_version, and TTL."""
+        if not ticket or "." not in ticket:
+            return False
+        payload_b64, sig = ticket.split(".", 1)
+        if not payload_b64 or not sig:
+            return False
+        expected_sig = hmac.new(self._signing_secret, payload_b64.encode("ascii"), hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(sig, expected_sig):
+            return False
+        try:
+            padded = payload_b64 + "=" * (-len(payload_b64) % 4)
+            decoded = base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8")
+            kind, ver_s, exp_s, _nonce = decoded.split(":", 3)
+            if kind != "ticket":
+                return False
+            ver = int(ver_s)
+            exp_ts = int(exp_s)
+        except Exception:
+            return False
+        if ver != int(expected_version):
+            return False
+        cur = time.time() if now is None else float(now)
+        return cur < exp_ts
+
+    def _prune_failures_locked(self, cur: float) -> None:
+        stale = [
+            k
+            for k, (_cnt, win_start, locked_until) in self._failures.items()
+            if cur >= locked_until and (cur - win_start) > FAIL_WINDOW_SEC
+        ]
+        for k in stale:
+            self._failures.pop(k, None)
+        if len(self._failures) > 512:
+            ordered = sorted(self._failures.items(), key=lambda kv: max(kv[1][1], kv[1][2]))
+            for k, _ in ordered[: len(self._failures) - 512]:
+                self._failures.pop(k, None)
+
     def check_rate_limit(self, client_key: str, now: float | None = None) -> tuple[bool, int]:
         """Return (allowed, retry_after_sec) for unlock attempts."""
         cur = time.time() if now is None else float(now)
         with self._lock:
+            self._prune_failures_locked(cur)
             entry = self._failures.get(client_key)
             if not entry:
                 return True, 0
@@ -148,6 +203,7 @@ class AuthManager:
         """Record a failed unlock attempt and return lockout seconds if limit reached."""
         cur = time.time() if now is None else float(now)
         with self._lock:
+            self._prune_failures_locked(cur)
             cnt, win_start, _locked_until = self._failures.get(client_key, (0, cur, 0.0))
             if (cur - win_start) > FAIL_WINDOW_SEC:
                 cnt = 0
@@ -155,6 +211,7 @@ class AuthManager:
             cnt += 1
             locked_until = cur + LOCKOUT_SEC if cnt >= MAX_FAILURES else 0.0
             self._failures[client_key] = (cnt, win_start, locked_until)
+            self._prune_failures_locked(cur)
             return int(LOCKOUT_SEC) if locked_until > cur else 0
 
     def clear_failures(self, client_key: str) -> None:

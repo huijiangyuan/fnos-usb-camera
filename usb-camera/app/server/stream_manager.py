@@ -18,7 +18,13 @@ from gpu_manager import GpuManager
 from notifier import AlertNotifier
 from recorder import MotionDetector, MotionSampler, Mp4Recorder
 from rtsp_manager import RtspManager
-from storage import StorageManager, is_in_motion_schedule
+from storage import (
+    StorageManager,
+    get_effective_camera_settings,
+    is_in_motion_schedule,
+    is_in_record_schedule,
+    resolve_camera_name,
+)
 from v4l2_probe import scan_cameras
 
 SOI = b"\xff\xd8"
@@ -32,11 +38,29 @@ class ViewerChannel:
         self.viewer_id = viewer_id
         self.frames: queue.Queue[bytes] = queue.Queue(maxsize=2)
         self._ev_lock = threading.Lock()
+        self._cond = threading.Condition(self._ev_lock)
         self._events: collections.deque[dict[str, Any]] = collections.deque(maxlen=32)
+        self._latest_frame: bytes = b""
+        self._frame_seq: int = 0
         self.closed = threading.Event()
+        self.paused_bg = False
+        self.debug_motion = False
+        self.debug_ai = False
+
+    def set_paused_bg(self, paused: bool) -> None:
+        with self._ev_lock:
+            changed = self.paused_bg != bool(paused)
+            self.paused_bg = bool(paused)
+            if changed and not self.paused_bg:
+                self._cond.notify_all()
+
+    def close(self) -> None:
+        with self._ev_lock:
+            self.closed.set()
+            self._cond.notify_all()
 
     def push_frame(self, frame: bytes) -> None:
-        if self.closed.is_set():
+        if self.closed.is_set() or self.paused_bg:
             return
         try:
             self.frames.put_nowait(frame)
@@ -49,6 +73,11 @@ class ViewerChannel:
                 self.frames.put_nowait(frame)
             except queue.Full:
                 pass
+        with self._ev_lock:
+            if not self.closed.is_set() and not self.paused_bg:
+                self._latest_frame = frame
+                self._frame_seq += 1
+                self._cond.notify_all()
 
     def push_event(self, event: dict[str, Any]) -> None:
         if self.closed.is_set():
@@ -60,6 +89,7 @@ class ViewerChannel:
                 self._events.clear()
                 self._events.extend(kept)
             self._events.append(event)
+            self._cond.notify_all()
 
     def pop_events(self) -> list[dict[str, Any]]:
         with self._ev_lock:
@@ -68,6 +98,36 @@ class ViewerChannel:
             items = list(self._events)
             self._events.clear()
             return items
+
+    def wait_next(
+        self,
+        timeout: float = 15.0,
+        last_frame_seq: int = 0,
+    ) -> tuple[bytes | None, list[dict[str, Any]], int]:
+        """Block until either events arrive, a newer frame arrives (when active), close, or timeout."""
+        deadline = time.time() + max(0.05, float(timeout))
+        with self._ev_lock:
+            while not self.closed.is_set():
+                has_events = bool(self._events)
+                has_frame = (
+                    not self.paused_bg
+                    and bool(self._latest_frame)
+                    and self._frame_seq != last_frame_seq
+                )
+                if has_events or has_frame:
+                    break
+                rem = deadline - time.time()
+                if rem <= 0:
+                    break
+                self._cond.wait(timeout=rem)
+            events = list(self._events)
+            self._events.clear()
+            frame: bytes | None = None
+            next_seq = last_frame_seq
+            if not self.paused_bg and self._latest_frame and self._frame_seq != last_frame_seq:
+                frame = self._latest_frame
+                next_seq = self._frame_seq
+            return frame, events, next_seq
 
 
 class CameraSession:
@@ -87,8 +147,10 @@ class CameraSession:
         width: int = 1280,
         height: int = 720,
         fps: int = 30,
+        camera_id: str = "",
     ) -> None:
         self.device = device
+        self.camera_id = str(camera_id or "")
         self.camera_name = camera_name
         self.ffmpeg_bin = ffmpeg_bin
         self.storage = storage
@@ -134,8 +196,11 @@ class CameraSession:
         self._closing_recorders: set[str] = set()
         self.session_id: str = uuid.uuid4().hex[:12]
         self._state_seq: int = 0
+        self._reconnect_attempts: int = 0
+        self._next_reconnect_ts: float = 0.0
+        self._unexpected_disconnect: bool = False
 
-        settings = self.storage.get_settings()
+        settings = get_effective_camera_settings(self.storage.get_settings(), self.camera_id, self.device)
         self.motion_enabled = bool(settings.get("motion_enabled", False))
         self.motion_background_armed = bool(settings.get("motion_background_armed", False))
         self.motion_cooldown_sec = int(settings.get("motion_cooldown_sec", 10))
@@ -144,6 +209,12 @@ class CameraSession:
         self.motion_schedule_start = str(settings.get("motion_schedule_start") or "08:00")
         self.motion_schedule_end = str(settings.get("motion_schedule_end") or "22:00")
         self.motion_schedule_days = list(settings.get("motion_schedule_days") or [0, 1, 2, 3, 4, 5, 6])
+        self.record_schedule_enabled = bool(settings.get("record_schedule_enabled", False))
+        self.record_schedule_mode = str(settings.get("record_schedule_mode") or "motion_only")
+        self.record_schedule_start = str(settings.get("record_schedule_start") or "08:00")
+        self.record_schedule_end = str(settings.get("record_schedule_end") or "22:00")
+        self.record_schedule_days = list(settings.get("record_schedule_days") or [0, 1, 2, 3, 4, 5, 6])
+        self.record_segment_sec = int(settings.get("record_segment_sec", 300) or 300)
         self._detector = MotionDetector(
             sensitivity=int(settings.get("motion_sensitivity", 55)),
             roi_mask=settings.get("motion_roi_mask"),
@@ -176,17 +247,74 @@ class CameraSession:
             now_dt=now_dt,
         )
 
+    def is_record_schedule_active(self, now_dt: datetime | None = None) -> bool:
+        return is_in_record_schedule(
+            {
+                "record_schedule_enabled": self.record_schedule_enabled,
+                "record_schedule_start": self.record_schedule_start,
+                "record_schedule_end": self.record_schedule_end,
+                "record_schedule_days": self.record_schedule_days,
+            },
+            now_dt=now_dt,
+        )
+
+    def _has_debug_motion_viewer_locked(self) -> bool:
+        return any(ch.debug_motion and not ch.closed.is_set() for ch in self._viewers.values())
+
+    def _has_debug_ai_viewer_locked(self) -> bool:
+        return any(ch.debug_ai and not ch.closed.is_set() for ch in self._viewers.values())
+
+    def has_debug_ai_viewer(self) -> bool:
+        with self._lock:
+            return self._has_debug_ai_viewer_locked()
+
+    def _needs_motion_sampler_locked(self) -> bool:
+        if self.motion_enabled:
+            return True
+        if self.record_schedule_enabled and self.record_schedule_mode == "motion_only" and self.is_record_schedule_active():
+            return True
+        return self._has_debug_motion_viewer_locked()
+
+    def set_viewer_debug(self, viewer_id: str, debug_motion: bool | None = None, debug_ai: bool | None = None) -> None:
+        with self._lock:
+            ch = self._viewers.get(viewer_id)
+            if not ch:
+                return
+            if debug_motion is not None:
+                ch.debug_motion = bool(debug_motion)
+            if debug_ai is not None:
+                ch.debug_ai = bool(debug_ai)
+            if self._running:
+                if self._needs_motion_sampler_locked() and self._motion_sampler is None:
+                    self._start_motion_sampler_locked(self._gen)
+                elif not self._needs_motion_sampler_locked() and self._motion_sampler is not None:
+                    self._stop_motion_sampler_locked()
+            if not self._has_debug_motion_viewer_locked() and not self.motion_enabled:
+                self._last_motion_event = {"triggered": False, "score": 0.0, "changed_ratio": 0.0, "light_jump": False, "boxes": []}
+                self._broadcast_event_locked({"type": "motion", "data": self._last_motion_event})
+            if not self._has_debug_ai_viewer_locked() and not self.ai_enabled:
+                self._last_ai_result = {"detections": [], "tags": [], "ms": 0}
+                self._broadcast_event_locked({"type": "ai_detections", "data": self._last_ai_result})
+
     def should_run(self) -> bool:
         in_sched = self.is_motion_schedule_active()
         motion_armed = self.motion_enabled and self.motion_background_armed and in_sched
         ai_armed = self.ai_enabled and self.motion_background_armed and (in_sched if self.motion_schedule_enabled else True)
-        return bool(self._viewers) or self.manual_recording or motion_armed or ai_armed
+        sched_rec_armed = self.record_schedule_enabled and self.is_record_schedule_active()
+        return bool(self._viewers) or self.manual_recording or motion_armed or ai_armed or sched_rec_armed
 
     def sync_schedule_state(self) -> None:
         with self._lock:
-            if self._running and not self.should_run():
-                self._schedule_idle_stop(1.0)
-            elif not self._running and self.should_run():
+            if self._running:
+                if self._needs_motion_sampler_locked() and self._motion_sampler is None:
+                    self._start_motion_sampler_locked(self._gen)
+                elif not self._needs_motion_sampler_locked() and self._motion_sampler is not None:
+                    self._stop_motion_sampler_locked()
+                self._ensure_scheduled_recorder_locked(time.time())
+                self._check_motion_clip_timers_locked(time.time())
+                if not self.should_run():
+                    self._schedule_idle_stop(1.0)
+            elif self.should_run():
                 self._start_pipeline_locked()
 
     def _cancel_idle_timer(self) -> None:
@@ -244,7 +372,9 @@ class CameraSession:
         with self._lock:
             ch = self._viewers.pop(viewer_id, None)
             if ch:
-                ch.closed.set()
+                ch.close()
+            if self._running and not self._needs_motion_sampler_locked() and self._motion_sampler is not None:
+                self._stop_motion_sampler_locked()
             if not self.should_run():
                 self._schedule_idle_stop(2.5)
 
@@ -270,44 +400,59 @@ class CameraSession:
 
     def apply_settings(self, settings: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
-            self.motion_enabled = bool(settings.get("motion_enabled", False))
-            self.motion_background_armed = bool(settings.get("motion_background_armed", False))
-            self.motion_cooldown_sec = int(settings.get("motion_cooldown_sec", 10))
-            self.motion_max_clip_sec = int(settings.get("motion_max_clip_sec", 120))
-            self.motion_schedule_enabled = bool(settings.get("motion_schedule_enabled", False))
-            self.motion_schedule_start = str(settings.get("motion_schedule_start") or "08:00")
-            self.motion_schedule_end = str(settings.get("motion_schedule_end") or "22:00")
-            self.motion_schedule_days = list(settings.get("motion_schedule_days") or [0, 1, 2, 3, 4, 5, 6])
-            self._detector.set_sensitivity(int(settings.get("motion_sensitivity", 55)))
-            self._detector.set_light_suppression(bool(settings.get("motion_light_suppression", True)))
-            self._detector.set_roi_mask(settings.get("motion_roi_mask"))
+            eff = get_effective_camera_settings(settings, self.camera_id, self.device)
+            self.motion_enabled = bool(eff.get("motion_enabled", False))
+            self.motion_background_armed = bool(eff.get("motion_background_armed", False))
+            self.motion_cooldown_sec = int(eff.get("motion_cooldown_sec", 10))
+            self.motion_max_clip_sec = int(eff.get("motion_max_clip_sec", 120))
+            self.motion_schedule_enabled = bool(eff.get("motion_schedule_enabled", False))
+            self.motion_schedule_start = str(eff.get("motion_schedule_start") or "08:00")
+            self.motion_schedule_end = str(eff.get("motion_schedule_end") or "22:00")
+            self.motion_schedule_days = list(eff.get("motion_schedule_days") or [0, 1, 2, 3, 4, 5, 6])
+            self.record_schedule_enabled = bool(eff.get("record_schedule_enabled", False))
+            self.record_schedule_mode = str(eff.get("record_schedule_mode") or "motion_only")
+            self.record_schedule_start = str(eff.get("record_schedule_start") or "08:00")
+            self.record_schedule_end = str(eff.get("record_schedule_end") or "22:00")
+            self.record_schedule_days = list(eff.get("record_schedule_days") or [0, 1, 2, 3, 4, 5, 6])
+            self.record_segment_sec = int(eff.get("record_segment_sec", 300) or 300)
+            self._detector.set_sensitivity(int(eff.get("motion_sensitivity", 55)))
+            self._detector.set_light_suppression(bool(eff.get("motion_light_suppression", True)))
+            self._detector.set_roi_mask(eff.get("motion_roi_mask"))
             self._detector.set_roi_polygons(
-                settings.get("motion_roi_polygons"),
-                invert=bool(settings.get("motion_roi_invert", False)),
+                eff.get("motion_roi_polygons"),
+                invert=bool(eff.get("motion_roi_invert", False)),
             )
 
-            self.ai_enabled = bool(settings.get("ai_enabled", False))
-            self.ai_targets = list(settings.get("ai_targets") or ["person", "pet"])
-            self.ai_confidence = float(settings.get("ai_confidence", 0.45))
-            self.ai_filter_mode = str(settings.get("ai_filter_mode") or "tag_only")
-            self.ai_overlay_enabled = bool(settings.get("ai_overlay_enabled", True))
+            self.ai_enabled = bool(eff.get("ai_enabled", False))
+            self.ai_targets = list(eff.get("ai_targets") or ["person", "pet"])
+            self.ai_confidence = float(eff.get("ai_confidence", 0.45))
+            self.ai_filter_mode = str(eff.get("ai_filter_mode") or "tag_only")
+            self.ai_overlay_enabled = bool(eff.get("ai_overlay_enabled", True))
 
-            if not self.motion_enabled:
+            if not self._needs_motion_sampler_locked():
                 self._stop_motion_sampler_locked()
                 self._detector.reset()
-                self._last_motion_event = {"triggered": False, "score": 0.0, "changed_ratio": 0.0, "light_jump": False}
+                self._last_motion_event = {"triggered": False, "score": 0.0, "changed_ratio": 0.0, "light_jump": False, "boxes": []}
                 if self._recorder and self._recorder.trigger == "motion":
-                    self._stop_recorder_locked()
+                    self._stop_recorder_async_locked()
+            elif not self.motion_enabled and self._recorder and self._recorder.trigger == "motion":
+                self._stop_recorder_async_locked()
 
-            if not self.ai_enabled:
+            if not self.record_schedule_enabled and self._recorder and self._recorder.trigger == "schedule":
+                self._stop_recorder_async_locked()
+
+            if not self.ai_enabled and not self._has_debug_ai_viewer_locked():
                 self._last_ai_result = {"detections": [], "tags": [], "ms": 0}
                 self._broadcast_event_locked({"type": "ai_detections", "data": self._last_ai_result})
                 if self._recorder and self._recorder.trigger == "ai":
-                    self._stop_recorder_locked()
+                    self._stop_recorder_async_locked()
+            elif not self.ai_enabled and self._recorder and self._recorder.trigger == "ai":
+                self._stop_recorder_async_locked()
 
             if self._running:
-                if self.motion_enabled and self._motion_sampler is None:
+                if self._needs_motion_sampler_locked() and self._motion_sampler is None:
                     self._start_motion_sampler_locked(self._gen)
+                self._ensure_scheduled_recorder_locked(time.time())
                 if not self.should_run():
                     self._schedule_idle_stop(1.0)
             elif self.should_run():
@@ -378,7 +523,7 @@ class CameraSession:
                 filename = rec_to_close.filename
                 self._recorder = None
                 self._closing_recorders.add(filename)
-                if trigger in ("motion", "ai"):
+                if trigger in ("motion", "ai", "schedule"):
                     self._auto_record_suppress_until = time.time() + max(8.0, float(self.motion_cooldown_sec))
             session_state = self.status_dict()
             self._broadcast_event_locked({"type": "state", "data": session_state})
@@ -400,13 +545,26 @@ class CameraSession:
             self.manual_recording = False
             self.motion_background_armed = False
             for ch in self._viewers.values():
-                ch.closed.set()
+                ch.close()
             self._viewers.clear()
             self._stop_pipeline_locked(stop_manual_rec=True)
 
     def active_recording_filename(self) -> str | None:
         with self._lock:
             return self._recorder.filename if self._recorder else None
+
+    def _stop_recorder_async_locked(self) -> Mp4Recorder | None:
+        rec = self._recorder
+        if rec is None:
+            return None
+        self._recorder = None
+        self._closing_recorders.add(rec.filename)
+        threading.Thread(
+            target=self._finalize_recorder_async,
+            args=(rec, True),
+            daemon=True,
+        ).start()
+        return rec
 
     def _stop_recorder_locked(self) -> dict[str, Any] | None:
         rec = self._recorder
@@ -488,8 +646,9 @@ class CameraSession:
         self._stderr_thread = threading.Thread(target=self._read_stderr_loop, args=(proc, gen), daemon=True)
         self._stderr_thread.start()
 
-        if self.motion_enabled:
+        if self._needs_motion_sampler_locked():
             self._start_motion_sampler_locked(gen)
+        self._ensure_scheduled_recorder_locked(time.time())
 
     def _start_motion_sampler_locked(self, gen: int) -> None:
         self._stop_motion_sampler_locked()
@@ -497,16 +656,22 @@ class CameraSession:
         def on_gray(gray: bytes) -> None:
             self._handle_motion_frame(gray, gen)
 
+        def on_gray_pair(gray: bytes, src_jpeg: bytes) -> None:
+            self._handle_motion_frame(gray, gen, source_frame=src_jpeg)
+
         def on_tick() -> None:
             with self._lock:
                 if gen == self._gen and self._running:
-                    self._check_motion_clip_timers_locked(time.time())
+                    now = time.time()
+                    self._ensure_scheduled_recorder_locked(now)
+                    self._check_motion_clip_timers_locked(now)
 
         sampler = MotionSampler(
             ffmpeg_bin=self.ffmpeg_bin,
             on_gray_frame=on_gray,
             on_tick=on_tick,
             sample_interval=0.5,
+            on_gray_with_jpeg=on_gray_pair,
         )
         sampler.start()
         self._motion_sampler = sampler
@@ -521,7 +686,7 @@ class CameraSession:
         self._gen += 1
         self._running = False
         self._stop_motion_sampler_locked()
-        if self._recorder and (stop_manual_rec or self._recorder.trigger in ("motion", "ai", "manual")):
+        if self._recorder and (stop_manual_rec or self._recorder.trigger in ("motion", "ai", "manual", "schedule")):
             self._stop_recorder_locked()
 
         proc = self._proc
@@ -605,12 +770,32 @@ class CameraSession:
                     self._proc = None
                     self._stop_motion_sampler_locked()
                     if self._recorder:
-                        self._stop_recorder_locked()
+                        self._stop_recorder_async_locked()
                     if not self.last_error:
                         self.last_error = f"摄像头采集已中断 (exit={rc})"
+                    if self.should_run():
+                        self._unexpected_disconnect = True
+                        self._reconnect_attempts += 1
+                        delay = min(30.0, 3.0 * (2 ** min(3, self._reconnect_attempts - 1)))
+                        self._next_reconnect_ts = time.time() + delay
                     self._broadcast_event_locked({"type": "error", "message": self.last_error})
                     self._broadcast_event_locked({"type": "state", "data": self.status_dict()})
                     self._frame_cond.notify_all()
+
+    def try_reconnect(self, now: float | None = None) -> bool:
+        cur = time.time() if now is None else now
+        with self._lock:
+            if self._running or not self._unexpected_disconnect or not self.should_run():
+                return False
+            if cur < self._next_reconnect_ts:
+                return False
+            if not os.path.exists(self.device):
+                self._reconnect_attempts += 1
+                self._next_reconnect_ts = cur + min(30.0, 3.0 * (2 ** min(3, self._reconnect_attempts - 1)))
+                return False
+            self._unexpected_disconnect = False
+            self._start_pipeline_locked()
+            return self._running
 
     def wait_for_frame(self, timeout: float = 4.0) -> bytes:
         deadline = time.time() + timeout
@@ -636,6 +821,9 @@ class CameraSession:
                 return
             self.latest_frame = frame
             self.latest_frame_ts = now
+            self._reconnect_attempts = 0
+            self._next_reconnect_ts = 0.0
+            self._unexpected_disconnect = False
             self.frame_count += 1
             self._fps_window_frames += 1
             elapsed = now - self._fps_window_start
@@ -653,29 +841,84 @@ class CameraSession:
                 self._recorder.push_frame(frame)
                 if (now - self._last_timer_check_ts) >= 1.0:
                     self._last_timer_check_ts = now
+                    self._ensure_scheduled_recorder_locked(now)
                     self._check_motion_clip_timers_locked(now)
+            elif (now - self._last_timer_check_ts) >= 1.0:
+                self._last_timer_check_ts = now
+                self._ensure_scheduled_recorder_locked(now)
 
             if self._viewers:
                 self._broadcast_frame_locked(frame)
             sampler = self._motion_sampler
-            if self.ai_enabled and self.ai_manager.is_ready():
-                if self._recorder is not None and self._recorder.trigger in ("motion", "ai"):
+            debug_ai = self._has_debug_ai_viewer_locked()
+            if (self.ai_enabled or debug_ai) and self.ai_manager.is_ready():
+                if self._recorder is not None and self._recorder.trigger in ("motion", "ai", "schedule"):
                     # Keep-alive polling while auto-recording so stationary targets remain tracked
                     should_dispatch_ai = True
                     ai_min_interval = 1.2
-                elif not self.motion_enabled:
-                    if bool(self._viewers) or self.motion_background_armed:
-                        should_dispatch_ai = True
-                        ai_min_interval = 1.0 if self._viewers else 1.5
-                elif bool(self._viewers) and self.ai_overlay_enabled and (now - self._last_ai_hit_ts) < 5.0:
+                elif debug_ai and bool(self._viewers):
                     should_dispatch_ai = True
                     ai_min_interval = 1.0
+                elif self.ai_enabled and bool(self._viewers) and self.ai_overlay_enabled:
+                    should_dispatch_ai = True
+                    ai_min_interval = 1.0
+                elif self.ai_enabled and (not self.motion_enabled) and self.motion_background_armed:
+                    should_dispatch_ai = True
+                    ai_min_interval = 1.5
             self._frame_cond.notify_all()
 
         if sampler is not None:
             sampler.submit_frame(frame)
         if should_dispatch_ai:
             self._maybe_dispatch_ai(frame, gen, now, min_interval=ai_min_interval)
+
+    def _ensure_scheduled_recorder_locked(self, now: float) -> None:
+        if (
+            self._running
+            and self.record_schedule_enabled
+            and self.record_schedule_mode == "continuous"
+            and self.is_record_schedule_active()
+            and self._recorder is None
+            and not self.manual_recording
+            and now >= self._auto_record_suppress_until
+        ):
+            loc = self.storage.get_active_record_dir()
+            self._recorder = Mp4Recorder(
+                ffmpeg_bin=self.ffmpeg_bin,
+                device=self.device,
+                camera_name=self.camera_name,
+                trigger="schedule",
+                loc=loc,
+                storage=self.storage,
+                prebuffer_frames=list(self._prebuffer),
+                encoder_cfg=self.encoder_resolver(),
+            )
+            self._broadcast_event_locked({"type": "state", "data": self.status_dict()})
+
+    def collect_alert_clip_frames(self, total_sec: int = 5) -> tuple[list[bytes], float]:
+        """Collect ~2s prebuffer + post-trigger frames for short alert video push."""
+        dur = max(3, min(10, int(total_sec or 5)))
+        with self._lock:
+            pre = list(self._prebuffer)
+        if len(pre) > 20:
+            step = max(1, len(pre) // 20)
+            pre = pre[::step][:20]
+        frames: list[bytes] = list(pre)
+        last_ref: bytes = frames[-1] if frames else b""
+
+        post_sec = max(1, min(8, dur - 2))
+        deadline = time.time() + post_sec
+        while time.time() < deadline and len(frames) < 90:
+            time.sleep(0.1)
+            with self._lock:
+                if not self._running:
+                    break
+                cur = self.latest_frame
+            if cur and cur is not last_ref:
+                frames.append(cur)
+                last_ref = cur
+        est_fps = min(15.0, max(5.0, len(frames) / float(dur)))
+        return frames, est_fps
 
     def _read_stderr_loop(self, proc: subprocess.Popen[bytes], gen: int) -> None:
         stderr = proc.stderr
@@ -694,7 +937,7 @@ class CameraSession:
     def _maybe_dispatch_ai(self, jpeg_bytes: bytes, gen: int, now: float, min_interval: float = 0.85) -> None:
         with self._lock:
             if (
-                not self.ai_enabled
+                (not self.ai_enabled and not self._has_debug_ai_viewer_locked())
                 or not jpeg_bytes
                 or self._ai_inflight
                 or (now - self._last_ai_dispatch_ts) < min_interval
@@ -709,31 +952,55 @@ class CameraSession:
         def worker_call() -> None:
             try:
                 res = self.ai_manager.detect(jpeg_bytes, conf=conf, targets=targets)
-                self._on_ai_result(res, gen)
+                self._on_ai_result(res, gen, source_frame=jpeg_bytes)
             finally:
                 with self._lock:
                     self._ai_inflight = False
 
         threading.Thread(target=worker_call, daemon=True).start()
 
-    def _on_ai_result(self, res: dict[str, Any], gen: int) -> None:
+    def _on_ai_result(self, res: dict[str, Any], gen: int, source_frame: bytes = b"") -> None:
         now = time.time()
-        notify_evt: tuple[bytes, str, str, str] | None = None
+        notify_evt: tuple[bytes, str, str, str, list[list[float]]] | None = None
         with self._lock:
-            if gen != self._gen or not self._running or not self.ai_enabled:
+            debug_ai = self._has_debug_ai_viewer_locked()
+            if gen != self._gen or not self._running or (not self.ai_enabled and not debug_ai):
                 return
-            detections = res.get("detections") or []
-            tags = res.get("tags") or []
+            raw_detections = res.get("detections") or []
+            raw_tags = res.get("tags") or []
+            has_roi = self._detector.has_roi()
+            annotated_detections: list[dict[str, Any]] = []
+            active_detections: list[dict[str, Any]] = []
+            for det in raw_detections:
+                if not isinstance(det, dict):
+                    continue
+                det_copy = dict(det)
+                if has_roi and not self._detector.bbox_in_roi(det_copy.get("bbox")):
+                    det_copy["outside_roi"] = True
+                else:
+                    active_detections.append(det_copy)
+                annotated_detections.append(det_copy)
+
+            if has_roi:
+                tags: list[str] = []
+                for det in active_detections:
+                    t = det.get("tag")
+                    if t and t not in tags:
+                        tags.append(str(t))
+            else:
+                tags = list(raw_tags)
+
             self._last_ai_result = {
-                "detections": detections,
+                "detections": annotated_detections,
                 "tags": tags,
                 "ms": res.get("ms", 0),
                 "ts": now,
+                "debug_only": not self.ai_enabled,
             }
-            if tags:
+            if tags and self.ai_enabled:
                 self._last_ai_hit_ts = now
                 if self._recorder:
-                    self._recorder.add_ai_detections(tags, detections)
+                    self._recorder.add_ai_detections(tags, active_detections)
                 elif not self.manual_recording and now >= self._auto_record_suppress_until and (self.ai_filter_mode == "filter_record" or not self.motion_enabled):
                     loc = self.storage.get_active_record_dir()
                     self._recorder = Mp4Recorder(
@@ -746,20 +1013,22 @@ class CameraSession:
                         prebuffer_frames=list(self._prebuffer),
                         encoder_cfg=self.encoder_resolver(),
                     )
-                    self._recorder.add_ai_detections(tags, detections)
+                    self._recorder.add_ai_detections(tags, active_detections)
                     self._broadcast_event_locked({"type": "state", "data": self.status_dict()})
 
                 if self.notifier is not None:
                     ev_kind = "ai_person" if "person" in tags else "ai_pet"
                     names = " / ".join("人形" if t == "person" else "宠物" for t in tags)
-                    max_score = max((float(d.get("score", 0.0)) for d in detections), default=0.0)
+                    max_score = max((float(d.get("score", 0.0)) for d in active_detections), default=0.0)
                     conf_text = f"（最高置信度 {int(round(max_score * 100))}%）" if max_score > 0 else ""
-                    notify_evt = (self.latest_frame, self.camera_name, ev_kind, f"识别目标: {names}{conf_text}")
+                    ai_boxes = [d["bbox"] for d in active_detections if d.get("bbox")]
+                    snap = source_frame or self.latest_frame
+                    notify_evt = (snap, self.camera_name, ev_kind, f"识别目标: {names}{conf_text}", ai_boxes)
 
             self._broadcast_event_locked({"type": "ai_detections", "data": self._last_ai_result})
 
         if notify_evt is not None and self.notifier is not None:
-            snap, cam_name, ev_kind, detail = notify_evt
+            snap, cam_name, ev_kind, detail, ai_boxes = notify_evt
             self.notifier.dispatch_event(
                 self.storage.get_settings(),
                 device=self.device,
@@ -767,43 +1036,75 @@ class CameraSession:
                 event_kind=ev_kind,
                 detail=detail,
                 jpeg_bytes=snap,
+                boxes=ai_boxes,
+                ffmpeg_bin=self.ffmpeg_bin,
+                video_collector=self.collect_alert_clip_frames,
             )
 
-    def _handle_motion_frame(self, gray: bytes, gen: int) -> None:
+    def _handle_motion_frame(self, gray: bytes, gen: int, source_frame: bytes = b"") -> None:
         now = time.time()
         frame_for_ai: bytes = b""
-        motion_notify: tuple[bytes, str, float] | None = None
+        motion_notify: tuple[bytes, str, float, list[list[float]]] | None = None
         with self._lock:
-            if gen != self._gen or not self.motion_enabled:
+            if gen != self._gen or not self._running:
                 return
-            if not self.is_motion_schedule_active():
-                self._detector.reset()
-                self._last_motion_event = {
-                    "triggered": False,
-                    "score": 0.0,
-                    "changed_ratio": 0.0,
-                    "light_jump": False,
-                    "outside_schedule": True,
-                }
-                self._check_motion_clip_timers_locked(now)
-                self._broadcast_event_locked({"type": "motion", "data": self._last_motion_event})
+            motion_active = self.motion_enabled and self.is_motion_schedule_active()
+            sched_motion_rec = (
+                self.record_schedule_enabled
+                and self.record_schedule_mode == "motion_only"
+                and self.is_record_schedule_active()
+            )
+            dbg_motion = self._has_debug_motion_viewer_locked()
+            if not motion_active and not sched_motion_rec and not dbg_motion:
+                if self.motion_enabled and not self.is_motion_schedule_active():
+                    self._detector.reset()
+                    self._last_motion_event = {
+                        "triggered": False,
+                        "score": 0.0,
+                        "changed_ratio": 0.0,
+                        "light_jump": False,
+                        "boxes": [],
+                        "outside_schedule": True,
+                    }
+                    self._check_motion_clip_timers_locked(now)
+                    self._broadcast_event_locked({"type": "motion", "data": self._last_motion_event})
                 return
+
             res = self._detector.process_frame(gray, now=now)
+            res["debug_only"] = (not motion_active) and (not sched_motion_rec)
+            res["outside_schedule"] = self.motion_enabled and (not self.is_motion_schedule_active())
             self._last_motion_event = res
-            if res["triggered"]:
+
+            if res["triggered"] and (motion_active or sched_motion_rec):
                 self._last_motion_ts = now
-                if self.ai_enabled and self.ai_manager.is_ready():
-                    frame_for_ai = self.latest_frame
-                if self.notifier is not None:
-                    motion_notify = (self.latest_frame, self.camera_name, float(res.get("changed_ratio", 0.0)))
-                if not self._recorder and not self.manual_recording and now >= self._auto_record_suppress_until:
-                    if not (self.ai_enabled and self.ai_filter_mode == "filter_record" and self.ai_manager.is_ready()):
+                if motion_active:
+                    if self.ai_enabled and self.ai_manager.is_ready():
+                        frame_for_ai = source_frame or self.latest_frame
+                    if self.notifier is not None:
+                        m_boxes = [b["bbox"] for b in (res.get("boxes") or []) if isinstance(b, dict) and b.get("bbox")]
+                        motion_notify = (source_frame or self.latest_frame, self.camera_name, float(res.get("changed_ratio", 0.0)), m_boxes)
+                    if not self._recorder and not self.manual_recording and now >= self._auto_record_suppress_until:
+                        if not (self.ai_enabled and self.ai_filter_mode == "filter_record" and self.ai_manager.is_ready()):
+                            loc = self.storage.get_active_record_dir()
+                            self._recorder = Mp4Recorder(
+                                ffmpeg_bin=self.ffmpeg_bin,
+                                device=self.device,
+                                camera_name=self.camera_name,
+                                trigger="motion",
+                                loc=loc,
+                                storage=self.storage,
+                                prebuffer_frames=list(self._prebuffer),
+                                encoder_cfg=self.encoder_resolver(),
+                            )
+                            self._broadcast_event_locked({"type": "state", "data": self.status_dict()})
+                elif sched_motion_rec:
+                    if not self._recorder and not self.manual_recording and now >= self._auto_record_suppress_until:
                         loc = self.storage.get_active_record_dir()
                         self._recorder = Mp4Recorder(
                             ffmpeg_bin=self.ffmpeg_bin,
                             device=self.device,
                             camera_name=self.camera_name,
-                            trigger="motion",
+                            trigger="schedule",
                             loc=loc,
                             storage=self.storage,
                             prebuffer_frames=list(self._prebuffer),
@@ -815,7 +1116,7 @@ class CameraSession:
             self._broadcast_event_locked({"type": "motion", "data": res})
 
         if motion_notify is not None and self.notifier is not None:
-            snap, cam_name, ratio = motion_notify
+            snap, cam_name, ratio, m_boxes = motion_notify
             self.notifier.dispatch_event(
                 self.storage.get_settings(),
                 device=self.device,
@@ -823,14 +1124,41 @@ class CameraSession:
                 event_kind="motion",
                 detail=f"画面变化占比 {ratio}%",
                 jpeg_bytes=snap,
+                boxes=m_boxes,
+                ffmpeg_bin=self.ffmpeg_bin,
+                video_collector=self.collect_alert_clip_frames,
             )
         if frame_for_ai:
             self._maybe_dispatch_ai(frame_for_ai, gen, now, min_interval=0.85)
 
     def _check_motion_clip_timers_locked(self, now: float) -> None:
         rec = self._recorder
-        if not rec or rec.trigger not in ("motion", "ai"):
+        if not rec or rec.trigger not in ("motion", "ai", "schedule"):
             return
+        if rec.trigger == "schedule":
+            if not (self.record_schedule_enabled and self.is_record_schedule_active()):
+                self._stop_recorder_async_locked()
+                self._broadcast_event_locked({"type": "state", "data": self.status_dict()})
+                return
+            if self.record_schedule_mode == "motion_only" and (now - self._last_motion_ts) >= self.motion_cooldown_sec:
+                self._stop_recorder_async_locked()
+                self._broadcast_event_locked({"type": "state", "data": self.status_dict()})
+                return
+            if (now - rec.start_ts) >= self.record_segment_sec:
+                self._stop_recorder_async_locked()
+                loc = self.storage.get_active_record_dir()
+                self._recorder = Mp4Recorder(
+                    ffmpeg_bin=self.ffmpeg_bin,
+                    device=self.device,
+                    camera_name=self.camera_name,
+                    trigger="schedule",
+                    loc=loc,
+                    storage=self.storage,
+                    encoder_cfg=self.encoder_resolver(),
+                )
+                self._broadcast_event_locked({"type": "state", "data": self.status_dict()})
+            return
+
         if rec.trigger == "ai":
             last_activity = self._last_ai_hit_ts
         elif self.ai_enabled and self._last_ai_hit_ts >= rec.start_ts:
@@ -839,14 +1167,12 @@ class CameraSession:
             last_activity = self._last_motion_ts
 
         if (now - last_activity) >= self.motion_cooldown_sec:
-            finished = self._stop_recorder_locked()
+            self._stop_recorder_async_locked()
             self._broadcast_event_locked({"type": "state", "data": self.status_dict()})
-            if finished:
-                self._broadcast_event_locked({"type": "record_saved", "data": finished})
             return
         if (now - rec.start_ts) >= self.motion_max_clip_sec:
             trig = rec.trigger
-            finished = self._stop_recorder_locked()
+            self._stop_recorder_async_locked()
             loc = self.storage.get_active_record_dir()
             self._recorder = Mp4Recorder(
                 ffmpeg_bin=self.ffmpeg_bin,
@@ -863,14 +1189,13 @@ class CameraSession:
                     list(self._last_ai_result.get("detections") or []),
                 )
             self._broadcast_event_locked({"type": "state", "data": self.status_dict()})
-            if finished:
-                self._broadcast_event_locked({"type": "record_saved", "data": finished})
 
     def status_dict(self) -> dict[str, Any]:
         with self._lock:
             self._state_seq += 1
             return {
                 "session_id": self.session_id,
+                "camera_id": self.camera_id,
                 "state_seq": self._state_seq,
                 "state_ts": round(time.time(), 3),
                 "device": self.device,
@@ -887,6 +1212,8 @@ class CameraSession:
                 "motion_enabled": self.motion_enabled,
                 "motion_background_armed": self.motion_background_armed,
                 "motion_schedule_active": self.is_motion_schedule_active(),
+                "record_schedule_enabled": self.record_schedule_enabled,
+                "record_schedule_active": self.is_record_schedule_active(),
                 "motion": self._last_motion_event,
                 "ai_enabled": self.ai_enabled,
                 "ai": self._last_ai_result,
@@ -909,7 +1236,7 @@ class StreamManager:
         self.ffmpeg_bin = ffmpeg_bin
         self.gpu_manager = GpuManager(ffmpeg_bin=self.ffmpeg_bin)
         self.ai_manager = AiManager(data_var=self.storage.data_var)
-        self.notifier = AlertNotifier()
+        self.notifier = AlertNotifier(data_var=self.storage.data_var)
         self.rtsp_manager = RtspManager(
             data_var=self.storage.data_var,
             socket_path=socket_path,
@@ -917,6 +1244,7 @@ class StreamManager:
         )
 
         self._lock = threading.RLock()
+        self._scan_lock = threading.Lock()
         self._sessions: dict[str, CameraSession] = {}
         self._cached_scan: dict[str, Any] = {"cameras": [], "count": 0, "errors": [], "fingerprint": "", "raw_nodes": []}
         self._last_scan_ts = 0.0
@@ -928,24 +1256,41 @@ class StreamManager:
         threading.Thread(target=self._schedule_watchdog_loop, daemon=True).start()
 
     def _schedule_watchdog_loop(self) -> None:
-        while not self._stop_event.wait(15.0):
+        while not self._stop_event.wait(5.0):
             try:
+                now = time.time()
                 settings = self.storage.get_settings()
+                cams = self.get_cameras(force=False).get("cameras", [])
+                cam_devs = {c["device"] for c in cams}
+
                 with self._lock:
+                    for old_dev, sess in list(self._sessions.items()):
+                        if old_dev not in cam_devs and sess.camera_id:
+                            moved = next(
+                                (c for c in cams if c.get("id") == sess.camera_id and c["device"] not in self._sessions),
+                                None,
+                            )
+                            if moved:
+                                self._sessions.pop(old_dev, None)
+                                sess.device = moved["device"]
+                                sess.camera_name = moved.get("name") or sess.camera_name
+                                sess._next_reconnect_ts = 0.0
+                                self._sessions[moved["device"]] = sess
                     sessions = list(self._sessions.values())
+
                 for s in sessions:
                     s.sync_schedule_state()
-                if (
-                    not sessions
-                    and settings.get("motion_background_armed")
-                    and (settings.get("motion_enabled") or settings.get("ai_enabled"))
-                    and is_in_motion_schedule(settings)
-                ):
-                    cams = self.get_cameras(force=False).get("cameras", [])
-                    if cams:
-                        pref = str(settings.get("preferred_device") or "")
-                        target = next((c["device"] for c in cams if c["device"] == pref), cams[0]["device"])
-                        sess = self.get_or_create_session(target)
+                    s.try_reconnect(now)
+
+                for c in cams:
+                    eff = get_effective_camera_settings(settings, str(c.get("id") or ""), c["device"])
+                    armed = bool(
+                        eff.get("motion_background_armed")
+                        and (eff.get("motion_enabled") or eff.get("ai_enabled"))
+                        and is_in_motion_schedule(eff)
+                    )
+                    if armed or is_in_record_schedule(eff):
+                        sess = self.get_or_create_session(c["device"])
                         sess.sync_schedule_state()
             except Exception:
                 pass
@@ -963,18 +1308,48 @@ class StreamManager:
 
     def get_cameras(self, force: bool = False) -> dict[str, Any]:
         now = time.time()
+        settings = self.storage.get_settings()
         with self._lock:
-            prev_fp = self._cached_scan.get("fingerprint", "")
-            if force or (now - self._last_scan_ts) >= 2.0:
-                self._cached_scan = scan_cameras(self.ffmpeg_bin)
-                self._last_scan_ts = now
-                by_dev = {c["device"]: c for c in self._cached_scan["cameras"]}
-                for dev, sess in list(self._sessions.items()):
-                    if dev in by_dev:
-                        sess.camera_name = by_dev[dev]["name"]
-                if prev_fp and self._cached_scan.get("fingerprint") != prev_fp:
-                    self.rtsp_manager.sync(self.storage.get_settings(), self._cached_scan["cameras"], force_restart=True)
-            return dict(self._cached_scan)
+            need_scan = force or (now - self._last_scan_ts) >= 2.0
+            prev_scan = self._cached_scan
+
+        rtsp_sync_cams: list[dict[str, Any]] | None = None
+        if need_scan:
+            with self._scan_lock:
+                with self._lock:
+                    now = time.time()
+                    still_needed = force or (now - self._last_scan_ts) >= 2.0
+                    prev_scan = self._cached_scan
+                if still_needed:
+                    scanned = scan_cameras(self.ffmpeg_bin, cached_scan=prev_scan)
+                    with self._lock:
+                        prev_fp = self._cached_scan.get("fingerprint", "")
+                        self._cached_scan = scanned
+                        self._last_scan_ts = time.time()
+                        if prev_fp and scanned.get("fingerprint") != prev_fp:
+                            rtsp_sync_cams = list(scanned.get("cameras") or [])
+
+        if rtsp_sync_cams is not None:
+            self.rtsp_manager.sync(settings, rtsp_sync_cams, force_restart=True)
+
+        with self._lock:
+            resolved_cams = []
+            for cam in self._cached_scan.get("cameras", []):
+                c_copy = dict(cam)
+                raw_name = c_copy.get("raw_name") or c_copy.get("name") or c_copy["device"]
+                c_copy["raw_name"] = raw_name
+                c_copy["name"] = resolve_camera_name(c_copy, settings)
+                c_copy["custom_name"] = c_copy["name"] if c_copy["name"] != raw_name else ""
+                resolved_cams.append(c_copy)
+            by_dev = {c["device"]: c for c in resolved_cams}
+            for dev, sess in list(self._sessions.items()):
+                if dev in by_dev:
+                    sess.camera_name = by_dev[dev]["name"]
+                    if not sess.camera_id and by_dev[dev].get("id"):
+                        sess.camera_id = str(by_dev[dev]["id"])
+            out = dict(self._cached_scan)
+            out["cameras"] = resolved_cams
+            return out
 
     def get_or_create_session(
         self,
@@ -1009,6 +1384,7 @@ class StreamManager:
                 width=int(width or rec["width"]),
                 height=int(height or rec["height"]),
                 fps=int(fps or rec["fps"]),
+                camera_id=str(cam.get("id") or ""),
             )
             self._sessions[device] = sess
             return sess
@@ -1022,6 +1398,10 @@ class StreamManager:
             "rtsp_enabled",
             "rtsp_port",
             "rtsp_api_port",
+            "rtsp_webrtc_port",
+            "rtsp_webrtc_candidates",
+            "rtsp_audio_enabled",
+            "rtsp_audio_device",
             "rtsp_path_prefix",
             "rtsp_auth_enabled",
             "rtsp_username",
@@ -1029,11 +1409,11 @@ class StreamManager:
         }
         rtsp_changed = any(k in patch for k in rtsp_keys)
         updated = self.storage.update_settings(patch)
+        cams = self.get_cameras(force=False).get("cameras", [])
         with self._lock:
             for sess in self._sessions.values():
                 sess.apply_settings(updated)
-            cams = list(self._cached_scan.get("cameras") or [])
-        if not updated.get("ai_enabled", False):
+        if not updated.get("ai_enabled", False) and not any(s.has_debug_ai_viewer() for s in self._sessions.values()):
             self.ai_manager.stop()
         if rtsp_changed:
             self.rtsp_manager.sync(updated, cams, force_restart=True)
@@ -1160,3 +1540,5 @@ class StreamManager:
             self._sessions.clear()
         self.ai_manager.stop()
         self.rtsp_manager.stop()
+        self.notifier.shutdown(wait=False)
+        self.storage.close()

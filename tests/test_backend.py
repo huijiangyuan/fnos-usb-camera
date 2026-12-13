@@ -10,6 +10,7 @@ import hmac
 import http.client
 import io
 import json
+import os
 import sys
 import tempfile
 import threading
@@ -1339,6 +1340,787 @@ class TestMotionScheduleAndAuth(unittest.TestCase):
         self.assertEqual(code, 200)
         code, d, _ = req("POST", "/api/auth/unlock", {"password": "654321"})
         self.assertEqual(code, 200)
+
+
+class TestV23Upgrades(unittest.TestCase):
+    @staticmethod
+    def _gray_rect_frame(bg: int = 30, rect: tuple[int, int, int, int] | None = None, val: int = 220) -> bytes:
+        w, h = recorder.MotionDetector.FRAME_WIDTH, recorder.MotionDetector.FRAME_HEIGHT
+        buf = bytearray([bg] * (w * h))
+        if rect:
+            x0, y0, x1, y1 = rect
+            for y in range(max(0, y0), min(h, y1)):
+                for x in range(max(0, x0), min(w, x1)):
+                    buf[y * w + x] = val
+        return bytes(buf)
+
+    @staticmethod
+    def _fake_popen():
+        p = mock.MagicMock()
+        p.stdin = mock.MagicMock()
+        p.stdout = None
+        p.poll.return_value = 0
+        p.wait.return_value = 0
+        return p
+
+    def test_motion_detector_roi_boxes_and_light_jump(self) -> None:
+        det = recorder.MotionDetector(sensitivity=60, light_suppression=True)
+        # Left half alert zone (x <= 0.5)
+        det.set_roi_polygons([[[0.0, 0.0], [0.5, 0.0], [0.5, 1.0], [0.0, 1.0]]], invert=False)
+        base = self._gray_rect_frame(bg=20)
+        det.process_frame(base, now=1.0)
+
+        # Motion inside left half (x: 4..20 -> [0.06..0.31]) must trigger and yield boxes within left half
+        left_move = self._gray_rect_frame(bg=20, rect=(4, 12, 20, 32), val=220)
+        res_in = det.process_frame(left_move, now=2.0)
+        self.assertTrue(res_in["triggered"])
+        self.assertGreater(len(res_in["boxes"]), 0)
+        for bx in res_in["boxes"]:
+            self.assertLessEqual(bx["bbox"][2], 0.5625)
+
+        # Reset and move ONLY on right half (x: 40..60) -> ignored by ROI
+        det.reset()
+        det.process_frame(base, now=3.0)
+        right_move = self._gray_rect_frame(bg=20, rect=(40, 12, 60, 36), val=220)
+        res_out = det.process_frame(right_move, now=4.0)
+        self.assertFalse(res_out["triggered"])
+        self.assertEqual(res_out["changed_ratio"], 0.0)
+        self.assertEqual(res_out["boxes"], [])
+
+        # Uniform light jump across ROI -> suppressed with empty boxes
+        det.reset()
+        det.process_frame(base, now=5.0)
+        bright = self._gray_rect_frame(bg=190)
+        res_light = det.process_frame(bright, now=6.0)
+        self.assertTrue(res_light["light_jump"])
+        self.assertFalse(res_light["triggered"])
+        self.assertEqual(res_light["boxes"], [])
+
+    def test_scheduled_recording_modes_and_timeline_tag(self) -> None:
+        # Time window helper checks
+        self.assertFalse(storage.is_in_record_schedule({"record_schedule_enabled": False}, now_dt=dt.datetime(2026, 12, 12, 10, 0)))
+        st_cfg = {
+            "record_schedule_enabled": True,
+            "record_schedule_start": "09:00",
+            "record_schedule_end": "18:00",
+            "record_schedule_days": [5],  # Saturday
+        }
+        self.assertTrue(storage.is_in_record_schedule(st_cfg, now_dt=dt.datetime(2026, 12, 12, 10, 0)))
+        self.assertFalse(storage.is_in_record_schedule(st_cfg, now_dt=dt.datetime(2026, 12, 13, 10, 0)))
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        p = Path(tmp.name)
+        st = storage.StorageManager(etc_dir=str(p), data_var=str(p), share_paths="", accessible_paths="")
+        st.update_settings({"record_schedule_enabled": True, "record_schedule_mode": "continuous", "record_segment_sec": 60})
+
+        sess = stream_manager.CameraSession(
+            device="/dev/video0",
+            camera_name="门口走廊",
+            ffmpeg_bin="/usr/bin/ffmpeg",
+            storage=st,
+            encoder_resolver=lambda: {"encoder": "libx264", "device": ""},
+            ai_manager=ai_detector.AiManager(data_var=p),
+        )
+        sess._running = True
+        sess._gen = 1
+
+        # Continuous mode auto-starts trigger="schedule" when window is active
+        with (
+            mock.patch("recorder.subprocess.Popen", return_value=self._fake_popen()),
+            mock.patch.object(sess, "is_record_schedule_active", return_value=True),
+        ):
+            self.assertTrue(sess.should_run())
+            with sess._lock:
+                sess._ensure_scheduled_recorder_locked(time.time())
+            self.assertIsNotNone(sess._recorder)
+            self.assertEqual(sess._recorder.trigger, "schedule")
+            self.assertTrue(sess._recorder.filename.startswith("SCH_"))
+
+        # Outside window stops active schedule recorder asynchronously
+        stop_done = threading.Event()
+
+        def _fake_stop():
+            stop_done.set()
+            return None
+
+        with (
+            mock.patch.object(sess, "is_record_schedule_active", return_value=False),
+            mock.patch.object(sess._recorder, "stop", side_effect=_fake_stop) as stop_mock,
+        ):
+            with sess._lock:
+                sess._check_motion_clip_timers_locked(time.time())
+            self.assertIsNone(sess._recorder)
+            self.assertTrue(stop_done.wait(timeout=2.0))
+            stop_mock.assert_called_once()
+
+        # Motion-only scheduled mode: static frame keeps recorder None; motion starts trigger="schedule"
+        st.update_settings({"record_schedule_mode": "motion_only"})
+        with (
+            mock.patch("recorder.subprocess.Popen", return_value=self._fake_popen()),
+            mock.patch.object(sess, "is_record_schedule_active", return_value=True),
+        ):
+            sess.apply_settings(st.get_settings())
+            base = self._gray_rect_frame(bg=20)
+            sess._handle_motion_frame(base, 1, source_frame=b"\xff\xd8A\xff\xd9")
+            self.assertIsNone(sess._recorder)
+            moved = self._gray_rect_frame(bg=20, rect=(5, 5, 35, 35), val=230)
+            sess._handle_motion_frame(moved, 1, source_frame=b"\xff\xd8B\xff\xd9")
+            self.assertIsNotNone(sess._recorder)
+            self.assertEqual(sess._recorder.trigger, "schedule")
+            sess._recorder.stop()
+            sess._recorder = None
+        with sess._lock:
+            sess._stop_motion_sampler_locked()
+
+        # Timeline reconciliation recognizes SCH_* file under "schedule" tag
+        rec_dir = Path(st.get_active_record_dir().path)
+        (rec_dir / "SCH_20261212_100000_video0.mp4").write_bytes(b"\x00\x00\x00\x20ftypmp42")
+        tl = st.list_timeline(tags=["schedule"])
+        self.assertEqual(tl["counts"]["schedule"], 1)
+        self.assertEqual(len(tl["items"]), 1)
+        self.assertEqual(tl["items"][0]["trigger"], "schedule")
+        self.assertIn("schedule", tl["items"][0]["tags"])
+
+    def test_custom_camera_aliases_resolution(self) -> None:
+        aliases = storage.normalize_camera_aliases({" usb-cam-1 ": "  客厅正门  ", "": "ignored", "dev2": ""})
+        self.assertEqual(aliases, {"usb-cam-1": "客厅正门"})
+
+        cam = {"id": "usb-cam-1", "device": "/dev/video0", "raw_name": "HD USB Camera", "name": "HD USB Camera"}
+        self.assertEqual(storage.resolve_camera_name(cam, {"camera_aliases": aliases}), "客厅正门")
+        cam_fallback = {"id": "other", "device": "/dev/video0", "raw_name": "HD USB Camera", "name": "HD USB Camera"}
+        self.assertEqual(storage.resolve_camera_name(cam_fallback, {"camera_aliases": {"/dev/video0": "走廊机位"}}), "走廊机位")
+        self.assertEqual(storage.resolve_camera_name(cam_fallback, {"camera_aliases": {}}), "HD USB Camera")
+
+    def test_target_frame_binding_annotate_clip_and_wecom_video(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        p = Path(tmp.name)
+        st = storage.StorageManager(etc_dir=str(p), data_var=str(p), share_paths="", accessible_paths="")
+        st.update_settings({"ai_enabled": True, "motion_enabled": False, "notify_enabled": True})
+        n = notifier.AlertNotifier()
+        sess = stream_manager.CameraSession(
+            device="/dev/video0",
+            camera_name="前门",
+            ffmpeg_bin="/usr/bin/ffmpeg",
+            storage=st,
+            encoder_resolver=lambda: {"encoder": "libx264", "device": ""},
+            ai_manager=ai_detector.AiManager(data_var=p),
+            notifier=n,
+        )
+        sess._running = True
+        sess._gen = 1
+
+        target_frame = b"\xff\xd8EXACT_TARGET_FRAME\xff\xd9"
+        sess.latest_frame = b"\xff\xd8NEWER_EMPTY_FRAME\xff\xd9"
+        det_res = {"detections": [{"tag": "person", "label": "人形", "score": 0.93, "bbox": [0.1, 0.2, 0.4, 0.8]}], "tags": ["person"], "ms": 11}
+
+        with (
+            mock.patch("recorder.subprocess.Popen", return_value=self._fake_popen()),
+            mock.patch.object(n, "dispatch_event", return_value=True) as disp_mock,
+        ):
+            sess._on_ai_result(det_res, 1, source_frame=target_frame)
+        if sess._recorder:
+            sess._recorder.stop()
+
+        disp_mock.assert_called_once()
+        self.assertEqual(disp_mock.call_args.kwargs["jpeg_bytes"], target_frame)
+        self.assertEqual(disp_mock.call_args.kwargs["boxes"], [[0.1, 0.2, 0.4, 0.8]])
+        self.assertEqual(disp_mock.call_args.kwargs["video_collector"], sess.collect_alert_clip_frames)
+
+        # Verify WeCom file upload + file message sequence
+        seen_urls: list[str] = []
+
+        class FakeResp:
+            def __init__(self, body: bytes) -> None:
+                self._body = body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+            def read(self) -> bytes:
+                return self._body
+
+        def fake_urlopen(req, timeout=10.0):
+            seen_urls.append(req.full_url)
+            if "upload_media" in req.full_url:
+                self.assertIn(b"filename=\"alert.mp4\"", req.data)
+                return FakeResp(b'{"errcode": 0, "errmsg": "ok", "type": "file", "media_id": "MEDIA_123"}')
+            payload = json.loads(req.data.decode("utf-8"))
+            self.assertEqual(payload, {"msgtype": "file", "file": {"media_id": "MEDIA_123"}})
+            return FakeResp(b'{"errcode": 0, "errmsg": "ok"}')
+
+        with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            ok, msg = notifier.send_wecom_file(
+                "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=TEST_SECRET_KEY",
+                filename="alert.mp4",
+                file_bytes=b"\x00\x00\x00\x20ftypisomMOCKVIDEO",
+            )
+        self.assertTrue(ok, msg)
+        self.assertEqual(len(seen_urls), 2)
+        self.assertIn("type=file", seen_urls[0])
+
+    def test_v4l2_ptz_abi_probe_and_control(self) -> None:
+        self.assertEqual(ctypes.sizeof(v4l2_probe.V4L2QueryCtrl), 68)
+        self.assertEqual(ctypes.sizeof(v4l2_probe.V4L2Control), 8)
+
+        # Simulated UVC device with Pan/Tilt/Zoom absolute controls + one broken control (min==max)
+        state_ctrls = {
+            v4l2_probe.V4L2_CID_PAN_ABSOLUTE: (-36000, 36000, 3600, 0, 0, 0),
+            v4l2_probe.V4L2_CID_TILT_ABSOLUTE: (-18000, 18000, 3600, 0, 0, 0),
+            v4l2_probe.V4L2_CID_ZOOM_ABSOLUTE: (100, 400, 10, 100, 0, 100),
+            v4l2_probe.V4L2_CID_PAN_SPEED: (0, 0, 1, 0, v4l2_probe.V4L2_CTRL_FLAG_DISABLED, 0),
+        }
+        cur_vals = {cid: v[5] for cid, v in state_ctrls.items()}
+
+        def fake_ioctl(_fd, req, arg):
+            if req == v4l2_probe.VIDIOC_QUERYCTRL:
+                cid = int(arg.id)
+                if cid not in state_ctrls:
+                    raise OSError("not supported")
+                mn, mx, step, df, flg, _ = state_ctrls[cid]
+                arg.minimum = mn
+                arg.maximum = mx
+                arg.step = step
+                arg.default_value = df
+                arg.flags = flg
+                return 0
+            if req == v4l2_probe.VIDIOC_G_CTRL:
+                cid = int(arg.id)
+                if cid not in cur_vals:
+                    raise OSError("not readable")
+                arg.value = cur_vals[cid]
+                return 0
+            if req == v4l2_probe.VIDIOC_S_CTRL:
+                cid = int(arg.id)
+                if cid not in cur_vals:
+                    raise OSError("not writable")
+                mn, mx, *_ = state_ctrls[cid]
+                cur_vals[cid] = max(mn, min(mx, int(arg.value)))
+                return 0
+            raise OSError("unsupported ioctl")
+
+        with (
+            mock.patch("v4l2_probe.os.path.exists", return_value=True),
+            mock.patch("v4l2_probe.os.open", return_value=99),
+            mock.patch("v4l2_probe.os.close"),
+            mock.patch("v4l2_probe.fcntl.ioctl", side_effect=fake_ioctl),
+        ):
+            caps = v4l2_probe.get_ptz_status("/dev/video0")
+            self.assertTrue(caps["supported"])
+            self.assertEqual(caps["pan"]["mode"], "absolute")
+            self.assertEqual(caps["zoom"]["value"], 100)
+
+            after_right = v4l2_probe.control_ptz("/dev/video0", "right", step_scale=2)
+            self.assertGreater(after_right["pan"]["value"], 0)
+            after_zoom = v4l2_probe.control_ptz("/dev/video0", "zoom_in", step_scale=1)
+            self.assertGreater(after_zoom["zoom"]["value"], 100)
+            after_reset = v4l2_probe.control_ptz("/dev/video0", "reset")
+            self.assertEqual(after_reset["pan"]["value"], 0)
+            self.assertEqual(after_reset["zoom"]["value"], 100)
+
+        # Non-PTZ camera returns supported=False and rejects control_ptz
+        with (
+            mock.patch("v4l2_probe.os.path.exists", return_value=True),
+            mock.patch("v4l2_probe.os.open", return_value=99),
+            mock.patch("v4l2_probe.os.close"),
+            mock.patch("v4l2_probe.fcntl.ioctl", side_effect=OSError("no ptz")),
+        ):
+            no_caps = v4l2_probe.get_ptz_status("/dev/video0")
+            self.assertFalse(no_caps["supported"])
+            with self.assertRaises(ValueError):
+                v4l2_probe.control_ptz("/dev/video0", "left")
+
+    def test_preview_debug_mode_isolation(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        p = Path(tmp.name)
+        st = storage.StorageManager(etc_dir=str(p), data_var=str(p), share_paths="", accessible_paths="")
+        st.update_settings({"motion_enabled": False, "ai_enabled": False, "notify_enabled": True})
+        n = notifier.AlertNotifier()
+        ai_mgr = ai_detector.AiManager(data_var=p)
+        sess = stream_manager.CameraSession(
+            device="/dev/video0",
+            camera_name="客厅",
+            ffmpeg_bin="/usr/bin/ffmpeg",
+            storage=st,
+            encoder_resolver=lambda: {"encoder": "libx264", "device": ""},
+            ai_manager=ai_mgr,
+            notifier=n,
+        )
+        sess._running = True
+        sess._gen = 1
+        ch = stream_manager.ViewerChannel("v-dbg")
+        sess._viewers["v-dbg"] = ch
+
+        with mock.patch("recorder.subprocess.Popen", return_value=self._fake_popen()):
+            sess.set_viewer_debug("v-dbg", debug_motion=True, debug_ai=True)
+            self.assertTrue(sess._needs_motion_sampler_locked())
+            if sess._motion_sampler:
+                sess._motion_sampler.stop()
+                sess._motion_sampler = None
+
+        base = self._gray_rect_frame(bg=20)
+        moved = self._gray_rect_frame(bg=20, rect=(5, 5, 30, 30), val=220)
+        with mock.patch.object(n, "dispatch_event") as disp_mock:
+            sess._handle_motion_frame(base, 1)
+            sess._handle_motion_frame(moved, 1)
+            sess._on_ai_result(
+                {"detections": [{"tag": "person", "label": "人形", "score": 0.88, "bbox": [0.2, 0.2, 0.5, 0.9]}], "tags": ["person"], "ms": 20},
+                1,
+                source_frame=b"\xff\xd8DBG\xff\xd9",
+            )
+            disp_mock.assert_not_called()
+
+        self.assertIsNone(sess._recorder)
+        events = ch.pop_events()
+        motion_evs = [e for e in events if e.get("type") == "motion"]
+        ai_evs = [e for e in events if e.get("type") == "ai_detections"]
+        self.assertTrue(any(e["data"].get("debug_only") and len(e["data"].get("boxes", [])) > 0 for e in motion_evs))
+        self.assertTrue(any(e["data"].get("debug_only") and len(e["data"].get("detections", [])) == 1 for e in ai_evs))
+
+        sess.set_viewer_debug("v-dbg", debug_motion=False, debug_ai=False)
+        self.assertFalse(sess._needs_motion_sampler_locked())
+
+
+class TestV24Optimizations(unittest.TestCase):
+    def test_sqlite_migration_and_dir_mtime_cache(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        p = Path(tmp.name)
+        rec_dir = p / "rec"
+        rec_dir.mkdir(parents=True, exist_ok=True)
+
+        # Pre-populate legacy recordings.json with 3,050 entries (> old 3000 JSON cap)
+        legacy_items = []
+        for idx in range(3050):
+            fname = f"REC_20261213_000000_{idx:04d}.mp4"
+            legacy_items.append(
+                {
+                    "id": f"default:records:{fname}",
+                    "kind": "video",
+                    "dir_id": "default:records",
+                    "filename": fname,
+                    "start_ts": 1797177600.0 + idx,
+                    "duration": 12.0,
+                    "size_bytes": 1024,
+                    "date": "2026-12-13",
+                    "device": "/dev/video0",
+                    "trigger": "motion",
+                    "tags": ["motion"],
+                }
+            )
+        (p / "recordings.json").write_text(json.dumps(legacy_items), encoding="utf-8")
+
+        st = storage.StorageManager(etc_dir=str(p), data_var=str(p), share_paths="", accessible_paths="")
+        st.update_settings({"record_dir_id": "custom:records", "custom_record_path": str(rec_dir)})
+        self.assertTrue((p / "recordings.db").exists())
+        rows = st._query_sqlite_all_locked()
+        self.assertEqual(len(rows), 3050)
+
+        # Create real file & ensure dir mtime cache skips redundant iterdir scans
+        sample_mp4 = rec_dir / "MAN_20261213_120000_video0.mp4"
+        sample_mp4.write_bytes(b"\x00\x00\x00\x20ftypmp42")
+        first = st.reconcile_and_list_recordings(date_str="2026-12-13")
+        self.assertEqual(first["total"], 1)
+        with mock.patch.object(Path, "iterdir", side_effect=AssertionError("should skip iterdir when dir unchanged")):
+            cached = st.reconcile_and_list_recordings(date_str="2026-12-13")
+            self.assertEqual(cached["total"], 1)
+        st.close()
+
+    def test_timeline_pagination_and_orphan_thumb_cleanup(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        p = Path(tmp.name)
+        st = storage.StorageManager(etc_dir=str(p), data_var=str(p), share_paths="", accessible_paths="")
+        rec_dir = Path(st.get_active_record_dir().path)
+        cap_dir = Path(st.get_active_capture_dir().path)
+        today = dt.datetime.now().strftime("%Y-%m-%d")
+        tag_date = dt.datetime.now().strftime("%Y%m%d")
+
+        for i in range(4):
+            (rec_dir / f"MAN_{tag_date}_100{i}00_video0.mp4").write_bytes(b"\x00\x00\x00\x20ftypmp42")
+        snap = cap_dir / f"CAP_{tag_date}_100500_video0.jpg"
+        snap.write_bytes(b"\xff\xd8JPEG_BODY\xff\xd9")
+
+        thumbs_dir = rec_dir / ".thumbs"
+        thumbs_dir.mkdir(exist_ok=True)
+        valid_thumb = thumbs_dir / f"MAN_{tag_date}_100000_video0.jpg"
+        orphan_thumb = thumbs_dir / "DELETED_CLIP.jpg"
+        valid_thumb.write_bytes(b"\xff\xd8T1\xff\xd9")
+        orphan_thumb.write_bytes(b"\xff\xd8ORPHAN\xff\xd9")
+        old_ts = time.time() - 60.0
+        os.utime(orphan_thumb, (old_ts, old_ts))
+
+        page1 = st.list_timeline(date_str=today, limit=2, offset=0)
+        self.assertEqual(len(page1["items"]), 2)
+        self.assertEqual(len(page1["ruler_items"]), 5)
+        self.assertTrue(page1["has_more"])
+        self.assertEqual(page1["total"], 5)
+
+        page2 = st.list_timeline(date_str=today, limit=2, offset=2)
+        self.assertEqual(len(page2["items"]), 2)
+        self.assertTrue(page2["has_more"])
+
+        page3 = st.list_timeline(date_str=today, limit=2, offset=4)
+        self.assertEqual(len(page3["items"]), 1)
+        self.assertFalse(page3["has_more"])
+
+        # Reconcile cleans orphan thumbnails while preserving active ones
+        self.assertTrue(valid_thumb.exists())
+        self.assertFalse(orphan_thumb.exists())
+        st.close()
+
+    def test_per_camera_profiles_and_session_effective_settings(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        p = Path(tmp.name)
+        st = storage.StorageManager(etc_dir=str(p), data_var=str(p), share_paths="", accessible_paths="")
+        st.update_settings({"motion_sensitivity": 40, "motion_enabled": False})
+        st.update_settings(
+            {
+                "camera_profile_patch": {
+                    "key": "usb-cam-A",
+                    "patch": {"motion_sensitivity": 88, "motion_enabled": True, "motion_background_armed": True},
+                }
+            }
+        )
+        eff_a = storage.get_effective_camera_settings(st.get_settings(), "usb-cam-A", "/dev/video0")
+        eff_b = storage.get_effective_camera_settings(st.get_settings(), "usb-cam-B", "/dev/video2")
+        self.assertEqual(eff_a["motion_sensitivity"], 88)
+        self.assertTrue(eff_a["motion_enabled"])
+        self.assertEqual(eff_b["motion_sensitivity"], 40)
+        self.assertFalse(eff_b["motion_enabled"])
+
+        sess_a = stream_manager.CameraSession(
+            device="/dev/video0",
+            camera_name="Front",
+            ffmpeg_bin="/usr/bin/ffmpeg",
+            storage=st,
+            encoder_resolver=lambda: {"encoder": "libx264", "device": ""},
+            ai_manager=ai_detector.AiManager(data_var=p),
+            camera_id="usb-cam-A",
+        )
+        self.assertTrue(sess_a.motion_enabled)
+        self.assertEqual(sess_a._detector.sensitivity, 88)
+
+        # Reset profile back to global defaults
+        updated = st.update_settings({"camera_profile_patch": {"key": "usb-cam-A", "reset": True}})
+        sess_a.apply_settings(updated)
+        self.assertFalse(sess_a.motion_enabled)
+        self.assertEqual(sess_a._detector.sensitivity, 40)
+        st.close()
+
+    def test_viewer_channel_condition_and_paused_bg(self):
+        ch = stream_manager.ViewerChannel("v-cond")
+        ch.push_frame(b"\xff\xd8F1\xff\xd9")
+        f1, evs1, seq1 = ch.wait_next(timeout=0.5, last_frame_seq=0)
+        self.assertEqual(f1, b"\xff\xd8F1\xff\xd9")
+        self.assertEqual(evs1, [])
+        self.assertEqual(seq1, 1)
+
+        ch.set_paused_bg(True)
+        ch.push_frame(b"\xff\xd8F2\xff\xd9")
+        f2, _evs2, seq2 = ch.wait_next(timeout=0.08, last_frame_seq=seq1)
+        self.assertIsNone(f2)
+        self.assertEqual(seq2, seq1)
+
+        # Events still wake up immediately even while backgrounded
+        ch.push_event({"type": "state", "data": {"running": True}})
+        f3, evs3, _seq3 = ch.wait_next(timeout=0.2, last_frame_seq=seq1)
+        self.assertIsNone(f3)
+        self.assertEqual(len(evs3), 1)
+        ch.set_paused_bg(False)
+        ch.push_frame(b"\xff\xd8F3\xff\xd9")
+        f4, _evs4, seq4 = ch.wait_next(timeout=0.2, last_frame_seq=seq1)
+        self.assertEqual(f4, b"\xff\xd8F3\xff\xd9")
+        self.assertGreater(seq4, seq1)
+
+    def test_ssrf_url_validation(self):
+        with self.assertRaises(ValueError):
+            storage.validate_remote_http_url("http://192.168.1.10/model.onnx")
+        with self.assertRaises(ValueError):
+            storage.validate_remote_http_url("http://127.0.0.1:8080/go2rtc")
+        with self.assertRaises(ValueError):
+            storage.validate_remote_http_url("http://169.254.169.254/latest/meta-data/")
+        with self.assertRaises(ValueError):
+            storage.validate_remote_http_url("file:///etc/passwd")
+        with mock.patch("socket.getaddrinfo", return_value=[(2, 1, 6, "", ("93.184.216.34", 443))]):
+            res = storage.validate_remote_http_url("https://example.com/yolov8n.onnx")
+            self.assertEqual(res, "https://example.com/yolov8n.onnx")
+
+    def test_auth_media_ticket_isolation_and_rate_prune(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        am = auth_manager.AuthManager(data_var=Path(tmp.name))
+        ticket, ttl = am.issue_media_ticket(auth_version=2, ttl_sec=30, now=1000.0)
+        self.assertEqual(ttl, 30)
+        self.assertTrue(am.verify_media_ticket(ticket, expected_version=2, now=1010.0))
+        self.assertFalse(am.verify_media_ticket(ticket, expected_version=2, now=1031.0))
+        self.assertFalse(am.verify_media_ticket(ticket, expected_version=1, now=1010.0))
+        # Media ticket must NEVER pass normal session token verification
+        self.assertFalse(am.verify_token(ticket, expected_version=2, now=1010.0))
+
+        # Rate limiter map caps memory size at <= 512
+        for i in range(600):
+            am.record_failure(f"10.0.{i // 256}.{i % 256}", now=2000.0 + i * 0.01)
+        self.assertLessEqual(len(am._failures), 512)
+
+    def test_http_handler_head_413_and_media_ticket_routing(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        p = Path(tmp.name)
+        st = storage.StorageManager(etc_dir=str(p), data_var=str(p), share_paths="", accessible_paths="")
+        st.update_settings(
+            {
+                "auth_enabled": True,
+                "auth_password_hash": auth_manager.hash_password("123456"),
+                "auth_session_minutes": 0,
+                "auth_version": 3,
+            },
+            allow_auth_keys=True,
+        )
+        cap_dir = Path(st.get_active_capture_dir().path)
+        (cap_dir / "CAP_20261213_120000_video0.jpg").write_bytes(b"\xff\xd8HELLO\xff\xd9")
+
+        with mock.patch.object(v4l2_probe, "scan_cameras", return_value={"cameras": [], "count": 0, "errors": [], "fingerprint": "", "raw_nodes": []}):
+            streams = stream_manager.StreamManager(storage=st, ffmpeg_bin="/usr/bin/ffmpeg")
+        ctx = srv_main.AppContext(www_dir=p, gateway_prefix="/app/usb-camera", storage=st, streams=streams)
+        httpd = srv_main.ThreadingHTTPServer(("127.0.0.1", 0), srv_main.CameraHTTPHandler, ctx)
+        port = httpd.server_address[1]
+        th = threading.Thread(target=httpd.serve_forever, daemon=True)
+        th.start()
+        self.addCleanup(httpd.shutdown)
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(streams.shutdown)
+
+        # 1. HEAD /api/settings unauthorized -> 401
+        c1 = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        c1.request("HEAD", "/app/usb-camera/api/settings")
+        r1 = c1.getresponse()
+        r1.read()
+        c1.close()
+        self.assertEqual(r1.status, 401)
+
+        # 2. Issue short-lived media ticket; rejected on /api/settings, accepted on /api/captures/file
+        ticket, _ttl = ctx.auth.issue_media_ticket(auth_version=3, ttl_sec=30)
+        c2 = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        c2.request("GET", f"/app/usb-camera/api/settings?ticket={ticket}")
+        r2 = c2.getresponse()
+        r2.read()
+        c2.close()
+        self.assertEqual(r2.status, 401)
+
+        c3 = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        c3.request(
+            "GET",
+            f"/app/usb-camera/api/captures/file?dir=default%3Acaptures&name=CAP_20261213_120000_video0.jpg&ticket={ticket}",
+        )
+        r3 = c3.getresponse()
+        body3 = r3.read()
+        c3.close()
+        self.assertEqual(r3.status, 200)
+        self.assertEqual(body3, b"\xff\xd8HELLO\xff\xd9")
+
+        # 3. Authenticated POST /api/auth/ticket with JSON body followed by GET /api/status on SAME keep-alive socket must not 501
+        sess_tok, _ = ctx.auth.issue_token(auth_version=3, session_minutes=10)
+        ka = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        ka.request(
+            "POST",
+            "/app/usb-camera/api/auth/ticket",
+            body="{}",
+            headers={"Content-Type": "application/json", "X-Auth-Token": sess_tok},
+        )
+        rt = ka.getresponse()
+        bt = json.loads(rt.read().decode("utf-8"))
+        self.assertEqual(rt.status, 200)
+        self.assertTrue(bt.get("ok"))
+        ka.request("GET", "/app/usb-camera/api/status", headers={"X-Auth-Token": sess_tok})
+        rs = ka.getresponse()
+        bs = json.loads(rs.read().decode("utf-8"))
+        self.assertEqual(rs.status, 200)
+        self.assertTrue(bs.get("ok"))
+        ka.close()
+
+        # 4. Authenticated POST with >1MB payload returns HTTP 413 cleanly
+        c4 = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        c4.putrequest("POST", "/app/usb-camera/api/settings")
+        c4.putheader("Content-Type", "application/json")
+        c4.putheader("Content-Length", str(1024 * 1024 + 32))
+        c4.putheader("X-Auth-Token", sess_tok)
+        c4.endheaders()
+        r4 = c4.getresponse()
+        r4.read()
+        c4.close()
+        self.assertEqual(r4.status, 413)
+
+        # 4. Content-Disposition sanitization
+        self.assertEqual(srv_main.CameraHTTPHandler._safe_download_filename('a"\r\nX-Evil: 1.jpg'), "a___X-Evil: 1.jpg")
+
+    def test_alert_notifier_persistence_retry_and_compression(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        p = Path(tmp.name)
+
+        n1 = notifier.AlertNotifier(data_var=p)
+        n1._record_history("wecom", "motion", "FrontCam", True, True, "企业微信图文发送成功")
+        n1.shutdown(wait=False)
+        self.assertTrue((p / "notify_history.json").exists())
+
+        n2 = notifier.AlertNotifier(data_var=p)
+        st = n2.get_status({"notify_enabled": True, "notify_wecom_enabled": True, "notify_wecom_webhook": "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=abc"})
+        self.assertEqual(st["sent_count"], 1)
+        self.assertEqual(len(st["history"]), 1)
+        self.assertEqual(st["history"][0]["camera_name"], "FrontCam")
+        n2.shutdown(wait=False)
+
+        # Transient retry on 503 followed by 200 success
+        ok_resp = mock.MagicMock()
+        ok_resp.__enter__.return_value = ok_resp
+        ok_resp.status = 200
+        ok_resp.read.return_value = b'{"errcode":0,"errmsg":"ok"}'
+        err_503 = notifier.urllib.error.HTTPError("https://qyapi.weixin.qq.com/x", 503, "Service Unavailable", {}, None)
+        with (
+            mock.patch("notifier.urllib.request.urlopen", side_effect=[err_503, ok_resp]) as url_mock,
+            mock.patch("notifier.time.sleep"),
+        ):
+            ok_post, parsed, _err = notifier._post_json("https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=x", {"msgtype": "text"})
+            self.assertTrue(ok_post)
+            self.assertEqual(parsed.get("errcode"), 0)
+            self.assertEqual(url_mock.call_count, 2)
+
+        # Progressive compression scales >2MB JPEG down cleanly
+        big_jpg = b"\xff\xd8" + b"\x00" * (2 * 1024 * 1024 + 512) + b"\xff\xd9"
+        fake_proc = mock.Mock(returncode=0, stdout=b"\xff\xd8" + b"\x11" * 150000 + b"\xff\xd9")
+        with mock.patch("notifier.subprocess.run", return_value=fake_proc) as run_mock:
+            out = notifier.compress_jpeg_for_wecom("/usr/bin/ffmpeg", big_jpg)
+            self.assertLessEqual(len(out), notifier.MAX_WECOM_IMAGE_BYTES)
+            run_mock.assert_called_once()
+
+    def test_ai_result_respects_roi_polygons_and_invert(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        p = Path(tmp.name)
+        st = storage.StorageManager(etc_dir=str(p), data_var=str(p), share_paths="", accessible_paths="")
+        st.update_settings(
+            {
+                "ai_enabled": True,
+                "ai_filter_mode": "filter_record",
+                "motion_roi_polygons": [[[0.4, 0.4], [0.9, 0.4], [0.9, 0.9], [0.4, 0.9]]],
+                "motion_roi_invert": False,
+                "notify_enabled": True,
+                "notify_wecom_enabled": True,
+                "notify_wecom_webhook": "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=test",
+            }
+        )
+        n = notifier.AlertNotifier(data_var=p)
+        self.addCleanup(lambda: n.shutdown(wait=False))
+        sess = stream_manager.CameraSession(
+            device="/dev/video0",
+            camera_name="Front",
+            ffmpeg_bin="/usr/bin/ffmpeg",
+            storage=st,
+            encoder_resolver=lambda: {"encoder": "libx264", "device": ""},
+            ai_manager=ai_detector.AiManager(data_var=p),
+            notifier=n,
+        )
+        sess._running = True
+        sess._gen = 1
+
+        with mock.patch.object(n, "dispatch_event") as disp_mock:
+            # 1. Person outside ROI -> ignored for tags, recording & alerts; marked outside_roi
+            sess._on_ai_result(
+                {"detections": [{"tag": "person", "label": "人形", "score": 0.91, "bbox": [0.05, 0.05, 0.2, 0.3]}], "tags": ["person"], "ms": 12},
+                1,
+                source_frame=b"\xff\xd8OUT\xff\xd9",
+            )
+            disp_mock.assert_not_called()
+            self.assertIsNone(sess._recorder)
+            self.assertEqual(sess._last_ai_result["tags"], [])
+            self.assertTrue(sess._last_ai_result["detections"][0].get("outside_roi"))
+
+            # 2. Person inside ROI -> triggers tag, recording & alert dispatch
+            with mock.patch("recorder.subprocess.Popen", return_value=mock.Mock(stdin=mock.Mock(), poll=mock.Mock(return_value=None))):
+                sess._on_ai_result(
+                    {"detections": [{"tag": "person", "label": "人形", "score": 0.89, "bbox": [0.5, 0.5, 0.7, 0.85]}], "tags": ["person"], "ms": 15},
+                    1,
+                    source_frame=b"\xff\xd8IN\xff\xd9",
+                )
+            disp_mock.assert_called_once()
+            self.assertEqual(sess._last_ai_result["tags"], ["person"])
+            self.assertFalse(sess._last_ai_result["detections"][0].get("outside_roi"))
+            with sess._lock:
+                if sess._recorder:
+                    sess._recorder.stop()
+                    sess._recorder = None
+
+            # 3. Inverted ROI (ignore zone): inside polygon suppressed, outside polygon dispatches
+            disp_mock.reset_mock()
+            sess.apply_settings(st.update_settings({"motion_roi_invert": True}))
+            sess._on_ai_result(
+                {"detections": [{"tag": "person", "label": "人形", "score": 0.9, "bbox": [0.5, 0.5, 0.7, 0.85]}], "tags": ["person"], "ms": 11},
+                1,
+                source_frame=b"\xff\xd8IGN\xff\xd9",
+            )
+            disp_mock.assert_not_called()
+            self.assertTrue(sess._last_ai_result["detections"][0].get("outside_roi"))
+
+            with mock.patch("recorder.subprocess.Popen", return_value=mock.Mock(stdin=mock.Mock(), poll=mock.Mock(return_value=None))):
+                sess._on_ai_result(
+                    {"detections": [{"tag": "person", "label": "人形", "score": 0.88, "bbox": [0.05, 0.05, 0.2, 0.3]}], "tags": ["person"], "ms": 14},
+                    1,
+                    source_frame=b"\xff\xd8ALLOW\xff\xd9",
+                )
+            disp_mock.assert_called_once()
+            with sess._lock:
+                if sess._recorder:
+                    sess._recorder.stop()
+                    sess._recorder = None
+        st.close()
+
+    def test_motion_detector_median_exposure_drift_compensation(self):
+        # Sensitivity 75 -> pixel_thresh = 20, ratio_thresh = 0.03225
+        # Half pixels +22 (crosses 20) and half +16 (stays < 20) gives raw changed_ratio=0.50 (< 0.65 light_jump)
+        # Median drift compensation absorbs AE drift while preserving genuine local motion in ROI
+        det = recorder.MotionDetector(
+            sensitivity=75,
+            light_suppression=True,
+            roi_polygons=[[[0.4, 0.4], [0.95, 0.4], [0.95, 0.95], [0.4, 0.95]]],
+            roi_invert=False,
+        )
+        base = bytes([40] * recorder.MotionDetector.FRAME_BYTES)
+        det.process_frame(base, now=10.0)
+
+        drift = bytearray(base)
+        for y in range(recorder.MotionDetector.FRAME_HEIGHT):
+            for x in range(recorder.MotionDetector.FRAME_WIDTH):
+                drift[y * 64 + x] = 62 if (x % 2 == 0) else 56
+        r_drift = det.process_frame(bytes(drift), now=10.5)
+        self.assertFalse(r_drift["triggered"])
+        self.assertGreaterEqual(r_drift["global_shift"], 16.0)
+
+        # Reset baseline to base, add AE drift + genuine local motion INSIDE ROI -> must trigger
+        det.reset()
+        det.process_frame(base, now=20.0)
+        in_roi_move = bytearray(drift)
+        for y in range(26, 36):
+            for x in range(36, 48):
+                in_roi_move[y * 64 + x] = 180
+        r_move = det.process_frame(bytes(in_roi_move), now=20.5)
+        self.assertTrue(r_move["triggered"])
+
+        # Same magnitude local motion OUTSIDE ROI -> must NOT trigger
+        det.reset()
+        det.process_frame(base, now=30.0)
+        out_roi_move = bytearray(drift)
+        for y in range(2, 16):
+            for x in range(2, 20):
+                out_roi_move[y * 64 + x] = 200
+        r_out = det.process_frame(bytes(out_roi_move), now=30.5)
+        self.assertFalse(r_out["triggered"])
 
 
 if __name__ == "__main__":

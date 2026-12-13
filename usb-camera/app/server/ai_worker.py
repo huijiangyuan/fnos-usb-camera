@@ -7,6 +7,7 @@ import argparse
 import base64
 import io
 import json
+import os
 import sys
 import time
 from typing import Any
@@ -75,7 +76,12 @@ def run_detect(
     targets: set[str],
 ) -> dict[str, Any]:
     t0 = time.monotonic()
-    img = Image.open(io.BytesIO(jpeg_bytes)).convert("RGB")
+    img = Image.open(io.BytesIO(jpeg_bytes))
+    try:
+        img.draft("RGB", (640, 640))
+    except Exception:
+        pass
+    img = img.convert("RGB")
     orig_w, orig_h = img.size
     tensor, scale, pad_x, pad_y = letterbox_rgb(img, 640)
 
@@ -132,23 +138,47 @@ def main() -> None:
     args = parser.parse_args()
 
     opts = ort.SessionOptions()
-    opts.intra_op_num_threads = 2
+    cpu_cnt = os.cpu_count() or 2
+    opts.intra_op_num_threads = max(2, min(4, cpu_cnt // 2))
     opts.inter_op_num_threads = 1
     session = ort.InferenceSession(args.model, sess_options=opts, providers=["CPUExecutionProvider"])
     input_name = session.get_inputs()[0].name
 
-    sys.stdout.write(json.dumps({"ready": True}) + "\n")
-    sys.stdout.flush()
+    sys.stdout.buffer.write((json.dumps({"ready": True}) + "\n").encode("utf-8"))
+    sys.stdout.buffer.flush()
 
-    for line in sys.stdin:
-        raw = line.strip()
+    stdin_buf = sys.stdin.buffer
+    stdout_buf = sys.stdout.buffer
+    while True:
+        raw_line = stdin_buf.readline()
+        if not raw_line:
+            break
+        raw = raw_line.decode("utf-8", errors="replace").strip()
         if not raw:
             continue
+        if raw.startswith("BIN "):
+            parts = raw.split(" ", 3)
+            try:
+                byte_len = int(parts[1])
+                conf = float(parts[2]) if len(parts) > 2 else 0.45
+                targets_str = parts[3] if len(parts) > 3 else "person,pet"
+                targets = {t.strip() for t in targets_str.split(",") if t.strip()} or {"person", "pet"}
+                jpeg_bytes = stdin_buf.read(byte_len)
+                if len(jpeg_bytes) != byte_len:
+                    res = {"ok": False, "error": "incomplete frame payload", "detections": [], "tags": []}
+                else:
+                    res = run_detect(session, input_name, jpeg_bytes, conf, targets)
+            except Exception as exc:
+                res = {"ok": False, "error": str(exc), "detections": [], "tags": []}
+            stdout_buf.write((json.dumps(res, ensure_ascii=False) + "\n").encode("utf-8"))
+            stdout_buf.flush()
+            continue
+
         try:
             req = json.loads(raw)
         except Exception as exc:
-            sys.stdout.write(json.dumps({"ok": False, "error": str(exc)}) + "\n")
-            sys.stdout.flush()
+            stdout_buf.write((json.dumps({"ok": False, "error": str(exc)}) + "\n").encode("utf-8"))
+            stdout_buf.flush()
             continue
 
         if req.get("cmd") == "quit":
@@ -162,8 +192,8 @@ def main() -> None:
         except Exception as exc:
             res = {"ok": False, "error": str(exc), "detections": [], "tags": []}
 
-        sys.stdout.write(json.dumps(res, ensure_ascii=False) + "\n")
-        sys.stdout.flush()
+        stdout_buf.write((json.dumps(res, ensure_ascii=False) + "\n").encode("utf-8"))
+        stdout_buf.flush()
 
 
 if __name__ == "__main__":

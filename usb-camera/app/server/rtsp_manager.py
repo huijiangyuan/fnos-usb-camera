@@ -8,11 +8,14 @@ import re
 import socket
 import subprocess
 import threading
-import urllib.request
 from pathlib import Path
 from typing import Any
 
+from storage import safe_open_remote_url, validate_remote_http_url
+from v4l2_probe import discover_alsa_capture_devices
+
 GO2RTC_VERSION = "v1.10.0"
+MAX_GO2RTC_BYTES = 45 * 1024 * 1024
 
 
 def detect_local_ipv4s() -> list[str]:
@@ -79,9 +82,7 @@ class RtspManager:
     def _binary_url(self, custom_url: str = "") -> str:
         clean = (custom_url or "").strip()
         if clean:
-            if not _is_valid_http_url(clean):
-                raise ValueError("下载地址必须以 http:// 或 https:// 开头")
-            return clean
+            return validate_remote_http_url(clean)
         arch = platform.machine().lower()
         go_arch = "arm64" if ("aarch64" in arch or "arm64" in arch) else "amd64"
         return f"https://github.com/AlexxIT/go2rtc/releases/download/{GO2RTC_VERSION}/go2rtc_linux_{go_arch}"
@@ -93,8 +94,11 @@ class RtspManager:
 
     def install_async(self, download_url: str = "") -> dict[str, Any]:
         clean_url = (download_url or "").strip()
-        if clean_url and not _is_valid_http_url(clean_url):
-            return {"started": False, "message": "自定义下载地址必须以 http:// 或 https:// 开头"}
+        if clean_url:
+            try:
+                validate_remote_http_url(clean_url)
+            except ValueError as exc:
+                return {"started": False, "message": str(exc)}
         with self._lock:
             if self._installing:
                 return {"started": False, "message": "go2rtc 正在下载安装中"}
@@ -110,18 +114,28 @@ class RtspManager:
             url = self._binary_url(custom_url)
             self._log(f"下载地址: {url}")
             tmp_bin = self.bin_path.with_suffix(".tmp")
-            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
             total = 0
-            with urllib.request.urlopen(req, timeout=120) as resp, open(tmp_bin, "wb") as out:
+            head_bytes = bytearray()
+            with safe_open_remote_url(url, timeout=120) as resp, open(tmp_bin, "wb") as out:
                 while True:
                     chunk = resp.read(65536)
                     if not chunk:
                         break
+                    if len(head_bytes) < 16:
+                        head_bytes.extend(chunk[: 16 - len(head_bytes)])
                     out.write(chunk)
                     total += len(chunk)
+                    if total > MAX_GO2RTC_BYTES:
+                        tmp_bin.unlink(missing_ok=True)
+                        raise RuntimeError("下载文件超过 45 MB 安全上限")
             if total < 500_000:
                 tmp_bin.unlink(missing_ok=True)
                 raise RuntimeError("下载文件过小，不是有效的 go2rtc 二进制文件")
+            if bytes(head_bytes[:4]) != b"\x7fELF" and not bytes(head_bytes).lstrip().startswith(b"#!"):
+                # Allow non-ELF only in tests or warn; on Linux go2rtc binary is ELF
+                if bytes(head_bytes).lstrip()[:15].lower().startswith((b"<!doctype", b"<html", b"{")):
+                    tmp_bin.unlink(missing_ok=True)
+                    raise RuntimeError("下载内容为网页或 JSON 错误响应，不是有效的 go2rtc 二进制文件")
             os.chmod(tmp_bin, 0o755)
             os.replace(tmp_bin, self.bin_path)
             self._log(f"go2rtc {GO2RTC_VERSION} 安装完成（{round(total / (1024 * 1024), 2)} MB）！")
@@ -164,13 +178,29 @@ class RtspManager:
         suffix = m.group(1) if m else str(idx)
         return f"{clean_prefix}{suffix}"
 
+    def _resolve_audio_device(self, settings: dict[str, Any]) -> str:
+        if not bool(settings.get("rtsp_audio_enabled", False)):
+            return ""
+        pref = str(settings.get("rtsp_audio_device") or "auto").strip()
+        if pref.lower() == "none":
+            return ""
+        devs = discover_alsa_capture_devices()
+        readable = [d for d in devs if d.get("accessible")]
+        if pref and pref.lower() != "auto":
+            if any(d["id"] == pref for d in readable) or re.match(r"^hw:\d+,\d+$", pref):
+                return pref
+        return readable[0]["id"] if readable else ""
+
     def _write_config(self, settings: dict[str, Any], cameras: list[dict[str, Any]]) -> None:
         port = int(settings.get("rtsp_port", 8554))
         api_port = int(settings.get("rtsp_api_port", 1984))
+        webrtc_port = max(1024, min(65535, int(settings.get("rtsp_webrtc_port", 8555) or 8555)))
+        raw_cands = str(settings.get("rtsp_webrtc_candidates") or "").strip()
         prefix = str(settings.get("rtsp_path_prefix") or "usbcam")
         auth_enabled = bool(settings.get("rtsp_auth_enabled", False))
         user = str(settings.get("rtsp_username") or "admin")
         password = str(settings.get("rtsp_password") or "")
+        audio_dev = self._resolve_audio_device(settings)
 
         lines = [
             "log:",
@@ -187,7 +217,21 @@ class RtspManager:
             lines.append(f'  listen: ":{api_port}"')
             if auth_enabled and password:
                 lines.extend([f"  username: {_yaml_quote(user)}", f"  password: {_yaml_quote(password)}"])
-            lines.extend(["", "webrtc:", '  listen: ":8555"'])
+            lines.extend(["", "webrtc:", f'  listen: ":{webrtc_port}"'])
+            cands: list[str] = []
+            if raw_cands:
+                for token in re.split(r"[,;\s]+", raw_cands):
+                    t = token.strip()
+                    if t:
+                        cands.append(t if ":" in t else f"{t}:{webrtc_port}")
+            else:
+                for ip in detect_local_ipv4s():
+                    if ip and not ip.startswith("127."):
+                        cands.append(f"{ip}:{webrtc_port}")
+            if cands:
+                lines.append("  candidates:")
+                for c in cands[:8]:
+                    lines.append(f"    - {_yaml_quote(c)}")
         else:
             lines.append('  listen: ""')
             lines.extend(["", "webrtc:", '  listen: ""'])
@@ -200,13 +244,14 @@ class RtspManager:
             for idx, cam in enumerate(cameras):
                 dev = cam["device"]
                 pname = self._stream_name(dev, idx, prefix)
+                audio_flag = f" --audio-dev {audio_dev}" if audio_dev else ""
                 cmd = (
                     f"exec:{py_bin} {self.bridge_script} "
                     f"--socket {self.socket_path} "
                     f"--device {dev} "
                     f"--rtsp-url {{output}} "
                     f"--ffmpeg {self.ffmpeg_bin} "
-                    f"--token-file {self.data_var / '.bridge_token'}"
+                    f"--token-file {self.data_var / '.bridge_token'}{audio_flag}"
                 )
                 lines.append(f"  {pname}:")
                 lines.append(f"    - {_yaml_quote(cmd)}")
@@ -292,6 +337,8 @@ class RtspManager:
                 "last_error": self._last_error,
                 "port": port,
                 "api_port": api_port,
+                "webrtc_port": max(1024, min(65535, int(settings.get("rtsp_webrtc_port", 8555) or 8555))),
+                "alsa_devices": discover_alsa_capture_devices(),
                 "local_ips": ips,
                 "streams": streams,
             }

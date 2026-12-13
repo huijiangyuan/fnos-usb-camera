@@ -7,16 +7,25 @@
     return p.replace(/\/+$/, "");
   })();
 
-  const apiUrl = (sub) => {
-    const base = `${BASE_PATH}${sub.startsWith("/") ? sub : "/" + sub}`;
-    if (!state.authToken || base.includes("token=")) return base;
-    const sep = base.includes("?") ? "&" : "?";
-    return `${base}${sep}token=${encodeURIComponent(state.authToken)}`;
+  const apiUrl = (sub) => `${BASE_PATH}${sub.startsWith("/") ? sub : "/" + sub}`;
+  const mediaUrl = (sub) => {
+    const base = apiUrl(sub);
+    if (!state.authEnabled || base.includes("ticket=") || base.includes("token=")) return base;
+    if (state.mediaTicket) {
+      return `${base}${base.includes("?") ? "&" : "?"}ticket=${encodeURIComponent(state.mediaTicket)}`;
+    }
+    if (state.authSessionMinutes <= 0 && state.authToken) {
+      return `${base}${base.includes("?") ? "&" : "?"}token=${encodeURIComponent(state.authToken)}`;
+    }
+    return base;
   };
   const wsStreamUrl = (params) => {
     const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
     const qsObj = { ...params };
-    if (state.authToken) qsObj.token = state.authToken;
+    if (state.authEnabled) {
+      if (state.mediaTicket) qsObj.ticket = state.mediaTicket;
+      else if (state.authSessionMinutes <= 0 && state.authToken) qsObj.token = state.authToken;
+    }
     const qs = new URLSearchParams(qsObj).toString();
     return `${proto}//${window.location.host}${BASE_PATH}/ws/stream?${qs}`;
   };
@@ -31,10 +40,33 @@
 
   function safeSaveToken(tok, persist = true) {
     state.authToken = tok || "";
+    if (!tok) state.mediaTicket = "";
     try {
       if (tok && persist) localStorage.setItem("usbcam_auth_token", tok);
       else localStorage.removeItem("usbcam_auth_token");
     } catch (_e) {}
+  }
+
+  async function refreshMediaTicket() {
+    if (!state.authEnabled || !state.authUnlocked) {
+      state.mediaTicket = "";
+      return "";
+    }
+    try {
+      const hdrs = { "Content-Type": "application/json" };
+      if (state.authToken) hdrs["X-Auth-Token"] = state.authToken;
+      const res = await fetch(apiUrl("/api/auth/ticket"), {
+        method: "POST",
+        headers: hdrs,
+        body: "{}",
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.ok && data.ticket) {
+        state.mediaTicket = String(data.ticket);
+        return state.mediaTicket;
+      }
+    } catch (_e) {}
+    return state.mediaTicket || "";
   }
 
   const todayDateStr = () => {
@@ -58,6 +90,10 @@
     flipV: false,
     rotateDeg: 0,
     showRoiPreview: false,
+    showMotionDebug: false,
+    showMotionChart: false,
+    showAiDebug: false,
+    ptzOpen: false,
     drawerCollapsed: window.innerWidth < 1200,
     ws: null,
     wsReconnectTimer: null,
@@ -76,8 +112,19 @@
     unlockLegacyMode: false,
     unlockBusy: false,
     authToken: safeReadToken(),
+    mediaTicket: "",
+    ticketRefreshTimer: null,
     pollTimersStarted: false,
     aiDetections: [],
+    lastAiMeta: null,
+    lastAiOverlayTs: 0,
+    motionBoxes: [],
+    lastMotionMeta: null,
+    lastMotionOverlayTs: 0,
+    motionHistory: [],
+    dbgSensSaveTimer: null,
+    dbgSensPending: false,
+    overlayPruneTimer: null,
     recTickTimer: null,
     // Timeline
     tlDate: todayDateStr(),
@@ -85,7 +132,14 @@
     tlTags: [], // [] means all
     tlDates: [],
     tlItems: [],
-    tlCounts: { all: 0, snapshot: 0, manual: 0, motion: 0, ai_person: 0, ai_pet: 0 },
+    tlRulerItems: [],
+    tlOffset: 0,
+    tlHasMore: false,
+    tlLimit: 60,
+    tlLoadingMore: false,
+    tlCounts: { all: 0, snapshot: 0, manual: 0, motion: 0, schedule: 0, ai_person: 0, ai_pet: 0 },
+    recProfileScope: "",
+    motionProfileScope: "",
     tlZoomHours: 24,
     tlWindowStartHour: 0,
     tlActiveItemId: "",
@@ -104,6 +158,19 @@
     aiPollTimer: null,
     rtspPollTimer: null,
     confirmCallback: null,
+    settingsDirtySections: new Set(),
+    settingsSaving: false,
+  };
+
+  const SAVEABLE_SECTIONS = new Set(["storage", "recording", "gpu", "motion", "ai", "rtsp", "notify"]);
+  const SECTION_TITLES = {
+    storage: "存储路径",
+    recording: "定时录像",
+    gpu: "硬件加速",
+    motion: "移动侦测",
+    ai: "AI 识别",
+    rtsp: "RTSP 推流",
+    notify: "报警推送",
   };
 
   const $ = (id) => document.getElementById(id);
@@ -186,28 +253,41 @@
     if (tags.includes("ai_person")) return { label: "AI 人形", cls: "tb-ai_person" };
     if (tags.includes("ai_pet")) return { label: "AI 宠物", cls: "tb-ai_pet" };
     if (item.trigger === "motion" || tags.includes("motion")) return { label: "移动侦测", cls: "tb-motion" };
+    if (item.trigger === "schedule" || tags.includes("schedule")) return { label: "定时录像", cls: "tb-schedule" };
     return { label: "手动录像", cls: "tb-manual" };
   }
 
-  function thumbUrlForItem(item) {
+  function thumbUrlForItem(item, fullRes = false) {
     if (item.kind === "snapshot") {
-      return apiUrl(`/api/captures/file?dir=${encodeURIComponent(item.dir_id)}&name=${encodeURIComponent(item.filename)}`);
+      const thumbSuffix = fullRes ? "" : "&thumb=1";
+      return mediaUrl(`/api/captures/file?dir=${encodeURIComponent(item.dir_id)}&name=${encodeURIComponent(item.filename)}${thumbSuffix}`);
     }
-    return apiUrl(`/api/records/thumb?dir=${encodeURIComponent(item.dir_id)}&name=${encodeURIComponent(item.filename)}`);
+    return mediaUrl(`/api/records/thumb?dir=${encodeURIComponent(item.dir_id)}&name=${encodeURIComponent(item.filename)}`);
   }
 
   function downloadUrlForItem(item) {
     if (item.kind === "snapshot") {
-      return apiUrl(`/api/captures/file?dir=${encodeURIComponent(item.dir_id)}&name=${encodeURIComponent(item.filename)}&download=1`);
+      return mediaUrl(`/api/captures/file?dir=${encodeURIComponent(item.dir_id)}&name=${encodeURIComponent(item.filename)}&download=1`);
     }
-    return apiUrl(`/api/records/stream?dir=${encodeURIComponent(item.dir_id)}&name=${encodeURIComponent(item.filename)}&download=1`);
+    return mediaUrl(`/api/records/stream?dir=${encodeURIComponent(item.dir_id)}&name=${encodeURIComponent(item.filename)}&download=1`);
   }
 
   // ---- Native Dialog Helpers ----
   function wireDialogDismissFallback(dialogEl) {
     if (!dialogEl) return;
+    let downOutside = false;
+    const isOutsideRect = (e) => {
+      if (e.clientX === 0 && e.clientY === 0) return false;
+      const r = dialogEl.getBoundingClientRect();
+      return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+    };
+    dialogEl.addEventListener("pointerdown", (e) => {
+      downOutside = e.target === dialogEl && isOutsideRect(e);
+    });
     dialogEl.addEventListener("click", (e) => {
-      if (e.target === dialogEl) {
+      const shouldClose = downOutside && e.target === dialogEl && isOutsideRect(e);
+      downOutside = false;
+      if (shouldClose) {
         dialogEl.close();
       }
     });
@@ -243,14 +323,50 @@
     if (tab === "timeline") {
       loadTimeline();
     } else if (tab === "settings") {
-      loadStatus(true);
+      loadStatus(state.settingsDirtySections.size === 0);
+      syncSettingsSaveBar();
     }
+  }
+
+  function syncSettingsSaveBar() {
+    document.querySelectorAll(".snav-btn").forEach((b) => {
+      b.classList.toggle("has-dirty", state.settingsDirtySections.has(b.dataset.section));
+    });
+    const bar = $("settingsSaveBar");
+    if (!bar) return;
+    const sec = state.activeSettingSection;
+    const dirty = SAVEABLE_SECTIONS.has(sec) && state.settingsDirtySections.has(sec);
+    bar.hidden = !dirty;
+    if (dirty && $("settingsDirtyLabel")) {
+      const title = SECTION_TITLES[sec] || "当前页面";
+      $("settingsDirtyLabel").textContent = `${title} · 有未保存的更改`;
+    }
+  }
+
+  function markSectionDirty(sec = state.activeSettingSection) {
+    if (!SAVEABLE_SECTIONS.has(sec)) return;
+    state.settingsDirtySections.add(sec);
+    syncSettingsSaveBar();
+  }
+
+  function clearSectionDirty(sec) {
+    state.settingsDirtySections.delete(sec);
+    syncSettingsSaveBar();
+  }
+
+  function clearAllSettingsDirty() {
+    state.settingsDirtySections.clear();
+    syncSettingsSaveBar();
   }
 
   function switchSettingSection(sec) {
     state.activeSettingSection = sec;
     document.querySelectorAll(".snav-btn").forEach((b) => {
-      b.classList.toggle("active", b.dataset.section === sec);
+      const isAct = b.dataset.section === sec;
+      b.classList.toggle("active", isAct);
+      if (isAct) {
+        b.scrollIntoView({ behavior: "smooth", inline: "center", block: "nearest" });
+      }
     });
     document.querySelectorAll(".settings-panel").forEach((p) => {
       p.hidden = p.id !== `sec-${sec}`;
@@ -259,6 +375,7 @@
       refreshRoiBackground();
       setTimeout(renderRoiCanvas, 30);
     }
+    syncSettingsSaveBar();
   }
 
   // ---- Status & Camera Discovery ----
@@ -266,9 +383,9 @@
     try {
       const data = await apiJson("/api/status");
       state.statusPayload = data;
-      $("railVersion").textContent = `v${data.version || "2.2.1"}`;
-      if ($("mobileVerBadge")) $("mobileVerBadge").textContent = `v${data.version || "2.2.1"}`;
-      $("aboutVersion").textContent = `v${data.version || "2.2.1"}`;
+      $("railVersion").textContent = `v${data.version || "2.4.0"}`;
+      if ($("mobileVerBadge")) $("mobileVerBadge").textContent = `v${data.version || "2.4.0"}`;
+      $("aboutVersion").textContent = `v${data.version || "2.4.0"}`;
       state.authEnabled = Boolean(data.auth?.enabled);
       state.authSessionMinutes = Number(data.auth?.session_minutes ?? 0);
       if ($("btnQuickLock")) $("btnQuickLock").hidden = !state.authEnabled;
@@ -278,6 +395,9 @@
 
       updateRuntimePill(data);
       updateLiveDockFromSettings(data);
+      if (!state.dbgSensPending) {
+        syncPreviewSensitivityUi(data?.settings?.motion_sensitivity ?? 55);
+      }
       const curSess = Array.isArray(data.runtime?.sessions)
         ? data.runtime.sessions.find((s) => s.device === state.selectedDevice)
         : null;
@@ -332,23 +452,34 @@
       state.cameras = data.cameras || [];
       state.fingerprint = data.fingerprint || "";
 
-      renderCameraSelectors();
+      renderCameraSelectors(force);
       if (state.cameras.length === 0) {
         $("emptyState").hidden = false;
         $("liveViewport").hidden = true;
         $("hudDock").hidden = true;
+        if ($("btnRenameCamera")) $("btnRenameCamera").disabled = true;
+        if ($("popoverDebug")) $("popoverDebug").hidden = true;
+        if ($("hudDebugBar")) $("hudDebugBar").hidden = true;
+        if ($("motionChartCard")) $("motionChartCard").hidden = true;
+        syncPtzUiForCamera(null);
         disconnectWs();
       } else {
         $("emptyState").hidden = true;
         $("liveViewport").hidden = false;
         $("hudDock").hidden = false;
+        if ($("btnRenameCamera")) $("btnRenameCamera").disabled = false;
         const stillExists = state.cameras.some((c) => c.device === state.selectedDevice);
         if (!stillExists) {
           const pref = state.statusPayload?.settings?.preferred_device;
           const picked = state.cameras.find((c) => c.device === pref) || state.cameras[0];
           selectCamera(picked.device, true);
-        } else if (force && prevFp !== state.fingerprint && !state.paused) {
-          connectWs();
+        } else {
+          const curCam = currentCameraObj();
+          if (curCam && $("fsCamName")) $("fsCamName").textContent = curCam.name || "USB 摄像头";
+          syncPtzUiForCamera(curCam);
+          if (force && prevFp !== state.fingerprint && !state.paused) {
+            connectWs();
+          }
         }
       }
     } catch (err) {
@@ -356,10 +487,18 @@
     }
   }
 
-  function renderCameraSelectors() {
+  function renderCameraSelectors(force = false) {
     const selTop = $("selCamera");
     const selTl = $("tlDeviceSelect");
     const prevTl = selTl.value;
+    const sig = JSON.stringify((state.cameras || []).map((c) => [c.device, c.name || ""]));
+    if (!force) {
+      if (document.activeElement === selTop || document.activeElement === selTl) return;
+      if (selTop.dataset.renderSig === sig && (state.cameras.length === 0 || selTop.value === (state.selectedDevice || ""))) {
+        return;
+      }
+    }
+    selTop.dataset.renderSig = sig;
 
     selTop.innerHTML = "";
     selTl.innerHTML = '<option value="">全部摄像头</option>';
@@ -398,6 +537,11 @@
       state.sessionState = null;
       state.lastSessionId = "";
       state.lastStateSeq = 0;
+      state.motionHistory = [];
+      state.motionBoxes = [];
+      state.lastMotionMeta = null;
+      renderDebugHud();
+      if (state.showMotionChart) drawMotionChart();
     }
     state.selectedDevice = device;
     $("selCamera").value = device;
@@ -421,9 +565,38 @@
 
     populateProfileSelectors(cam);
     updateQualityHudText();
+    syncPtzUiForCamera(cam);
     if (autoConnect && !state.paused && state.activeTab === "live") {
       connectWs();
     }
+  }
+
+  function formatPtzSummary(ptz) {
+    if (!ptz || !ptz.supported) return "";
+    const parts = [];
+    if (ptz.pan && ptz.pan.value !== null && ptz.pan.value !== undefined) parts.push(`水平:${ptz.pan.value}`);
+    if (ptz.tilt && ptz.tilt.value !== null && ptz.tilt.value !== undefined) parts.push(`垂直:${ptz.tilt.value}`);
+    if (ptz.zoom && ptz.zoom.value !== null && ptz.zoom.value !== undefined) parts.push(`变焦:${ptz.zoom.value}`);
+    return parts.join(" · ");
+  }
+
+  function syncPtzUiForCamera(cam) {
+    const btn = $("btnPtzToggle");
+    const panel = $("ptzPanel");
+    if (!btn || !panel) return;
+    const supported = Boolean(cam?.ptz?.supported);
+    btn.hidden = !supported;
+    if (!supported) {
+      state.ptzOpen = false;
+      btn.classList.remove("active");
+      panel.hidden = true;
+      return;
+    }
+    const zGroup = $("ptzZoomGroup");
+    if (zGroup) zGroup.hidden = !cam.ptz.zoom;
+    if ($("ptzLiveVals")) $("ptzLiveVals").textContent = formatPtzSummary(cam.ptz);
+    panel.hidden = !state.ptzOpen;
+    btn.classList.toggle("active", state.ptzOpen);
   }
 
   function populateProfileSelectors(cam) {
@@ -500,12 +673,20 @@
       width: state.selectedWidth,
       height: state.selectedHeight,
       fps: state.selectedFps,
+      debug_motion: (state.showMotionDebug || state.showMotionChart) ? "1" : "0",
+      debug_ai: state.showAiDebug ? "1" : "0",
     });
     const ws = new WebSocket(url);
     ws.binaryType = "blob";
     state.ws = ws;
 
     ws.onopen = () => {
+      sendWsDebugOpts();
+      if (document.visibilityState === "hidden") {
+        try {
+          ws.send(JSON.stringify({ type: "visibility", hidden: true }));
+        } catch (_e) {}
+      }
       state.wsHeartbeatTimer = setInterval(() => {
         if (state.ws && state.ws.readyState === WebSocket.OPEN) {
           state.ws.send(JSON.stringify({ type: "ping" }));
@@ -622,18 +803,262 @@
     ov.height = live.height || 720;
   }
 
+  function sendWsDebugOpts() {
+    if (state.ws && state.ws.readyState === WebSocket.OPEN) {
+      try {
+        state.ws.send(JSON.stringify({
+          type: "debug_opts",
+          motion: Boolean(state.showMotionDebug || state.showMotionChart),
+          ai: Boolean(state.showAiDebug),
+        }));
+      } catch (_e) {}
+    }
+  }
+
+  function scheduleOverlayPrune() {
+    if (state.overlayPruneTimer) return;
+    state.overlayPruneTimer = setInterval(() => {
+      const now = Date.now();
+      let dirty = false;
+      if (state.motionBoxes.length > 0 && (now - state.lastMotionOverlayTs) > 1500) {
+        state.motionBoxes = [];
+        dirty = true;
+      }
+      if (state.aiDetections.length > 0 && (now - state.lastAiOverlayTs) > 3000) {
+        state.aiDetections = [];
+        dirty = true;
+      }
+      if (dirty) {
+        drawOverlayCanvas();
+        renderDebugHud();
+      }
+    }, 500);
+  }
+
+  function renderDebugHud() {
+    const bar = $("hudDebugBar");
+    if (!bar) return;
+    const anyOn = state.showRoiPreview || state.showMotionDebug || state.showAiDebug;
+    if (!anyOn) {
+      bar.hidden = true;
+      bar.textContent = "";
+      return;
+    }
+    const parts = [];
+    const st = state.statusPayload?.settings || {};
+    if (state.showRoiPreview) {
+      const cnt = (st.motion_roi_polygons || []).length;
+      const sem = st.motion_roi_invert ? "屏蔽模式" : "警戒模式";
+      parts.push(cnt > 0 ? `ROI: ${cnt}区(${sem})` : "ROI: 全屏");
+    }
+    if (state.showMotionDebug) {
+      const m = state.lastMotionMeta;
+      if (m) {
+        const light = m.light_jump ? " · 光照抑制" : "";
+        const boxes = (m.boxes || []).length;
+        parts.push(`变化 ${m.changed_ratio ?? 0}% / 阈值 ${m.ratio_thresh ?? "-"}% · 评分 ${m.score ?? 0} · 框 ${boxes}${light}`);
+      } else {
+        parts.push("移动调试: 等待采样帧...");
+      }
+    }
+    if (state.showAiDebug) {
+      const aiReady = Boolean(state.statusPayload?.ai?.ready);
+      if (!aiReady) {
+        parts.push("AI识别: 引擎未就绪");
+      } else {
+        const ai = state.lastAiMeta;
+        parts.push(ai ? `AI: ${(ai.detections || []).length} 目标 (${ai.ms || 0}ms)` : "AI识别: 待命");
+      }
+    }
+    bar.textContent = parts.join(" | ");
+    bar.hidden = false;
+  }
+
+  function motionThreshPctForSensitivity(sens) {
+    const s = Math.max(1, Math.min(100, Number(sens || 55)));
+    const ratio = Math.max(0.006, 0.105 - s * 0.00097);
+    return (ratio * 100).toFixed(2);
+  }
+
+  function syncPreviewSensitivityUi(sens, forceRange = false) {
+    const val = Math.max(1, Math.min(100, Math.round(Number(sens ?? 55))));
+    const rng = $("rngDbgSensitivity");
+    if (rng && (forceRange || document.activeElement !== rng)) {
+      rng.value = String(val);
+    }
+    if ($("valDbgSensitivity")) $("valDbgSensitivity").textContent = String(val);
+    if ($("dbgSensThreshHint")) $("dbgSensThreshHint").textContent = `(阈值 ≥${motionThreshPctForSensitivity(val)}%)`;
+    if ($("motionChartFootRight")) $("motionChartFootRight").textContent = `灵敏度 ${val}`;
+  }
+
+  function drawMotionChart() {
+    const card = $("motionChartCard");
+    const canvas = $("motionChartCanvas");
+    if (!card || !canvas || !state.showMotionChart) return;
+
+    const latest = state.lastMotionMeta;
+    const sens = Math.max(1, Math.min(100, Number($("rngDbgSensitivity")?.value ?? state.statusPayload?.settings?.motion_sensitivity ?? 55)));
+    const score = latest ? Number(latest.score || 0) : 0;
+    const changed = latest ? Number(latest.changed_ratio || 0) : 0;
+    const thresh = latest && latest.ratio_thresh != null ? latest.ratio_thresh : motionThreshPctForSensitivity(sens);
+
+    if ($("motionChartScoreVal")) $("motionChartScoreVal").textContent = `强度 ${score.toFixed(1)} / 50`;
+    if ($("motionChartFootLeft")) $("motionChartFootLeft").textContent = `变化 ${changed}% / 阈值 ${thresh}%`;
+    if ($("motionChartFootRight")) $("motionChartFootRight").textContent = `灵敏度 ${sens}`;
+    const badge = $("motionChartStateBadge");
+    if (badge) {
+      if (!latest) {
+        badge.textContent = "等待采样";
+        badge.className = "status-badge";
+      } else if (latest.light_jump) {
+        badge.textContent = "光照抑制";
+        badge.className = "status-badge busy";
+      } else if (latest.triggered) {
+        badge.textContent = "移动触发";
+        badge.className = "status-badge alert";
+      } else {
+        badge.textContent = "待命";
+        badge.className = "status-badge ready";
+      }
+    }
+
+    const rect = canvas.getBoundingClientRect();
+    const cssW = Math.max(240, Math.round(rect.width || 300));
+    const cssH = Math.max(64, Math.round(rect.height || 84));
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    if (canvas.width !== cssW * dpr || canvas.height !== cssH * dpr) {
+      canvas.width = cssW * dpr;
+      canvas.height = cssH * dpr;
+    }
+
+    const ctx = canvas.getContext("2d");
+    ctx.save();
+    ctx.scale(dpr, dpr);
+    ctx.clearRect(0, 0, cssW, cssH);
+
+    const padL = 6;
+    const padR = 6;
+    const padT = 8;
+    const padB = 6;
+    const plotW = Math.max(40, cssW - padL - padR);
+    const plotH = Math.max(20, cssH - padT - padB);
+    const yForScore = (v) => padT + plotH * (1 - Math.max(0, Math.min(100, v)) / 100);
+
+    // Subtle gridlines at 25 and 75
+    ctx.strokeStyle = "rgba(148, 163, 184, 0.14)";
+    ctx.lineWidth = 1;
+    [25, 75].forEach((g) => {
+      const gy = Math.round(yForScore(g)) + 0.5;
+      ctx.beginPath();
+      ctx.moveTo(padL, gy);
+      ctx.lineTo(cssW - padR, gy);
+      ctx.stroke();
+    });
+
+    // Trigger threshold line at score = 50
+    const threshY = Math.round(yForScore(50)) + 0.5;
+    ctx.save();
+    ctx.strokeStyle = "rgba(248, 113, 113, 0.72)";
+    ctx.setLineDash([4, 3]);
+    ctx.beginPath();
+    ctx.moveTo(padL, threshY);
+    ctx.lineTo(cssW - padR, threshY);
+    ctx.stroke();
+    ctx.restore();
+
+    ctx.fillStyle = "rgba(252, 165, 165, 0.85)";
+    ctx.font = "600 10px -apple-system, BlinkMacSystemFont, sans-serif";
+    ctx.textAlign = "right";
+    ctx.fillText("触发线 50", cssW - padR - 2, threshY - 3);
+
+    const maxSamples = 60;
+    const hist = state.motionHistory.slice(-maxSamples);
+    if (hist.length === 0) {
+      ctx.fillStyle = "rgba(148, 163, 184, 0.75)";
+      ctx.font = "11px -apple-system, BlinkMacSystemFont, sans-serif";
+      ctx.textAlign = "center";
+      ctx.fillText("等待 2fps 采样数据...", cssW / 2, cssH / 2 + 4);
+      ctx.restore();
+      return;
+    }
+
+    const slotW = plotW / maxSamples;
+    const barW = Math.max(1.5, slotW - 1.2);
+    const startSlot = maxSamples - hist.length;
+    const pts = [];
+
+    hist.forEach((pt, idx) => {
+      const slot = startSlot + idx;
+      const x = padL + slot * slotW;
+      const y = yForScore(pt.score);
+      const bh = Math.max(1.5, padT + plotH - y);
+      pts.push([x + barW / 2, y, pt]);
+
+      if (pt.lightJump) {
+        ctx.fillStyle = "rgba(148, 163, 184, 0.45)";
+      } else if (pt.triggered) {
+        ctx.fillStyle = "rgba(239, 68, 68, 0.55)";
+      } else if (pt.score >= 35) {
+        ctx.fillStyle = "rgba(245, 158, 11, 0.45)";
+      } else {
+        ctx.fillStyle = "rgba(56, 189, 248, 0.35)";
+      }
+      ctx.fillRect(x, y, barW, bh);
+    });
+
+    // Smooth polyline overlay
+    if (pts.length >= 2) {
+      ctx.beginPath();
+      pts.forEach(([px, py], idx) => {
+        if (idx === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      });
+      ctx.strokeStyle = latest?.triggered ? "#f87171" : "#38bdf8";
+      ctx.lineWidth = 1.6;
+      ctx.stroke();
+    }
+
+    // Latest point dot
+    const lastPt = pts[pts.length - 1];
+    if (lastPt) {
+      ctx.beginPath();
+      ctx.arc(lastPt[0], lastPt[1], 3, 0, Math.PI * 2);
+      ctx.fillStyle = lastPt[2].triggered ? "#ef4444" : "#60a5fa";
+      ctx.fill();
+    }
+
+    ctx.restore();
+  }
+
+  function syncDebugDockUi() {
+    const active = state.showRoiPreview || state.showMotionDebug || state.showMotionChart || state.showAiDebug;
+    if ($("btnDebugOverlay")) $("btnDebugOverlay").classList.toggle("active", active);
+    if ($("chkDbgRoi")) $("chkDbgRoi").checked = state.showRoiPreview;
+    if ($("chkDbgMotion")) $("chkDbgMotion").checked = state.showMotionDebug;
+    if ($("chkDbgMotionChart")) $("chkDbgMotionChart").checked = state.showMotionChart;
+    if ($("chkDbgAi")) $("chkDbgAi").checked = state.showAiDebug;
+    if ($("motionChartCard")) {
+      $("motionChartCard").hidden = !state.showMotionChart;
+    }
+    if (state.showMotionChart) {
+      drawMotionChart();
+    }
+    renderDebugHud();
+  }
+
   function drawOverlayCanvas() {
     const ov = $("overlayCanvas");
     const ctx = ov.getContext("2d");
     const w = ov.width;
     const h = ov.height;
     ctx.clearRect(0, 0, w, h);
+    if (w <= 0 || h <= 0) return;
 
-    // Optional ROI preview overlay (custom polygons)
-    if (state.showRoiPreview && w > 0 && h > 0) {
-      const st = state.statusPayload?.settings || {};
-      const polys = st.motion_roi_polygons || [];
-      const isInvert = Boolean(st.motion_roi_invert);
+    // 1. Optional ROI preview overlay (custom polygons)
+    const settings = state.statusPayload?.settings || {};
+    if (state.showRoiPreview) {
+      const polys = settings.motion_roi_polygons || [];
+      const isInvert = Boolean(settings.motion_roi_invert);
       if (polys.length > 0) {
         drawPolygonsOnCanvas(ctx, w, h, polys, isInvert);
       } else {
@@ -646,9 +1071,37 @@
       }
     }
 
-    // AI detection bounding boxes
-    const settings = state.statusPayload?.settings || {};
-    if (settings.ai_enabled && settings.ai_overlay_enabled && state.aiDetections.length > 0 && w > 0 && h > 0) {
+    // 2. Motion detection debug boxes
+    if (state.showMotionDebug && state.motionBoxes.length > 0) {
+      const triggered = Boolean(state.lastMotionMeta?.triggered);
+      const col = triggered ? "#ef4444" : "#f59e0b";
+      ctx.save();
+      ctx.font = "600 12px -apple-system, BlinkMacSystemFont, sans-serif";
+      state.motionBoxes.forEach((item, idx) => {
+        const [x1, y1, x2, y2] = item.bbox || [0, 0, 0, 0];
+        const px = x1 * w;
+        const py = y1 * h;
+        const pw = Math.max(4, (x2 - x1) * w);
+        const ph = Math.max(4, (y2 - y1) * h);
+        ctx.strokeStyle = col;
+        ctx.lineWidth = triggered ? 2.5 : 1.8;
+        ctx.setLineDash(triggered ? [] : [5, 4]);
+        ctx.strokeRect(px, py, pw, ph);
+        ctx.setLineDash([]);
+        const label = triggered ? `移动 #${idx + 1}` : `微动`;
+        const tw = ctx.measureText(label).width + 10;
+        const ty = py > 20 ? py - 18 : py + 2;
+        ctx.fillStyle = col;
+        ctx.fillRect(px, ty, tw, 17);
+        ctx.fillStyle = "#04060a";
+        ctx.fillText(label, px + 5, ty + 13);
+      });
+      ctx.restore();
+    }
+
+    // 3. AI detection bounding boxes
+    const showAi = state.showAiDebug || (settings.ai_enabled && settings.ai_overlay_enabled);
+    if (showAi && state.aiDetections.length > 0) {
       ctx.save();
       ctx.font = "600 13px -apple-system, BlinkMacSystemFont, sans-serif";
       for (const det of state.aiDetections) {
@@ -657,13 +1110,16 @@
         const py = y1 * h;
         const pw = Math.max(2, (x2 - x1) * w);
         const ph = Math.max(2, (y2 - y1) * h);
-        const color = det.tag === "person" ? "#10b981" : "#f59e0b";
+        const isOut = Boolean(det.outside_roi);
+        const color = isOut ? "#94a3b8" : (det.tag === "person" ? "#10b981" : "#f59e0b");
 
         ctx.strokeStyle = color;
-        ctx.lineWidth = 2.5;
+        ctx.lineWidth = isOut ? 1.8 : 2.5;
+        ctx.setLineDash(isOut ? [6, 4] : []);
         ctx.strokeRect(px, py, pw, ph);
+        ctx.setLineDash([]);
 
-        const text = `${det.label || det.tag} ${Math.round((det.score || 0) * 100)}%`;
+        const text = `${det.label || det.tag} ${Math.round((det.score || 0) * 100)}%${isOut ? " (ROI外)" : ""}`;
         const tw = ctx.measureText(text).width + 12;
         const ty = py > 24 ? py - 22 : py + 2;
         ctx.fillStyle = color;
@@ -687,10 +1143,34 @@
     if (msg.type === "state") {
       applySessionState(msg.data);
     } else if (msg.type === "motion") {
-      syncAlertBadge(msg.data, state.sessionState?.ai);
-    } else if (msg.type === "ai_detections") {
-      state.aiDetections = msg.data?.detections || [];
+      const m = msg.data || null;
+      state.lastMotionMeta = m;
+      if (m) {
+        state.motionHistory.push({
+          score: Number(m.score || 0),
+          changedRatio: Number(m.changed_ratio || 0),
+          ratioThresh: m.ratio_thresh,
+          triggered: Boolean(m.triggered),
+          lightJump: Boolean(m.light_jump),
+        });
+        if (state.motionHistory.length > 60) {
+          state.motionHistory.splice(0, state.motionHistory.length - 60);
+        }
+      }
+      state.motionBoxes = Array.isArray(m?.boxes) ? m.boxes : [];
+      state.lastMotionOverlayTs = Date.now();
+      scheduleOverlayPrune();
       drawOverlayCanvas();
+      if (state.showMotionChart) drawMotionChart();
+      renderDebugHud();
+      syncAlertBadge(m, state.sessionState?.ai);
+    } else if (msg.type === "ai_detections") {
+      state.lastAiMeta = msg.data || null;
+      state.aiDetections = msg.data?.detections || [];
+      state.lastAiOverlayTs = Date.now();
+      scheduleOverlayPrune();
+      drawOverlayCanvas();
+      renderDebugHud();
       syncAlertBadge(state.sessionState?.motion, msg.data);
     } else if (msg.type === "record_saved") {
       toast(`已保存录像: ${msg.data?.filename || ""}`, "ok");
@@ -770,7 +1250,13 @@
     const dock = $("hudDock");
 
     if (rec) {
-      const recTag = rec.trigger === "ai" ? "AI REC" : rec.trigger === "motion" ? "侦测 REC" : "REC";
+      const recTag = rec.trigger === "ai"
+        ? "AI REC"
+        : rec.trigger === "motion"
+          ? "侦测 REC"
+          : rec.trigger === "schedule"
+            ? "定时 REC"
+            : "REC";
       if ($("hudRecTag")) $("hudRecTag").textContent = recTag;
       if ($("fsRecTag")) $("fsRecTag").textContent = recTag;
       recBadge.hidden = false;
@@ -820,7 +1306,7 @@
   function syncAlertBadge(motionData, aiData) {
     const badge = $("hudAlertBadge");
     const fsBadge = $("fsAlertBadge");
-    const aiTags = aiData?.tags || [];
+    const aiTags = (aiData && !aiData.debug_only) ? (aiData.tags || []) : [];
     if (aiTags.length > 0) {
       const names = aiTags.map((t) => (t === "person" ? "人形" : "宠物")).join(" / ");
       const msg = `AI 识别: ${names}`;
@@ -832,7 +1318,7 @@
       }
       return;
     }
-    if (motionData?.triggered) {
+    if (motionData?.triggered && !motionData?.debug_only) {
       const msg = `移动侦测 (${motionData.changed_ratio}%)`;
       badge.textContent = msg;
       badge.hidden = false;
@@ -939,7 +1425,7 @@
       height: String(state.selectedHeight),
     }).toString();
     const a = document.createElement("a");
-    a.href = apiUrl(`/api/snapshot/download?${qs}`);
+    a.href = mediaUrl(`/api/snapshot/download?${qs}`);
     a.download = "";
     document.body.appendChild(a);
     a.click();
@@ -1137,7 +1623,7 @@
 
   async function loadRecentEvents() {
     try {
-      const data = await apiJson(`/api/timeline?date=${encodeURIComponent(todayDateStr())}`);
+      const data = await apiJson(`/api/timeline?date=${encodeURIComponent(todayDateStr())}&limit=15`);
       const items = (data.items || []).slice(0, 15);
       $("recentCountBadge").textContent = String(data.total || 0);
       const list = $("recentList");
@@ -1172,31 +1658,84 @@
   }
 
   // ---- View 2: Unified Timeline & Gallery ----
-  async function loadTimeline() {
+  async function loadTimeline(append = false) {
+    if (append && (state.tlLoadingMore || !state.tlHasMore)) return;
+    if (append) {
+      state.tlLoadingMore = true;
+      const btn = $("btnLoadMoreTimeline");
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = "加载中...";
+      }
+    } else {
+      state.tlOffset = 0;
+    }
     try {
       const qs = new URLSearchParams();
       if (state.tlDate) qs.set("date", state.tlDate);
       if (state.tlDevice) qs.set("device", state.tlDevice);
       if (state.tlTags.length > 0) qs.set("tags", state.tlTags.join(","));
+      qs.set("limit", String(state.tlLimit));
+      qs.set("offset", String(append ? state.tlOffset : 0));
 
       const data = await apiJson(`/api/timeline?${qs.toString()}`);
-      state.tlDates = data.dates || [];
-      state.tlItems = data.items || [];
-      state.tlCounts = data.counts || { all: 0, snapshot: 0, manual: 0, motion: 0, ai_person: 0, ai_pet: 0 };
+      const pageItems = data.items || [];
+      if (append) {
+        const seen = new Set(state.tlItems.map((i) => i.id));
+        pageItems.forEach((it) => {
+          if (!seen.has(it.id)) {
+            seen.add(it.id);
+            state.tlItems.push(it);
+          }
+        });
+      } else {
+        state.tlDates = data.dates || [];
+        state.tlItems = pageItems;
+        state.tlRulerItems = data.ruler_items || pageItems;
+        state.tlCounts = data.counts || { all: 0, snapshot: 0, manual: 0, motion: 0, schedule: 0, ai_person: 0, ai_pet: 0 };
+      }
+      state.tlOffset = state.tlItems.length;
+      state.tlHasMore = Boolean(data.has_more);
 
       renderTimelineDateOptions();
       renderTagCounts();
       renderTimelineRuler();
       renderTimelineGrid();
+      renderTimelinePagination();
 
-      if (state.tlItems.length > 0) {
-        const active = state.tlItems.find((i) => i.id === state.tlActiveItemId) || state.tlItems[0];
-        selectTimelineItem(active, false);
-      } else {
-        clearTimelineViewer();
+      if (!append) {
+        if (state.tlItems.length > 0) {
+          const active = state.tlItems.find((i) => i.id === state.tlActiveItemId) || state.tlItems[0];
+          selectTimelineItem(active, false);
+        } else {
+          clearTimelineViewer();
+        }
       }
     } catch (err) {
       toast(`加载时间轴失败: ${err.message}`, "err");
+    } finally {
+      state.tlLoadingMore = false;
+      const btn = $("btnLoadMoreTimeline");
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = "加载更多";
+      }
+    }
+  }
+
+  function renderTimelinePagination() {
+    const wrap = $("wrapLoadMoreTimeline");
+    const summary = $("tlPageSummary");
+    if (!wrap) return;
+    const total = Number(state.tlCounts.all ?? state.tlItems.length);
+    wrap.hidden = !state.tlHasMore && state.tlItems.length <= state.tlLimit;
+    if (summary) {
+      summary.textContent = state.tlHasMore
+        ? `已加载 ${state.tlItems.length} / ${total} 条`
+        : `已全部加载 (${state.tlItems.length} 条)`;
+    }
+    if ($("btnLoadMoreTimeline")) {
+      $("btnLoadMoreTimeline").hidden = !state.tlHasMore;
     }
   }
 
@@ -1258,7 +1797,7 @@
       $("btnViewerZoom").hidden = true;
 
       $("viewerMetaText").textContent = `${formatClock(item.start_ts)} · ${formatDuration(item.duration)} · ${formatBytes(item.size_bytes)}`;
-      const src = apiUrl(`/api/records/stream?dir=${encodeURIComponent(item.dir_id)}&name=${encodeURIComponent(item.filename)}`);
+      const src = mediaUrl(`/api/records/stream?dir=${encodeURIComponent(item.dir_id)}&name=${encodeURIComponent(item.filename)}`);
       if (!videoEl.src.endsWith(src)) {
         videoEl.src = src;
         videoEl.playbackRate = Number($("selPlaybackRate").value || 1);
@@ -1276,7 +1815,7 @@
       $("btnViewerZoom").hidden = false;
 
       $("viewerMetaText").textContent = `${formatClock(item.start_ts)} · ${formatBytes(item.size_bytes)}`;
-      $("viewerPhotoImg").src = thumbUrlForItem(item);
+      $("viewerPhotoImg").src = thumbUrlForItem(item, true);
       $("rulerPlayhead").hidden = true;
     }
 
@@ -1325,8 +1864,9 @@
 
     const dayStart = dayStartEpoch(state.tlDate);
     const daySecs = 86400;
+    const rulerList = (state.tlRulerItems && state.tlRulerItems.length > 0) ? state.tlRulerItems : state.tlItems;
 
-    state.tlItems.forEach((item) => {
+    rulerList.forEach((item) => {
       const startSec = Math.max(0, Math.min(daySecs, item.start_ts - dayStart));
       const leftPct = (startSec / daySecs) * 100;
 
@@ -1343,7 +1883,13 @@
         const widthPct = Math.max(0.18, (dur / daySecs) * 100);
         const seg = document.createElement("div");
         const hasAi = (item.tags || []).some((t) => t.startsWith("ai_"));
-        const cls = hasAi ? "seg-ai" : item.trigger === "motion" ? "seg-motion" : "seg-manual";
+        const cls = hasAi
+          ? "seg-ai"
+          : item.trigger === "motion"
+            ? "seg-motion"
+            : item.trigger === "schedule"
+              ? "seg-schedule"
+              : "seg-manual";
         seg.className = `ruler-seg ${cls}${item.id === state.tlActiveItemId ? " active" : ""}`;
         seg.dataset.id = item.id;
         seg.style.left = `${leftPct}%`;
@@ -1468,6 +2014,93 @@
     return res;
   }
 
+  function effectiveSettingsForScope(st, scopeKey) {
+    if (!scopeKey) return st || {};
+    const profiles = (st && st.camera_profiles) || {};
+    return { ...(st || {}), ...(profiles[scopeKey] || {}) };
+  }
+
+  function populateProfileScopeSelect(sel, resetBtn, scopeVal, st) {
+    if (!sel) return;
+    const profiles = (st && st.camera_profiles) || {};
+    const prev = scopeVal || "";
+    sel.innerHTML = '<option value="">全局默认（所有摄像头）</option>';
+    (state.cameras || []).forEach((cam) => {
+      const key = cam.id || cam.device;
+      const opt = document.createElement("option");
+      opt.value = key;
+      const hasCustom = Boolean(profiles[key]);
+      opt.textContent = `仅 ${cam.name} (${cam.device})${hasCustom ? " [已自定义]" : ""}`;
+      sel.appendChild(opt);
+    });
+    const matched = Array.from(sel.options).some((o) => o.value === prev);
+    sel.value = matched ? prev : "";
+    if (resetBtn) {
+      resetBtn.hidden = !sel.value || !profiles[sel.value];
+    }
+    return sel.value;
+  }
+
+  function renderRecordingScopedFields(data) {
+    const st = data.settings || {};
+    state.recProfileScope = populateProfileScopeSelect(
+      $("selRecProfileScope"),
+      $("btnRecScopeReset"),
+      state.recProfileScope,
+      st
+    ) || "";
+    const eff = effectiveSettingsForScope(st, state.recProfileScope);
+    $("chkRecScheduleEnabled").checked = Boolean(eff.record_schedule_enabled);
+    if ($("wrapRecSchedule")) $("wrapRecSchedule").hidden = !eff.record_schedule_enabled;
+    const recMode = eff.record_schedule_mode === "continuous" ? "continuous" : "motion_only";
+    const recRadio = document.querySelector(`input[name="recScheduleMode"][value="${recMode}"]`);
+    if (recRadio) recRadio.checked = true;
+    $("inpRecStart").value = eff.record_schedule_start || "08:00";
+    $("inpRecEnd").value = eff.record_schedule_end || "22:00";
+    const recDays = Array.isArray(eff.record_schedule_days) ? eff.record_schedule_days.map(Number) : [0, 1, 2, 3, 4, 5, 6];
+    document.querySelectorAll('#recDaysGroup input[type="checkbox"]').forEach((chk) => {
+      chk.checked = recDays.includes(Number(chk.value));
+    });
+    if ($("selRecSegmentSec")) $("selRecSegmentSec").value = String(eff.record_segment_sec ?? 300);
+    updateRecScheduleHint(data.record_schedule_active);
+  }
+
+  function renderMotionScopedFields(data) {
+    const st = data.settings || {};
+    state.motionProfileScope = populateProfileScopeSelect(
+      $("selMotionProfileScope"),
+      $("btnMotionScopeReset"),
+      state.motionProfileScope,
+      st
+    ) || "";
+    const eff = effectiveSettingsForScope(st, state.motionProfileScope);
+    $("chkMotionEnabled").checked = Boolean(eff.motion_enabled);
+    $("chkBgArmed").checked = Boolean(eff.motion_background_armed);
+    $("chkLightSuppression").checked = eff.motion_light_suppression !== false;
+    $("rngSensitivity").value = eff.motion_sensitivity ?? 55;
+    $("valSensitivity").textContent = String(eff.motion_sensitivity ?? 55);
+    syncPreviewSensitivityUi(eff.motion_sensitivity ?? 55, true);
+    $("numCooldown").value = eff.motion_cooldown_sec ?? 10;
+    $("numMaxClip").value = eff.motion_max_clip_sec ?? 120;
+    state.roiPolygonsDraft = Array.isArray(eff.motion_roi_polygons)
+      ? eff.motion_roi_polygons.map((p) => p.map((pt) => [Number(pt[0]), Number(pt[1])]))
+      : [];
+    state.roiCurrentPoly = [];
+    state.roiInvertDraft = Boolean(eff.motion_roi_invert);
+    const roiSemRadio = document.querySelector(`input[name="roiSemantics"][value="${state.roiInvertDraft ? "ignore" : "alert"}"]`);
+    if (roiSemRadio) roiSemRadio.checked = true;
+    $("chkMotionScheduleEnabled").checked = Boolean(eff.motion_schedule_enabled);
+    $("inpMotionStart").value = eff.motion_schedule_start || "08:00";
+    $("inpMotionEnd").value = eff.motion_schedule_end || "22:00";
+    $("wrapMotionSchedule").hidden = !eff.motion_schedule_enabled;
+    const schedDays = Array.isArray(eff.motion_schedule_days) ? eff.motion_schedule_days.map(Number) : [0, 1, 2, 3, 4, 5, 6];
+    document.querySelectorAll('#motionDaysGroup input[type="checkbox"]').forEach((chk) => {
+      chk.checked = schedDays.includes(Number(chk.value));
+    });
+    updateMotionScheduleHint(data.motion_schedule_active);
+    renderRoiCanvas();
+  }
+
   function renderAllSettings(data) {
     const st = data.settings || {};
 
@@ -1482,6 +2115,7 @@
     $("boxCustomCapture").hidden = $("selCaptureDir").value !== "custom";
 
     $("chkQuotaEnabled").checked = Boolean(st.quota_enabled);
+    if ($("wrapQuotaFields")) $("wrapQuotaFields").hidden = !st.quota_enabled;
     $("numQuotaDays").value = st.quota_max_days ?? 14;
     $("numQuotaGb").value = st.quota_max_gb ?? 10;
     const qs = data.quota_stats || {};
@@ -1491,8 +2125,12 @@
     const pct = maxGb > 0 ? Math.min(100, Math.round(((qs.total_gb || 0) / maxGb) * 100)) : 0;
     $("quotaMeterFill").style.width = `${pct}%`;
 
+    // 1.5 Scheduled Recording
+    renderRecordingScopedFields(data);
+
     // 2. GPU
     $("chkHwAccelEnabled").checked = Boolean(st.hw_accel_enabled);
+    if ($("wrapGpuPolicy")) $("wrapGpuPolicy").hidden = !st.hw_accel_enabled;
     const modeVal = st.hw_accel_mode || "auto";
     const modeRadio = document.querySelector(`input[name="gpuMode"][value="${modeVal}"]`);
     if (modeRadio) modeRadio.checked = true;
@@ -1501,30 +2139,7 @@
     renderGpuSection(data.gpus || [], data.active_encoder || {}, st);
 
     // 3. Motion & Custom ROI
-    $("chkMotionEnabled").checked = Boolean(st.motion_enabled);
-    $("chkBgArmed").checked = Boolean(st.motion_background_armed);
-    $("chkLightSuppression").checked = st.motion_light_suppression !== false;
-    $("rngSensitivity").value = st.motion_sensitivity ?? 55;
-    $("valSensitivity").textContent = String(st.motion_sensitivity ?? 55);
-    $("numCooldown").value = st.motion_cooldown_sec ?? 10;
-    $("numMaxClip").value = st.motion_max_clip_sec ?? 120;
-    state.roiPolygonsDraft = Array.isArray(st.motion_roi_polygons)
-      ? st.motion_roi_polygons.map((p) => p.map((pt) => [Number(pt[0]), Number(pt[1])]))
-      : [];
-    state.roiCurrentPoly = [];
-    state.roiInvertDraft = Boolean(st.motion_roi_invert);
-    const roiSemRadio = document.querySelector(`input[name="roiSemantics"][value="${state.roiInvertDraft ? "ignore" : "alert"}"]`);
-    if (roiSemRadio) roiSemRadio.checked = true;
-    $("chkMotionScheduleEnabled").checked = Boolean(st.motion_schedule_enabled);
-    $("inpMotionStart").value = st.motion_schedule_start || "08:00";
-    $("inpMotionEnd").value = st.motion_schedule_end || "22:00";
-    $("wrapMotionSchedule").hidden = !st.motion_schedule_enabled;
-    const schedDays = Array.isArray(st.motion_schedule_days) ? st.motion_schedule_days.map(Number) : [0, 1, 2, 3, 4, 5, 6];
-    document.querySelectorAll('#motionDaysGroup input[type="checkbox"]').forEach((chk) => {
-      chk.checked = schedDays.includes(Number(chk.value));
-    });
-    updateMotionScheduleHint(data.motion_schedule_active);
-    renderRoiCanvas();
+    renderMotionScopedFields(data);
 
     // 4. AI
     $("chkAiEnabled").checked = Boolean(st.ai_enabled);
@@ -1538,12 +2153,21 @@
     const aiMode = st.ai_filter_mode || "tag_only";
     const aiRadio = document.querySelector(`input[name="aiFilterMode"][value="${aiMode}"]`);
     if (aiRadio) aiRadio.checked = true;
+    const detAi = $("detailsAiModel");
+    if (detAi && !detAi.dataset.userToggled) {
+      detAi.open = !Boolean(data.ai?.model_exists);
+    }
     renderAiStatus(data.ai || {});
 
     // 5. RTSP / go2rtc
     $("chkRtspEnabled").checked = Boolean(st.rtsp_enabled);
     $("numRtspPort").value = st.rtsp_port ?? 8554;
     $("numRtspApiPort").value = st.rtsp_api_port ?? 1984;
+    if ($("numRtspWebrtcPort")) $("numRtspWebrtcPort").value = st.rtsp_webrtc_port ?? 8555;
+    if ($("inpRtspWebrtcCandidates")) $("inpRtspWebrtcCandidates").value = st.rtsp_webrtc_candidates || "";
+    if ($("chkRtspAudioEnabled")) $("chkRtspAudioEnabled").checked = Boolean(st.rtsp_audio_enabled);
+    if ($("wrapRtspAudioDevice")) $("wrapRtspAudioDevice").hidden = !st.rtsp_audio_enabled;
+    if ($("selRtspAudioDevice")) $("selRtspAudioDevice").value = st.rtsp_audio_device || "auto";
     $("inpRtspDownloadUrl").value = st.rtsp_download_url || "";
     $("inpRtspPrefix").value = st.rtsp_path_prefix || "usbcam";
     $("chkRtspAuth").checked = Boolean(st.rtsp_auth_enabled);
@@ -1554,25 +2178,34 @@
 
     // 6. V3 Active Alert Push
     $("chkNotifyEnabled").checked = Boolean(st.notify_enabled);
+    if ($("wrapNotifyOptions")) $("wrapNotifyOptions").hidden = !st.notify_enabled;
     const nEvents = Array.isArray(st.notify_events) ? st.notify_events : ["ai_person", "ai_pet", "motion"];
     $("chkNotifyPerson").checked = nEvents.includes("ai_person");
     $("chkNotifyPet").checked = nEvents.includes("ai_pet");
     $("chkNotifyMotion").checked = nEvents.includes("motion");
     $("numNotifyCooldown").value = st.notify_cooldown_sec ?? 60;
     $("chkNotifyAttachImage").checked = st.notify_attach_image !== false;
+    if ($("chkNotifyDrawBoxes")) $("chkNotifyDrawBoxes").checked = st.notify_draw_boxes !== false;
+    const attachVid = st.notify_attach_video !== false;
+    if ($("chkNotifyAttachVideo")) $("chkNotifyAttachVideo").checked = attachVid;
+    if ($("wrapNotifyVideoSec")) $("wrapNotifyVideoSec").hidden = !attachVid;
+    if ($("selNotifyVideoSec")) $("selNotifyVideoSec").value = String(st.notify_video_sec ?? 5);
     $("chkNotifyQuietEnabled").checked = Boolean(st.notify_quiet_enabled);
     $("inpQuietStart").value = st.notify_quiet_start || "23:00";
     $("inpQuietEnd").value = st.notify_quiet_end || "07:00";
     $("wrapQuietHours").hidden = !st.notify_quiet_enabled;
     $("chkWecomEnabled").checked = Boolean(st.notify_wecom_enabled);
     $("inpWecomWebhook").value = st.notify_wecom_webhook || "";
+    if ($("wrapWecomBody")) $("wrapWecomBody").hidden = !st.notify_wecom_enabled && !(st.notify_wecom_webhook || "").trim();
     $("chkFeishuEnabled").checked = Boolean(st.notify_feishu_enabled);
     $("inpFeishuWebhook").value = st.notify_feishu_webhook || "";
     $("inpFeishuSecret").value = st.notify_feishu_secret || "";
+    if ($("wrapFeishuBody")) $("wrapFeishuBody").hidden = !st.notify_feishu_enabled && !(st.notify_feishu_webhook || "").trim();
     renderNotifyStatus(data.notify || {});
 
     // 7. Security & Privacy Lock
     renderSecuritySection(st);
+    clearAllSettingsDirty();
   }
 
   function updateMotionScheduleHint(activeFromServer) {
@@ -1759,7 +2392,7 @@
 
       const resEl = document.createElement("span");
       resEl.className = it.ok ? "notify-badge-ok" : "notify-badge-fail";
-      resEl.textContent = it.ok ? (it.image_sent ? "成功 (含图)" : "成功") : "失败";
+      resEl.textContent = it.ok ? (it.video_sent ? "成功 (含视频)" : it.image_sent ? "成功 (含图)" : "成功") : "失败";
 
       row.append(meta, resEl);
       list.appendChild(row);
@@ -1944,6 +2577,7 @@
         toast("最多支持 16 个自定义 ROI 区域", "warn");
       } else {
         state.roiPolygonsDraft.push([...state.roiCurrentPoly]);
+        markSectionDirty("motion");
       }
     }
     state.roiCurrentPoly = [];
@@ -1954,7 +2588,29 @@
   function refreshRoiBackground() {
     const dev = state.selectedDevice || state.cameras[0]?.device;
     if (!dev) return;
-    $("roiBgImg").src = apiUrl(`/api/snapshot/download?device=${encodeURIComponent(dev)}&t=${Date.now()}`);
+    const img = $("roiBgImg");
+    img.onload = () => {
+      if (img.naturalWidth > 0 && img.naturalHeight > 0 && $("roiEditorWrap")) {
+        $("roiEditorWrap").style.aspectRatio = `${img.naturalWidth} / ${img.naturalHeight}`;
+        setTimeout(renderRoiCanvas, 20);
+      }
+    };
+    img.src = mediaUrl(`/api/snapshot/download?device=${encodeURIComponent(dev)}&t=${Date.now()}`);
+  }
+
+  function updateRecScheduleHint(activeFromServer) {
+    const hint = $("recScheduleHint");
+    if (!hint) return;
+    if (!$("chkRecScheduleEnabled")?.checked) {
+      hint.textContent = "当前状态：未开启定时录像";
+      return;
+    }
+    const mode = document.querySelector('input[name="recScheduleMode"]:checked')?.value || "motion_only";
+    const active = typeof activeFromServer === "boolean" ? activeFromServer : Boolean(state.statusPayload?.record_schedule_active);
+    const s = $("inpRecStart")?.value || "08:00";
+    const e = $("inpRecEnd")?.value || "22:00";
+    const modeLabel = mode === "continuous" ? "持续分段录像" : "仅画面变化录像";
+    hint.textContent = `定时窗口 ${s} - ${e} · 策略：${modeLabel} · 当前${active ? "处于窗口内（已激活）" : "处于窗口外（待机 0 占用）"}`;
   }
 
   function renderAiStatus(ai) {
@@ -2050,10 +2706,11 @@
     } else if (rtsp.installed) {
       badge.textContent = rtsp.running ? "运行中" : "已安装(未启用)";
       badge.className = rtsp.running ? "status-badge ready" : "status-badge";
-      const apiPart = rtsp.api_port > 0 ? ` · WebRTC :${rtsp.api_port}` : "";
+      const apiPart = rtsp.api_port > 0 ? ` · WebUI :${rtsp.api_port}` : "";
+      const rtcPart = rtsp.webrtc_port > 0 ? ` · WebRTC :${rtsp.webrtc_port}` : "";
       desc.textContent = rtsp.last_error
         ? `异常: ${rtsp.last_error}`
-        : `go2rtc ${rtsp.version} · RTSP :${rtsp.port}${apiPart} · 按需转码零空闲占用`;
+        : `go2rtc ${rtsp.version} · RTSP :${rtsp.port}${apiPart}${rtcPart} · 按需转码零空闲占用`;
       btnInstall.textContent = "已安装";
       btnInstall.disabled = true;
       btnRestart.hidden = !rtsp.running;
@@ -2078,6 +2735,20 @@
     }
 
     const list = $("rtspStreamsList");
+    const audioSel = $("selRtspAudioDevice");
+    if (audioSel && Array.isArray(rtsp.alsa_devices)) {
+      const curVal = audioSel.value || state.statusPayload?.settings?.rtsp_audio_device || "auto";
+      audioSel.innerHTML = '<option value="auto">自动探测首个可用麦克风 (auto)</option>';
+      rtsp.alsa_devices.forEach((ad) => {
+        const opt = document.createElement("option");
+        opt.value = ad.device;
+        opt.textContent = `${ad.label || ad.device} (${ad.device})`;
+        audioSel.appendChild(opt);
+      });
+      if (Array.from(audioSel.options).some((o) => o.value === curVal)) {
+        audioSel.value = curVal;
+      }
+    }
     list.innerHTML = "";
     const streams = rtsp.streams || [];
     if (streams.length === 0) {
@@ -2178,6 +2849,194 @@
     });
     $("btnApplyProfile").addEventListener("click", applyProfileChange);
 
+    const setRecPresetDays = (daysArr) => {
+      document.querySelectorAll('#recDaysGroup input[type="checkbox"]').forEach((chk) => {
+        chk.checked = daysArr.includes(Number(chk.value));
+      });
+      markSectionDirty("recording");
+    };
+    $("btnRecPresetAll")?.addEventListener("click", () => setRecPresetDays([0, 1, 2, 3, 4, 5, 6]));
+    $("btnRecPresetWork")?.addEventListener("click", () => setRecPresetDays([0, 1, 2, 3, 4]));
+    $("btnRecPresetWeekend")?.addEventListener("click", () => setRecPresetDays([5, 6]));
+    $("chkRecScheduleEnabled")?.addEventListener("change", (e) => {
+      if ($("wrapRecSchedule")) $("wrapRecSchedule").hidden = !e.target.checked;
+      updateRecScheduleHint();
+    });
+    document.querySelectorAll('input[name="recScheduleMode"]').forEach((r) => {
+      r.addEventListener("change", () => updateRecScheduleHint());
+    });
+
+    // Quick Rename Dialog (do not dismiss on backdrop tap while mobile keyboard is active)
+    const dlgRename = $("dlgRenameCam");
+    $("btnRenameCamera")?.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const cam = currentCameraObj();
+      if (!cam || !dlgRename) return;
+      const key = cam.id || cam.device;
+      $("renameCamSubtitle").textContent = `硬件名称：${cam.raw_name || cam.name} (${cam.device})`;
+      $("inpRenameCam").value = cam.custom_name || "";
+      dlgRename.dataset.aliasKey = key;
+      dlgRename.dataset.device = cam.device;
+      dlgRename.showModal();
+    });
+    $("btnRenameCamCancel")?.addEventListener("click", () => dlgRename?.close());
+    const saveQuickAlias = async (newName) => {
+      const key = dlgRename?.dataset.aliasKey;
+      const dev = dlgRename?.dataset.device;
+      if (!key) return;
+      const aliases = { ...(state.statusPayload?.settings?.camera_aliases || {}) };
+      if (newName) aliases[key] = newName;
+      else {
+        delete aliases[key];
+        if (dev) delete aliases[dev];
+      }
+      try {
+        await saveSettingsPatch({ camera_aliases: aliases });
+        await scanCameras(true);
+        await loadStatus(true);
+        dlgRename.close();
+        toast(newName ? `已将摄像头命名为「${newName}」` : "已恢复默认硬件名称");
+      } catch (err) {
+        toast(`修改失败: ${err.message}`, "err");
+      }
+    };
+    $("inpRenameCam")?.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        saveQuickAlias($("inpRenameCam").value.trim());
+      }
+    });
+    $("btnRenameCamReset")?.addEventListener("click", () => saveQuickAlias(""));
+    $("btnRenameCamSave")?.addEventListener("click", () => saveQuickAlias($("inpRenameCam").value.trim()));
+
+    // Debug Overlay Panel & PTZ Floating Control Pad
+    const dbgPop = $("popoverDebug");
+    const dbgBtn = $("btnDebugOverlay");
+    dbgBtn?.addEventListener("click", (e) => {
+      e.stopPropagation();
+      if (!dbgPop) return;
+      dbgPop.hidden = !dbgPop.hidden;
+      syncDebugDockUi();
+      if (!dbgPop.hidden && window.innerWidth <= 768) {
+        setTimeout(() => dbgPop.scrollIntoView({ behavior: "smooth", block: "nearest" }), 20);
+      }
+    });
+    $("btnCloseDebugPop")?.addEventListener("click", () => {
+      if (dbgPop) dbgPop.hidden = true;
+    });
+    document.addEventListener("click", (e) => {
+      if (window.innerWidth > 768 && dbgPop && !dbgPop.hidden && !dbgPop.contains(e.target) && !dbgBtn?.contains(e.target)) {
+        dbgPop.hidden = true;
+      }
+    });
+    $("chkDbgRoi")?.addEventListener("change", (e) => {
+      state.showRoiPreview = Boolean(e.target.checked);
+      syncDebugDockUi();
+      drawOverlayCanvas();
+    });
+    $("chkDbgMotion")?.addEventListener("change", (e) => {
+      state.showMotionDebug = Boolean(e.target.checked);
+      if (!state.showMotionDebug) state.motionBoxes = [];
+      syncDebugDockUi();
+      sendWsDebugOpts();
+      drawOverlayCanvas();
+    });
+    $("chkDbgMotionChart")?.addEventListener("change", (e) => {
+      state.showMotionChart = Boolean(e.target.checked);
+      syncDebugDockUi();
+      sendWsDebugOpts();
+      if (state.showMotionChart && window.innerWidth <= 768) {
+        setTimeout(() => $("motionChartCard")?.scrollIntoView({ behavior: "smooth", block: "nearest" }), 20);
+      }
+    });
+    $("btnCloseMotionChart")?.addEventListener("click", () => {
+      state.showMotionChart = false;
+      syncDebugDockUi();
+      sendWsDebugOpts();
+    });
+    const commitPreviewSensitivity = async (rawVal) => {
+      const val = Math.max(1, Math.min(100, Math.round(Number(rawVal || 55))));
+      clearTimeout(state.dbgSensSaveTimer);
+      state.dbgSensSaveTimer = null;
+      syncPreviewSensitivityUi(val, true);
+      if ($("rngSensitivity")) $("rngSensitivity").value = String(val);
+      if ($("valSensitivity")) $("valSensitivity").textContent = String(val);
+      state.dbgSensPending = true;
+      try {
+        await saveSettingsPatch({ motion_sensitivity: val });
+      } catch (err) {
+        toast(`灵敏度更新失败: ${err.message}`, "err");
+      } finally {
+        state.dbgSensPending = false;
+      }
+    };
+    $("rngDbgSensitivity")?.addEventListener("input", (e) => {
+      const val = Math.max(1, Math.min(100, Math.round(Number(e.target.value || 55))));
+      syncPreviewSensitivityUi(val, false);
+      if ($("rngSensitivity")) $("rngSensitivity").value = String(val);
+      if ($("valSensitivity")) $("valSensitivity").textContent = String(val);
+      clearTimeout(state.dbgSensSaveTimer);
+      state.dbgSensSaveTimer = setTimeout(() => commitPreviewSensitivity(val), 200);
+    });
+    $("rngDbgSensitivity")?.addEventListener("change", (e) => {
+      commitPreviewSensitivity(e.target.value);
+    });
+    $("btnDbgSensDown")?.addEventListener("click", () => {
+      const cur = Number($("rngDbgSensitivity")?.value ?? 55);
+      commitPreviewSensitivity(Math.max(1, cur - 5));
+    });
+    $("btnDbgSensUp")?.addEventListener("click", () => {
+      const cur = Number($("rngDbgSensitivity")?.value ?? 55);
+      commitPreviewSensitivity(Math.min(100, cur + 5));
+    });
+    $("chkDbgAi")?.addEventListener("change", (e) => {
+      if (e.target.checked && !state.statusPayload?.ai?.ready) {
+        e.target.checked = false;
+        toast("AI 引擎尚未安装，请先前往「系统设置 → AI 识别」安装", "warn");
+        return;
+      }
+      state.showAiDebug = Boolean(e.target.checked);
+      if (!state.showAiDebug && !state.statusPayload?.settings?.ai_enabled) {
+        state.aiDetections = [];
+      }
+      syncDebugDockUi();
+      sendWsDebugOpts();
+      drawOverlayCanvas();
+    });
+    $("btnDbgGotoRoi")?.addEventListener("click", () => {
+      if (dbgPop) dbgPop.hidden = true;
+      switchTab("settings");
+      switchSettingSection("motion");
+    });
+
+    $("btnPtzToggle")?.addEventListener("click", () => {
+      state.ptzOpen = !state.ptzOpen;
+      syncPtzUiForCamera(currentCameraObj());
+    });
+    $("ptzPanel")?.addEventListener("click", async (e) => {
+      const btn = e.target.closest("[data-ptz]");
+      if (!btn || !state.selectedDevice) return;
+      const action = btn.dataset.ptz;
+      const stepScale = Number($("selPtzStep")?.value || 2);
+      try {
+        const res = await apiJson("/api/ptz/control", {
+          method: "POST",
+          body: JSON.stringify({
+            device: state.selectedDevice,
+            action,
+            step_scale: stepScale,
+          }),
+        });
+        const cam = currentCameraObj();
+        if (cam && res.ptz) {
+          cam.ptz = res.ptz;
+          syncPtzUiForCamera(cam);
+        }
+      } catch (err) {
+        toast(`云台控制失败: ${err.message}`, "err");
+      }
+    });
+
     // Live Dock Controls
     $("btnFlipH").addEventListener("click", (e) => {
       state.flipH = !state.flipH;
@@ -2201,11 +3060,6 @@
       $("btnFlipV").classList.remove("active");
       applyStageTransform();
     });
-    $("btnRoiPreview").addEventListener("click", (e) => {
-      state.showRoiPreview = !state.showRoiPreview;
-      e.currentTarget.classList.toggle("active", state.showRoiPreview);
-      drawOverlayCanvas();
-    });
     $("btnSnapSave").addEventListener("click", takeSnapshotSave);
     $("btnSnapDownload").addEventListener("click", downloadSnapshotDirect);
     $("btnRecordToggle").addEventListener("click", toggleManualRecord);
@@ -2213,7 +3067,6 @@
     $("btnQuickAi").addEventListener("click", quickToggleAi);
     $("btnTogglePreview").addEventListener("click", () => setPaused(!state.paused));
     $("btnResumePreview").addEventListener("click", () => setPaused(false));
-    $("btnFullscreen").addEventListener("click", toggleFullscreen);
     if ($("btnVideoFs")) $("btnVideoFs").addEventListener("click", toggleFullscreen);
     if ($("btnExitMobileFs")) $("btnExitMobileFs").addEventListener("click", exitMobileLandscapeFs);
     if ($("btnFsSnap")) {
@@ -2253,6 +3106,7 @@
     });
     const onViewportResize = () => {
       updateQualityHudText();
+      if (state.showMotionChart) drawMotionChart();
       if (state.mobileFsActive) syncMobileFsGeometry();
     };
     window.addEventListener("resize", onViewportResize);
@@ -2282,7 +3136,8 @@
       state.tlDevice = e.target.value;
       loadTimeline();
     });
-    $("btnTlRefresh").addEventListener("click", loadTimeline);
+    $("btnTlRefresh").addEventListener("click", () => loadTimeline(false));
+    $("btnLoadMoreTimeline")?.addEventListener("click", () => loadTimeline(true));
 
     document.querySelectorAll("#tagFilterBar .tag-pill").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -2346,6 +3201,9 @@
     $("chkSameStorageDir").addEventListener("change", (e) => {
       $("grpCaptureDir").hidden = e.target.checked;
     });
+    $("chkQuotaEnabled")?.addEventListener("change", (e) => {
+      if ($("wrapQuotaFields")) $("wrapQuotaFields").hidden = !e.target.checked;
+    });
     $("selRecordDir").addEventListener("change", (e) => {
       $("boxCustomRecord").hidden = e.target.value !== "custom";
     });
@@ -2394,28 +3252,10 @@
         toast(`清理失败: ${err.message}`, "err");
       }
     });
-    $("btnSaveStorage").addEventListener("click", async () => {
-      const recSel = $("selRecordDir").value;
-      const capSel = $("selCaptureDir").value;
-      try {
-        await saveSettingsPatch({
-          same_storage_dir: $("chkSameStorageDir").checked,
-          record_dir_id: recSel === "custom" ? "custom:records" : recSel,
-          capture_dir_id: capSel === "custom" ? "custom:captures" : capSel,
-          custom_record_path: $("inpCustomRecordPath").value.trim(),
-          custom_capture_path: $("inpCustomCapturePath").value.trim(),
-          quota_enabled: $("chkQuotaEnabled").checked,
-          quota_max_days: Number($("numQuotaDays").value || 0),
-          quota_max_gb: Number($("numQuotaGb").value || 0),
-        });
-        toast("存储与配额设置已保存");
-        await loadStatus(true);
-      } catch (err) {
-        toast(`保存失败: ${err.message}`, "err");
-      }
-    });
-
     // Settings Section 2: GPU
+    $("chkHwAccelEnabled")?.addEventListener("change", (e) => {
+      if ($("wrapGpuPolicy")) $("wrapGpuPolicy").hidden = !e.target.checked;
+    });
     document.querySelectorAll('input[name="gpuMode"]').forEach((r) => {
       r.addEventListener("change", () => {
         $("wrapCustomGpuDevice").hidden = r.value !== "custom";
@@ -2432,21 +3272,6 @@
         toast(`探测完成，发现 ${res.gpus.length} 个 GPU 设备`);
       } catch (err) {
         toast(`探测失败: ${err.message}`, "err");
-      }
-    });
-    $("btnSaveGpu").addEventListener("click", async () => {
-      const mode = document.querySelector('input[name="gpuMode"]:checked')?.value || "auto";
-      try {
-        await saveSettingsPatch({
-          hw_accel_enabled: $("chkHwAccelEnabled").checked,
-          hw_accel_mode: mode,
-          hw_accel_device: $("selGpuDevice").value || "",
-          hw_accel_backend: $("selGpuBackend").value || "auto",
-        });
-        toast("显卡编码策略已更新");
-        await loadStatus(true);
-      } catch (err) {
-        toast(`保存失败: ${err.message}`, "err");
       }
     });
 
@@ -2531,6 +3356,7 @@
             toast("最多支持 16 个自定义 ROI 区域", "warn");
           } else {
             state.roiPolygonsDraft.push([[x1, y1], [x2, y1], [x2, y2], [x1, y2]]);
+            markSectionDirty("motion");
           }
         }
         state.roiRectStart = null;
@@ -2564,13 +3390,15 @@
     $("btnRoiDelLast").addEventListener("click", () => {
       if (state.roiCurrentPoly.length > 0) {
         state.roiCurrentPoly = [];
-      } else {
+      } else if (state.roiPolygonsDraft.length > 0) {
         state.roiPolygonsDraft.pop();
+        markSectionDirty("motion");
       }
       renderRoiCanvas();
     });
     $("btnRoiClear").addEventListener("click", () => {
       state.roiCurrentPoly = [];
+      if (state.roiPolygonsDraft.length > 0) markSectionDirty("motion");
       state.roiPolygonsDraft = [];
       renderRoiCanvas();
     });
@@ -2583,42 +3411,11 @@
       document.querySelectorAll('#motionDaysGroup input[type="checkbox"]').forEach((chk) => {
         chk.checked = daysArr.includes(Number(chk.value));
       });
+      markSectionDirty("motion");
     };
     $("btnSchedPresetAll").addEventListener("click", () => setPresetDays([0, 1, 2, 3, 4, 5, 6]));
     $("btnSchedPresetWork").addEventListener("click", () => setPresetDays([0, 1, 2, 3, 4]));
     $("btnSchedPresetWeekend").addEventListener("click", () => setPresetDays([5, 6]));
-    $("btnSaveMotion").addEventListener("click", async () => {
-      if (state.roiCurrentPoly.length >= 3) commitCurrentPoly();
-      const schedDays = [];
-      document.querySelectorAll('#motionDaysGroup input[type="checkbox"]:checked').forEach((chk) => {
-        schedDays.push(Number(chk.value));
-      });
-      if ($("chkMotionScheduleEnabled").checked && schedDays.length === 0) {
-        toast("请至少勾选 1 个生效星期", "warn");
-        return;
-      }
-      try {
-        await saveSettingsPatch({
-          motion_enabled: $("chkMotionEnabled").checked,
-          motion_background_armed: $("chkBgArmed").checked,
-          motion_light_suppression: $("chkLightSuppression").checked,
-          motion_sensitivity: Number($("rngSensitivity").value || 55),
-          motion_cooldown_sec: Number($("numCooldown").value || 10),
-          motion_max_clip_sec: Number($("numMaxClip").value || 120),
-          motion_schedule_enabled: $("chkMotionScheduleEnabled").checked,
-          motion_schedule_start: $("inpMotionStart").value || "08:00",
-          motion_schedule_end: $("inpMotionEnd").value || "22:00",
-          motion_schedule_days: schedDays,
-          motion_roi_polygons: state.roiPolygonsDraft,
-          motion_roi_invert: state.roiInvertDraft,
-        });
-        drawOverlayCanvas();
-        toast("移动侦测、布防时段与 ROI 设置已保存");
-        await loadStatus(true);
-      } catch (err) {
-        toast(`保存失败: ${err.message}`, "err");
-      }
-    });
 
     // Settings Section 4: AI
     $("rngAiConfidence").addEventListener("input", (e) => {
@@ -2647,9 +3444,15 @@
         }
       });
     });
+    $("detailsAiModel")?.addEventListener("toggle", (e) => {
+      e.currentTarget.dataset.userToggled = "1";
+    });
     $("btnAiFillMirror").addEventListener("click", () => {
       const def = state.statusPayload?.ai?.default_model_url || "";
-      if (def) $("inpAiModelUrl").value = def;
+      if (def) {
+        $("inpAiModelUrl").value = def;
+        markSectionDirty("ai");
+      }
     });
     $("btnAiDownloadModel").addEventListener("click", async () => {
       const url = $("inpAiModelUrl").value.trim();
@@ -2729,25 +3532,6 @@
         $("aiTestResultText").textContent = `测试失败: ${err.message}`;
       }
     });
-    $("btnSaveAi").addEventListener("click", async () => {
-      const targets = [];
-      if ($("chkAiTargetPerson").checked) targets.push("person");
-      if ($("chkAiTargetPet").checked) targets.push("pet");
-      const mode = document.querySelector('input[name="aiFilterMode"]:checked')?.value || "tag_only";
-      try {
-        await saveSettingsPatch({
-          ai_enabled: $("chkAiEnabled").checked,
-          ai_overlay_enabled: $("chkAiOverlay").checked,
-          ai_model_url: $("inpAiModelUrl").value.trim(),
-          ai_targets: targets.length ? targets : ["person"],
-          ai_confidence: Number($("rngAiConfidence").value || 0.45),
-          ai_filter_mode: mode,
-        });
-        toast("AI 识别配置已保存");
-      } catch (err) {
-        toast(`保存失败: ${err.message}`, "err");
-      }
-    });
 
     // Settings Section 5: RTSP / go2rtc
     $("chkRtspAuth").addEventListener("change", (e) => {
@@ -2787,25 +3571,6 @@
         toast(`重启失败: ${err.message}`, "err");
       }
     });
-    $("btnSaveRtsp").addEventListener("click", async () => {
-      try {
-        await saveSettingsPatch({
-          rtsp_enabled: $("chkRtspEnabled").checked,
-          rtsp_port: Number($("numRtspPort").value || 8554),
-          rtsp_api_port: Number($("numRtspApiPort").value ?? 1984),
-          rtsp_download_url: $("inpRtspDownloadUrl").value.trim(),
-          rtsp_path_prefix: $("inpRtspPrefix").value.trim() || "usbcam",
-          rtsp_auth_enabled: $("chkRtspAuth").checked,
-          rtsp_username: $("inpRtspUser").value.trim() || "admin",
-          rtsp_password: $("inpRtspPass").value,
-        });
-        toast("go2rtc 推流设置已保存");
-        await loadStatus(true);
-      } catch (err) {
-        toast(`保存失败: ${err.message}`, "err");
-      }
-    });
-
     // Settings Section 6: V3 Active Alert Push
     const wireSecretToggle = (btnId, inpId) => {
       const btn = $(btnId);
@@ -2821,8 +3586,20 @@
     wireSecretToggle("btnToggleFeishuVis", "inpFeishuWebhook");
     wireSecretToggle("btnToggleFeishuSecretVis", "inpFeishuSecret");
 
+    $("chkNotifyEnabled")?.addEventListener("change", (e) => {
+      if ($("wrapNotifyOptions")) $("wrapNotifyOptions").hidden = !e.target.checked;
+    });
+    $("chkNotifyAttachVideo")?.addEventListener("change", (e) => {
+      if ($("wrapNotifyVideoSec")) $("wrapNotifyVideoSec").hidden = !e.target.checked;
+    });
     $("chkNotifyQuietEnabled").addEventListener("change", (e) => {
       $("wrapQuietHours").hidden = !e.target.checked;
+    });
+    $("chkWecomEnabled")?.addEventListener("change", (e) => {
+      if ($("wrapWecomBody")) $("wrapWecomBody").hidden = !e.target.checked && !$("inpWecomWebhook").value.trim();
+    });
+    $("chkFeishuEnabled")?.addEventListener("change", (e) => {
+      if ($("wrapFeishuBody")) $("wrapFeishuBody").hidden = !e.target.checked && !$("inpFeishuWebhook").value.trim();
     });
 
     const collectNotifyPatch = () => {
@@ -2835,6 +3612,9 @@
         notify_events: events,
         notify_cooldown_sec: Number($("numNotifyCooldown").value || 60),
         notify_attach_image: $("chkNotifyAttachImage").checked,
+        notify_draw_boxes: $("chkNotifyDrawBoxes") ? $("chkNotifyDrawBoxes").checked : true,
+        notify_attach_video: $("chkNotifyAttachVideo") ? $("chkNotifyAttachVideo").checked : true,
+        notify_video_sec: Number($("selNotifyVideoSec")?.value || 5),
         notify_quiet_enabled: $("chkNotifyQuietEnabled").checked,
         notify_quiet_start: $("inpQuietStart").value || "23:00",
         notify_quiet_end: $("inpQuietEnd").value || "07:00",
@@ -2846,14 +3626,208 @@
       };
     };
 
-    $("btnSaveNotify").addEventListener("click", async () => {
-      try {
+    const saveSection = async (sec) => {
+      if (sec === "storage") {
+        const recSel = $("selRecordDir").value;
+        const capSel = $("selCaptureDir").value;
+        await saveSettingsPatch({
+          same_storage_dir: $("chkSameStorageDir").checked,
+          record_dir_id: recSel === "custom" ? "custom:records" : recSel,
+          capture_dir_id: capSel === "custom" ? "custom:captures" : capSel,
+          custom_record_path: $("inpCustomRecordPath").value.trim(),
+          custom_capture_path: $("inpCustomCapturePath").value.trim(),
+          quota_enabled: $("chkQuotaEnabled").checked,
+          quota_max_days: Number($("numQuotaDays").value || 0),
+          quota_max_gb: Number($("numQuotaGb").value || 0),
+        });
+        toast("存储与配额设置已保存");
+        await loadStatus(true);
+      } else if (sec === "recording") {
+        const days = [];
+        document.querySelectorAll('#recDaysGroup input[type="checkbox"]:checked').forEach((chk) => {
+          days.push(Number(chk.value));
+        });
+        if ($("chkRecScheduleEnabled").checked && days.length === 0) {
+          toast("定时录像请至少勾选 1 个生效星期", "warn");
+          return false;
+        }
+        const mode = document.querySelector('input[name="recScheduleMode"]:checked')?.value || "motion_only";
+        const recPatch = {
+          record_schedule_enabled: $("chkRecScheduleEnabled").checked,
+          record_schedule_mode: mode,
+          record_schedule_start: $("inpRecStart").value || "08:00",
+          record_schedule_end: $("inpRecEnd").value || "22:00",
+          record_schedule_days: days,
+          record_segment_sec: Number($("selRecSegmentSec").value || 300),
+        };
+        const recScope = state.recProfileScope || "";
+        await saveSettingsPatch(
+          recScope
+            ? { camera_profile_patch: { key: recScope, patch: recPatch } }
+            : recPatch
+        );
+        toast(recScope ? "当前摄像头定时录像档案已保存" : "定时录像设置已保存");
+        await loadStatus(true);
+      } else if (sec === "gpu") {
+        const mode = document.querySelector('input[name="gpuMode"]:checked')?.value || "auto";
+        await saveSettingsPatch({
+          hw_accel_enabled: $("chkHwAccelEnabled").checked,
+          hw_accel_mode: mode,
+          hw_accel_device: $("selGpuDevice").value || "",
+          hw_accel_backend: $("selGpuBackend").value || "auto",
+        });
+        toast("显卡编码策略已更新");
+        await loadStatus(true);
+      } else if (sec === "motion") {
+        if (state.roiCurrentPoly.length >= 3) commitCurrentPoly();
+        const schedDays = [];
+        document.querySelectorAll('#motionDaysGroup input[type="checkbox"]:checked').forEach((chk) => {
+          schedDays.push(Number(chk.value));
+        });
+        if ($("chkMotionScheduleEnabled").checked && schedDays.length === 0) {
+          toast("请至少勾选 1 个生效星期", "warn");
+          return false;
+        }
+        const motionPatch = {
+          motion_enabled: $("chkMotionEnabled").checked,
+          motion_background_armed: $("chkBgArmed").checked,
+          motion_light_suppression: $("chkLightSuppression").checked,
+          motion_sensitivity: Number($("rngSensitivity").value || 55),
+          motion_cooldown_sec: Number($("numCooldown").value || 10),
+          motion_max_clip_sec: Number($("numMaxClip").value || 120),
+          motion_schedule_enabled: $("chkMotionScheduleEnabled").checked,
+          motion_schedule_start: $("inpMotionStart").value || "08:00",
+          motion_schedule_end: $("inpMotionEnd").value || "22:00",
+          motion_schedule_days: schedDays,
+          motion_roi_polygons: state.roiPolygonsDraft,
+          motion_roi_invert: state.roiInvertDraft,
+        };
+        const motionScope = state.motionProfileScope || "";
+        await saveSettingsPatch(
+          motionScope
+            ? { camera_profile_patch: { key: motionScope, patch: motionPatch } }
+            : motionPatch
+        );
+        drawOverlayCanvas();
+        toast(motionScope ? "当前摄像头移动侦测档案已保存" : "移动侦测、布防时段与 ROI 设置已保存");
+        await loadStatus(true);
+      } else if (sec === "ai") {
+        const targets = [];
+        if ($("chkAiTargetPerson").checked) targets.push("person");
+        if ($("chkAiTargetPet").checked) targets.push("pet");
+        const mode = document.querySelector('input[name="aiFilterMode"]:checked')?.value || "tag_only";
+        await saveSettingsPatch({
+          ai_enabled: $("chkAiEnabled").checked,
+          ai_overlay_enabled: $("chkAiOverlay").checked,
+          ai_model_url: $("inpAiModelUrl").value.trim(),
+          ai_targets: targets.length ? targets : ["person"],
+          ai_confidence: Number($("rngAiConfidence").value || 0.45),
+          ai_filter_mode: mode,
+        });
+        toast("AI 识别配置已保存");
+        await loadStatus(true);
+      } else if (sec === "rtsp") {
+        await saveSettingsPatch({
+          rtsp_enabled: $("chkRtspEnabled").checked,
+          rtsp_port: Number($("numRtspPort").value || 8554),
+          rtsp_api_port: Number($("numRtspApiPort").value ?? 1984),
+          rtsp_webrtc_port: Number($("numRtspWebrtcPort")?.value || 8555),
+          rtsp_webrtc_candidates: ($("inpRtspWebrtcCandidates")?.value || "").trim(),
+          rtsp_audio_enabled: Boolean($("chkRtspAudioEnabled")?.checked),
+          rtsp_audio_device: ($("selRtspAudioDevice")?.value || "auto").trim() || "auto",
+          rtsp_download_url: $("inpRtspDownloadUrl").value.trim(),
+          rtsp_path_prefix: $("inpRtspPrefix").value.trim() || "usbcam",
+          rtsp_auth_enabled: $("chkRtspAuth").checked,
+          rtsp_username: $("inpRtspUser").value.trim() || "admin",
+          rtsp_password: $("inpRtspPass").value,
+        });
+        toast("go2rtc 推流设置已保存");
+        await loadStatus(true);
+      } else if (sec === "notify") {
         await saveSettingsPatch(collectNotifyPatch());
         toast("报警推送设置已保存");
         await loadStatus(true);
+      }
+      return true;
+    };
+
+    const settingsRoot = $("view-settings");
+    const onSettingsFieldMutated = (e) => {
+      const target = e.target;
+      if (!target || target.closest("#settingsSaveBar")) return;
+      if (
+        target.id === "inpAiModelFile" ||
+        target.id === "inpAiModelLocalPath" ||
+        target.id === "selRecProfileScope" ||
+        target.id === "selMotionProfileScope"
+      ) return;
+      const panel = target.closest(".settings-panel");
+      if (!panel) return;
+      const sec = panel.id.replace(/^sec-/, "");
+      markSectionDirty(sec);
+    };
+    settingsRoot?.addEventListener("input", onSettingsFieldMutated);
+    settingsRoot?.addEventListener("change", onSettingsFieldMutated);
+
+    $("selRecProfileScope")?.addEventListener("change", (e) => {
+      state.recProfileScope = e.target.value || "";
+      clearSectionDirty("recording");
+      if (state.statusPayload) renderRecordingScopedFields(state.statusPayload);
+    });
+    $("btnRecScopeReset")?.addEventListener("click", async () => {
+      const key = state.recProfileScope;
+      if (!key) return;
+      await saveSettingsPatch({ camera_profile_patch: { key, reset: true } });
+      clearSectionDirty("recording");
+      toast("已恢复使用全局默认定时录像计划");
+      await loadStatus(true);
+    });
+    $("selMotionProfileScope")?.addEventListener("change", (e) => {
+      state.motionProfileScope = e.target.value || "";
+      clearSectionDirty("motion");
+      if (state.statusPayload) renderMotionScopedFields(state.statusPayload);
+    });
+    $("btnMotionScopeReset")?.addEventListener("click", async () => {
+      const key = state.motionProfileScope;
+      if (!key) return;
+      await saveSettingsPatch({ camera_profile_patch: { key, reset: true } });
+      clearSectionDirty("motion");
+      toast("已恢复使用全局默认移动侦测与 ROI 配置");
+      await loadStatus(true);
+    });
+    $("chkRtspAudioEnabled")?.addEventListener("change", (e) => {
+      if ($("wrapRtspAudioDevice")) $("wrapRtspAudioDevice").hidden = !e.target.checked;
+    });
+
+    $("btnSettingsSave")?.addEventListener("click", async () => {
+      if (state.settingsSaving) return;
+      const sec = state.activeSettingSection;
+      const btn = $("btnSettingsSave");
+      state.settingsSaving = true;
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = "保存中...";
+      }
+      try {
+        const ok = await saveSection(sec);
+        if (ok !== false) clearSectionDirty(sec);
       } catch (err) {
         toast(`保存失败: ${err.message}`, "err");
+      } finally {
+        state.settingsSaving = false;
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = "保存设置";
+        }
       }
+    });
+
+    $("btnSettingsDiscard")?.addEventListener("click", () => {
+      clearAllSettingsDirty();
+      if (state.statusPayload) {
+        renderAllSettings(state.statusPayload);
+      }
+      toast("已放弃未保存的修改");
     });
 
     const runNotifyTest = async (channel, btnEl) => {
@@ -3146,11 +4120,17 @@
     });
 
     document.addEventListener("visibilitychange", async () => {
-      if (document.visibilityState === "hidden") {
+      const isHidden = document.visibilityState === "hidden";
+      if (state.ws && state.ws.readyState === WebSocket.OPEN) {
+        try {
+          state.ws.send(JSON.stringify({ type: "visibility", hidden: isHidden }));
+        } catch (_e) {}
+      }
+      if (isHidden) {
         state.hiddenAt = Date.now();
         return;
       }
-      if (document.visibilityState === "visible" && state.authEnabled && state.authUnlocked) {
+      if (state.authEnabled && state.authUnlocked) {
         if (state.authSessionMinutes <= 0) {
           if (state.hiddenAt > 0 && Date.now() - state.hiddenAt >= 3000) {
             safeSaveToken("", false);
@@ -3165,6 +4145,8 @@
           if (st.auth_enabled && !st.unlocked) {
             safeSaveToken("", false);
             showAuthLock("会话已过期，请重新输入 6 位数字密码");
+          } else {
+            refreshMediaTicket();
           }
         } catch (_e) {}
       }
@@ -3195,9 +4177,17 @@
 
   // ---- Init & Hotplug Poll ----
   async function bootWorkspace() {
+    await refreshMediaTicket();
     await loadStatus(true);
     await scanCameras(true);
     await loadRecentEvents();
+    if (!state.ticketRefreshTimer) {
+      state.ticketRefreshTimer = setInterval(() => {
+        if (state.authEnabled && state.authUnlocked && document.visibilityState !== "hidden") {
+          refreshMediaTicket();
+        }
+      }, 20000);
+    }
     if (!state.pollTimersStarted) {
       state.pollTimersStarted = true;
       setInterval(() => {
