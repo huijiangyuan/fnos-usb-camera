@@ -28,6 +28,18 @@
       "is_docker": false,
       "service_port": "",
       "releases": {
+        "2.4.1": {
+          "changelog": "v2.4.1：新增应用内版本检测与更新提示（GitHub Releases API + fnpack.json 双源兜底、6 小时缓存、关于页手动检查与横幅提醒/忽略），同步 fnpack.json 元数据，并修复更新横幅样式导致的移动端页面滚动与布局异常。",
+          "updated_at": "2026-12-14T09:10:00+08:00",
+          "os_min_version": "1.1.3100",
+          "packages": {
+            "all": {
+              "download_url": "https://github.com/huijiangyuan/fnos-usb-camera/releases/download/v2.4.1/usb-camera-v2.4.1.fpk",
+              "sha256": "b8a2a0fe3e9e9953fa75a29c0703bb9052f1dc4a417c2ad6758926ca131d0508",
+              "size": 231502
+            }
+          }
+        },
         "2.4.0": {
           "changelog": "v2.4.0：全面性能优化与功能升级——SQLite WAL 索引与时间轴分页加载、抓拍缩略图隔离、非阻塞异步分段封尾、按摄像头独立配置档案与多摄并发看门狗、断线自愈重连、go2rtc WebRTC/ALSA 音频、定时仅画面变化录像与 PTZ 云台控制、预览实时侦测曲线与 ROI AI/AE 曝光漂移双重过滤、30s 短期媒体票据及 SSRF/413 HTTP 加固。",
           "updated_at": "2026-12-13T21:31:03+08:00",
