@@ -38,10 +38,11 @@ from storage import (
     test_custom_path,
 )
 from stream_manager import StreamManager
+from update_checker import UpdateChecker
 from v4l2_probe import control_ptz, get_ptz_status
 
 WS_MAGIC_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
-APP_VERSION = "2.4.0"
+APP_VERSION = "2.4.1"
 
 MIME_OVERRIDES = {
     ".html": "text/html; charset=utf-8",
@@ -132,6 +133,7 @@ class AppContext:
         self.storage = storage
         self.streams = streams
         self.auth = auth or AuthManager(data_var=storage.data_var)
+        self.updater = UpdateChecker(current_version=APP_VERSION)
 
 
 class CameraHTTPHandler(BaseHTTPRequestHandler):
@@ -609,6 +611,11 @@ class CameraHTTPHandler(BaseHTTPRequestHandler):
                 self._send_json({"ok": True, "device": device, "ptz": get_ptz_status(device)})
             except Exception as exc:
                 self._send_error_json(400, str(exc))
+            return
+
+        if path == "/api/update/check":
+            force = qs.get("force", ["0"])[0] in ("1", "true", "yes")
+            self._send_json(self.ctx.updater.check(force=force))
             return
 
         self._serve_static(path)

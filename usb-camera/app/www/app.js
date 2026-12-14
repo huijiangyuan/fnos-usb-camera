@@ -160,6 +160,8 @@
     confirmCallback: null,
     settingsDirtySections: new Set(),
     settingsSaving: false,
+    updateInfo: null,
+    updateChecking: false,
   };
 
   const SAVEABLE_SECTIONS = new Set(["storage", "recording", "gpu", "motion", "ai", "rtsp", "notify"]);
@@ -308,6 +310,131 @@
     dlg.showModal();
   }
 
+  function readDismissedUpdateVersion() {
+    try {
+      return localStorage.getItem("usbcam_dismissed_update") || "";
+    } catch (_e) {
+      return "";
+    }
+  }
+
+  function saveDismissedUpdateVersion(ver) {
+    try {
+      if (ver) localStorage.setItem("usbcam_dismissed_update", String(ver));
+      else localStorage.removeItem("usbcam_dismissed_update");
+    } catch (_e) {}
+  }
+
+  function renderUpdateUi(info) {
+    state.updateInfo = info || null;
+    const badge = $("aboutUpdateBadge");
+    const desc = $("aboutUpdateDesc");
+    const notes = $("aboutUpdateNotes");
+    const dlLink = $("linkUpdateDownload");
+    const relLink = $("linkUpdateRelease");
+    const banner = $("updateBanner");
+    const bannerText = $("updateBannerText");
+    const hasUpdate = Boolean(info && info.has_update && info.latest_version);
+    const dismissed = hasUpdate && readDismissedUpdateVersion() === info.latest_version;
+
+    if (badge && desc && notes && dlLink && relLink) {
+      if (!info) {
+        badge.textContent = "未检测";
+        badge.className = "status-badge";
+        desc.textContent = "自动联网检查 GitHub Release 与应用源最新正式版";
+        notes.hidden = true;
+        dlLink.hidden = true;
+        relLink.hidden = true;
+      } else if (info.error && !info.latest_version) {
+        badge.textContent = "检查失败";
+        badge.className = "status-badge";
+        desc.textContent = info.error;
+        notes.hidden = true;
+        dlLink.hidden = true;
+        relLink.hidden = info.release_url ? false : true;
+        if (info.release_url) relLink.href = info.release_url;
+      } else if (hasUpdate) {
+        badge.textContent = `发现 v${info.latest_version}`;
+        badge.className = "status-badge busy";
+        const pubText = info.published_at ? ` · 发布于 ${String(info.published_at).slice(0, 10)}` : "";
+        desc.textContent = `当前版本 v${info.current_version}，最新正式版 v${info.latest_version}${pubText}`;
+        if (info.changelog) {
+          notes.textContent = info.changelog;
+          notes.hidden = false;
+        } else {
+          notes.hidden = true;
+        }
+        if (info.download_url) {
+          dlLink.href = info.download_url;
+          dlLink.hidden = false;
+        } else {
+          dlLink.hidden = true;
+        }
+        if (info.release_url) {
+          relLink.href = info.release_url;
+          relLink.hidden = false;
+        } else {
+          relLink.hidden = true;
+        }
+      } else {
+        badge.textContent = "已是最新";
+        badge.className = "status-badge ready";
+        desc.textContent = `当前已是最新版本 v${info.current_version}（远端最新 v${info.latest_version || info.current_version}）`;
+        notes.hidden = true;
+        dlLink.hidden = true;
+        relLink.hidden = !info.release_url;
+        if (info.release_url) relLink.href = info.release_url;
+      }
+    }
+
+    if (banner && bannerText) {
+      banner.hidden = !(hasUpdate && !dismissed);
+      if (hasUpdate && !dismissed) {
+        bannerText.textContent = `发现 USB摄像头 新版本 v${info.latest_version}（当前 v${info.current_version}）`;
+      }
+    }
+
+    $("railVersion")?.classList.toggle("has-update", hasUpdate);
+    $("mobileVerBadge")?.classList.toggle("has-update", hasUpdate);
+    document.querySelector('.rail-btn[data-tab="settings"]')?.classList.toggle("has-update", hasUpdate && !dismissed);
+    document.querySelector('.snav-btn[data-section="about"]')?.classList.toggle("has-update", hasUpdate);
+  }
+
+  async function checkAppUpdate(force = false, silent = true) {
+    if (state.updateChecking) return null;
+    state.updateChecking = true;
+    const btn = $("btnCheckUpdate");
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "检查中...";
+    }
+    try {
+      const data = await apiJson(`/api/update/check?force=${force ? 1 : 0}`);
+      renderUpdateUi(data);
+      if (!silent) {
+        if (data.error && !data.latest_version) {
+          toast(data.error, "warn");
+        } else if (data.has_update) {
+          toast(`发现新版本 v${data.latest_version}`, "ok");
+        } else {
+          toast(`当前已是最新版本 v${data.current_version}`, "ok");
+        }
+      }
+      return data;
+    } catch (err) {
+      if (!silent) {
+        toast(`检查更新失败: ${err.message}`, "err");
+      }
+      return null;
+    } finally {
+      state.updateChecking = false;
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = "检查更新";
+      }
+    }
+  }
+
   // ---- Navigation ----
   function switchTab(tab) {
     state.activeTab = tab;
@@ -383,9 +510,9 @@
     try {
       const data = await apiJson("/api/status");
       state.statusPayload = data;
-      $("railVersion").textContent = `v${data.version || "2.4.0"}`;
-      if ($("mobileVerBadge")) $("mobileVerBadge").textContent = `v${data.version || "2.4.0"}`;
-      $("aboutVersion").textContent = `v${data.version || "2.4.0"}`;
+      $("railVersion").textContent = `v${data.version || "2.4.1"}`;
+      if ($("mobileVerBadge")) $("mobileVerBadge").textContent = `v${data.version || "2.4.1"}`;
+      $("aboutVersion").textContent = `v${data.version || "2.4.1"}`;
       state.authEnabled = Boolean(data.auth?.enabled);
       state.authSessionMinutes = Number(data.auth?.session_minutes ?? 0);
       if ($("btnQuickLock")) $("btnQuickLock").hidden = !state.authEnabled;
@@ -4173,6 +4300,21 @@
     const dlgLightbox = $("dlgLightbox");
     wireDialogDismissFallback(dlgLightbox);
     $("btnLightboxClose").addEventListener("click", () => dlgLightbox.close());
+
+    // In-app Update Checker
+    const openAboutUpdateSection = () => {
+      switchTab("settings");
+      switchSettingSection("about");
+    };
+    $("railVersion")?.addEventListener("click", openAboutUpdateSection);
+    $("mobileVerBadge")?.addEventListener("click", openAboutUpdateSection);
+    $("btnUpdateBannerView")?.addEventListener("click", openAboutUpdateSection);
+    $("btnUpdateBannerDismiss")?.addEventListener("click", () => {
+      const ver = state.updateInfo?.latest_version || "";
+      if (ver) saveDismissedUpdateVersion(ver);
+      renderUpdateUi(state.updateInfo);
+    });
+    $("btnCheckUpdate")?.addEventListener("click", () => checkAppUpdate(true, false));
   }
 
   // ---- Init & Hotplug Poll ----
@@ -4181,6 +4323,9 @@
     await loadStatus(true);
     await scanCameras(true);
     await loadRecentEvents();
+    setTimeout(() => {
+      if (state.authUnlocked) checkAppUpdate(false, true);
+    }, 1500);
     if (!state.ticketRefreshTimer) {
       state.ticketRefreshTimer = setInterval(() => {
         if (state.authEnabled && state.authUnlocked && document.visibilityState !== "hidden") {

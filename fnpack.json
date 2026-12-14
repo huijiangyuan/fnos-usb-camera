@@ -28,6 +28,18 @@
       "is_docker": false,
       "service_port": "",
       "releases": {
+        "2.4.0": {
+          "changelog": "v2.4.0：全面性能优化与功能升级——SQLite WAL 索引与时间轴分页加载、抓拍缩略图隔离、非阻塞异步分段封尾、按摄像头独立配置档案与多摄并发看门狗、断线自愈重连、go2rtc WebRTC/ALSA 音频、定时仅画面变化录像与 PTZ 云台控制、预览实时侦测曲线与 ROI AI/AE 曝光漂移双重过滤、30s 短期媒体票据及 SSRF/413 HTTP 加固。",
+          "updated_at": "2026-12-13T21:31:03+08:00",
+          "os_min_version": "1.1.3100",
+          "packages": {
+            "all": {
+              "download_url": "https://github.com/huijiangyuan/fnos-usb-camera/releases/download/v2.4.0/usb-camera-v2.4.0.fpk",
+              "sha256": "6e60b3f6d49366501903fd3f97d2e2835e5321803b218bc367959b30130b0769",
+              "size": 227586
+            }
+          }
+        },
         "2.2.1": {
           "changelog": "v2.2.1：首个官方开发者证书正式签名发行版；包含 6 位数字 PIN 应用隐私锁（移动端数字键盘、每次打开/10分钟/30分钟等有效期策略）、移动侦测分时段布防计划及联动提示。",
           "updated_at": "2026-12-10T16:53:23+08:00",

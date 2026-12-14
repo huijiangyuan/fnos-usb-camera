@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta name="color-scheme" content="dark" />
   <title>USB 摄像头 - 飞牛 NAS 监控控制台</title>
-  <link rel="stylesheet" href="styles.css?v=2.4.0" />
+  <link rel="stylesheet" href="styles.css?v=2.4.1" />
 </head>
 <body>
   <div class="app-shell">
@@ -48,7 +48,7 @@
       </nav>
 
       <div class="rail-footer">
-        <span class="ver-chip" id="railVersion">v2.4.0</span>
+        <span class="ver-chip" id="railVersion" role="button" tabindex="0" title="点击检查更新">v2.4.1</span>
       </div>
     </aside>
 
@@ -71,7 +71,7 @@
         </div>
 
         <div class="ctx-right">
-          <span class="mobile-ver" id="mobileVerBadge">v2.4.0</span>
+          <span class="mobile-ver" id="mobileVerBadge" role="button" tabindex="0" title="点击检查更新">v2.4.1</span>
           <span class="runtime-pill is-idle" id="pillRuntime">待机 · 0% 占用</span>
           <button class="btn btn-ghost btn-sm" id="btnQuickLock" hidden title="立即锁定应用">锁定</button>
           <button class="btn btn-ghost btn-sm" id="btnDrawerToggle" title="展开/收起今日动态">
@@ -79,6 +79,17 @@
           </button>
         </div>
       </header>
+
+      <div class="update-banner" id="updateBanner" hidden role="status">
+        <div class="update-banner-copy">
+          <span class="update-banner-dot" aria-hidden="true"></span>
+          <span id="updateBannerText">发现新版本可升级</span>
+        </div>
+        <div class="update-banner-actions">
+          <button type="button" class="btn btn-primary btn-sm" id="btnUpdateBannerView">查看更新</button>
+          <button type="button" class="btn btn-ghost btn-sm" id="btnUpdateBannerDismiss">忽略此版本</button>
+        </div>
+      </div>
 
       <!-- View 1: Live Surveillance -->
       <main class="view-pane active" id="view-live">
@@ -1563,10 +1574,27 @@
               </div>
 
               <div class="about-grid">
-                <div class="about-kv"><span>当前版本</span><strong id="aboutVersion">v2.0.0</strong></div>
+                <div class="about-kv"><span>当前版本</span><strong id="aboutVersion">v2.4.1</strong></div>
                 <div class="about-kv"><span>FFmpeg 引擎</span><strong id="aboutFfmpeg">-</strong></div>
                 <div class="about-kv"><span>当前视频编码器</span><strong id="aboutEncoder">-</strong></div>
                 <div class="about-kv"><span>当前访问账号</span><strong id="aboutUser">-</strong></div>
+              </div>
+
+              <div class="about-update-box">
+                <div class="about-update-head">
+                  <div>
+                    <h3>版本更新检测</h3>
+                    <div class="muted small" id="aboutUpdateDesc">自动联网检查 GitHub Release 与应用源最新正式版</div>
+                  </div>
+                  <span class="status-badge" id="aboutUpdateBadge">未检测</span>
+                </div>
+                <pre class="update-notes" id="aboutUpdateNotes" hidden></pre>
+                <div class="about-actions">
+                  <button type="button" class="btn btn-secondary btn-sm" id="btnCheckUpdate">检查更新</button>
+                  <a class="btn btn-primary btn-sm" id="linkUpdateDownload" href="https://github.com/huijiangyuan/fnos-usb-camera/releases" target="_blank" rel="noopener noreferrer" hidden>下载 .fpk 安装包</a>
+                  <a class="btn btn-ghost btn-sm" id="linkUpdateRelease" href="https://github.com/huijiangyuan/fnos-usb-camera/releases" target="_blank" rel="noopener noreferrer" hidden>查看 Release</a>
+                </div>
+                <div class="muted small">下载签名 <code>.fpk</code> 后，在飞牛「应用中心 → 手动安装」直接覆盖安装即可，现有设置与录像数据自动保留。</div>
               </div>
 
               <div class="about-repo-box">
@@ -1703,6 +1731,6 @@
   </div>
 
   <div class="toast-container" id="toastContainer"></div>
-  <script src="app.js?v=2.4.0"></script>
+  <script src="app.js?v=2.4.1"></script>
 </body>
 </html>

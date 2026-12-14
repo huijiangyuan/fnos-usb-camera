@@ -125,6 +125,7 @@ code {
 }
 
 .rail-btn {
+  position: relative;
   width: 100%;
   padding: 10px 4px;
   border: 1px solid transparent;
@@ -167,6 +168,30 @@ code {
   padding: 2px 6px;
   border: 1px solid var(--border);
   border-radius: 999px;
+  cursor: pointer;
+}
+
+.ver-chip.has-update,
+.mobile-ver.has-update {
+  color: #fde68a;
+  border-color: rgba(245, 158, 11, 0.55);
+  background: rgba(245, 158, 11, 0.14);
+}
+
+.mobile-ver {
+  cursor: pointer;
+}
+
+.rail-btn.has-update::after {
+  content: "";
+  position: absolute;
+  top: 7px;
+  right: 10px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #f59e0b;
+  box-shadow: 0 0 0 3px rgba(245, 158, 11, 0.24);
 }
 
 .app-main {
@@ -1753,6 +1778,16 @@ body.mobile-fs-lock {
   flex-shrink: 0;
 }
 
+.snav-btn.has-update::after {
+  content: "";
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #f59e0b;
+  box-shadow: 0 0 0 3px rgba(245, 158, 11, 0.24);
+  flex-shrink: 0;
+}
+
 .settings-content {
   display: flex;
   flex-direction: column;
@@ -2362,6 +2397,83 @@ body.mobile-fs-lock {
 
 .about-actions a.btn {
   text-decoration: none;
+}
+
+.update-banner {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 16px;
+  background: rgba(245, 158, 11, 0.12);
+  border-bottom: 1px solid rgba(245, 158, 11, 0.34);
+  font-size: 13px;
+  flex-wrap: wrap;
+}
+
+.update-banner[hidden] {
+  display: none;
+}
+
+.update-banner-copy {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: #fde68a;
+  font-weight: 500;
+}
+
+.update-banner-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #f59e0b;
+  flex-shrink: 0;
+}
+
+.update-banner-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.about-update-box {
+  padding: 14px;
+  margin-bottom: 14px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.about-update-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.about-update-head h3 {
+  margin: 0 0 4px 0;
+  font-size: 14px;
+}
+
+.update-notes {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: rgba(15, 23, 42, 0.65);
+  border: 1px solid var(--border);
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 180px;
+  overflow-y: auto;
 }
 
 /* Native Dialogs (Modern Web Guidance) */

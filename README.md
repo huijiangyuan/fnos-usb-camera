@@ -35,6 +35,7 @@
 - **USB 转 RTSP / WebRTC 推流 (go2rtc)**：按需下载轻量单文件 **go2rtc**（带 SSRF、ELF/文件大小校验），通过 `exec:` 桥接 `app.sock` 同时输出标准 **RTSP** 与 **WebRTC** 低延迟流，支持自定义 WebUI/API 端口、WebRTC 媒体端口与 ICE 候选地址、可选 **ALSA 麦克风 AAC 伴音**采集，无客户端拉流 0 占用，支持账号密码鉴权与一键卸载。
 - **主动报警推送（V3）**：支持移动侦测与 AI 人形/宠物识别触发后通过**企业微信机器人**（Markdown + 目标框选且渐进压缩至 2MB 内的现场抓拍图 + 可选短视频）和**飞书机器人**（交互式告警卡片 + 可选 HMAC-SHA256 签名）实时推送，内置有界线程池、冷却防抖、跨午夜静默时段、瞬断自动重试及 `notify_history.json` 持久化历史。
 - **安全隐私与请求加固**：可选开启 **6 位数字 PIN** 应用独立访问密码（移动端数字键盘 + 每次打开/10分钟/30分钟/7天会话有效期 + PBKDF2-SHA256 存储 + 连续 5 次输错锁定 60 秒 + 一键锁定全端）；媒体/WebSocket 采用 **30 秒短期票据**（与配置管理 API 严格隔离），并包含 1MB 请求体 `413` 拦截、`HEAD` 鉴权及下载文件名 `Content-Disposition` 净化，同时保持内部 `go2rtc` 推流无感直通。
+- **应用内更新检测**：启动静默检查 GitHub Releases 与 `fnpack.json` 应用源（6 小时缓存），发现新版本时展示可忽略的顶部提示横幅，并在「系统设置 → 关于」提供更新日志预览与签名 `.fpk` 下载链接。
 
 > 下一期 **V4 规划**（AI Agent MCP/OpenAPI 分级控制 + Home Assistant MQTT Discovery 自动发现与离家自动布防联动）详见 [docs/ROADMAP.md](docs/ROADMAP.md)。
 
@@ -101,11 +102,11 @@ bash -n scripts/deploy_nas.sh
 
 - **推送到 `main` 或手动触发 `workflow_dispatch`**：自动运行全部语法与单元测试校验，并用官方固定版本 `fnpack` 打包 `.fpk` 上传至该次 Actions 的 Artifacts（保留 90 天）。
 - **双模式证书签名**：当仓库 Secrets 配置了 `FNOS_DEVELOPER_KEY` 与 `FNOS_DEVELOPER_CERT` 时，流水线自动校验公私钥匹配并使用开发者证书正式签名 `.fpk`；未配置时自动安全回退为 `--nosign` 无签名包用于本地测试。
-- **发布新版本**：先把 `usb-camera/manifest` 中的 `version` 改为新版本号并推送，再打同名标签，例如版本 `2.4.0` 对应标签 `v2.4.0`：
+- **发布新版本**：先把 `usb-camera/manifest` 中的 `version` 改为新版本号并推送，再打同名标签，例如版本 `2.4.1` 对应标签 `v2.4.1`：
 
 ```bash
-git tag v2.4.0
-git push origin v2.4.0
+git tag v2.4.1
+git push origin v2.4.1
 ```
 
 标签与 manifest 版本不一致时构建会直接失败。成功后自动创建 GitHub Release，附带 `usb-camera-v<版本>.fpk` 与其 `.sha256` 校验文件。

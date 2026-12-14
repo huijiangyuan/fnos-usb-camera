@@ -31,6 +31,7 @@ import recorder  # noqa: E402
 import rtsp_manager  # noqa: E402
 import storage  # noqa: E402
 import stream_manager  # noqa: E402
+import update_checker  # noqa: E402
 import v4l2_probe  # noqa: E402
 
 
@@ -1722,7 +1723,7 @@ class TestV24Optimizations(unittest.TestCase):
         self.assertEqual(len(rows), 3050)
 
         # Create real file & ensure dir mtime cache skips redundant iterdir scans
-        sample_mp4 = rec_dir / "MAN_20261213_120000_video0.mp4"
+        sample_mp4 = rec_dir / "REC_20261213_120000_video0.mp4"
         sample_mp4.write_bytes(b"\x00\x00\x00\x20ftypmp42")
         first = st.reconcile_and_list_recordings(date_str="2026-12-13")
         self.assertEqual(first["total"], 1)
@@ -2121,6 +2122,140 @@ class TestV24Optimizations(unittest.TestCase):
                 out_roi_move[y * 64 + x] = 200
         r_out = det.process_frame(bytes(out_roi_move), now=30.5)
         self.assertFalse(r_out["triggered"])
+
+
+class TestUpdateChecker(unittest.TestCase):
+    def test_semver_comparison(self):
+        self.assertEqual(update_checker.parse_semver("v2.4.1"), (2, 4, 1))
+        self.assertEqual(update_checker.parse_semver("invalid"), (0, 0, 0))
+        self.assertTrue(update_checker.is_newer_version("v2.4.1", "2.4.0"))
+        self.assertTrue(update_checker.is_newer_version("2.10.0", "2.4.0"))
+        self.assertFalse(update_checker.is_newer_version("v2.4.0", "2.4.0"))
+        self.assertFalse(update_checker.is_newer_version("2.3.5", "2.4.0"))
+
+    def test_github_release_check_and_ttl_cache(self):
+        checker = update_checker.UpdateChecker(current_version="2.4.0", cache_ttl_sec=21600.0)
+        gh_payload = {
+            "tag_name": "v2.5.0",
+            "html_url": "https://github.com/huijiangyuan/fnos-usb-camera/releases/tag/v2.5.0",
+            "body": "## What's New\n- Performance improvements",
+            "published_at": "2026-12-20T10:00:00Z",
+            "assets": [
+                {"name": "usb-camera-v2.5.0.fpk", "browser_download_url": "https://example.com/usb-camera-v2.5.0.fpk"},
+                {"name": "usb-camera-v2.5.0.fpk.sha256", "browser_download_url": "https://example.com/sha256"},
+            ],
+        }
+        fake_resp = mock.MagicMock()
+        fake_resp.__enter__.return_value = fake_resp
+        fake_resp.read.return_value = json.dumps(gh_payload).encode("utf-8")
+
+        with mock.patch("update_checker.urllib.request.urlopen", return_value=fake_resp) as url_mock:
+            first = checker.check(force=False)
+            self.assertTrue(first["ok"])
+            self.assertTrue(first["has_update"])
+            self.assertEqual(first["latest_version"], "2.5.0")
+            self.assertEqual(first["download_url"], "https://example.com/usb-camera-v2.5.0.fpk")
+            self.assertEqual(first["source"], "github_release")
+            self.assertFalse(first["cached"])
+
+            second = checker.check(force=False)
+            self.assertTrue(second["cached"])
+            self.assertEqual(url_mock.call_count, 1)
+
+            forced = checker.check(force=True)
+            self.assertFalse(forced["cached"])
+            self.assertEqual(url_mock.call_count, 2)
+
+    def test_fallback_to_fnpack_json_and_offline_graceful(self):
+        checker = update_checker.UpdateChecker(current_version="2.4.0")
+        fnpack_payload = {
+            "apps": {
+                "usb-camera": {
+                    "releases": {
+                        "2.2.1": {"changelog": "old", "updated_at": "2026-12-10", "packages": {"all": {"download_url": "https://example.com/2.2.1.fpk"}}},
+                        "2.4.2": {"changelog": "v2.4.2 bugfixes", "updated_at": "2026-12-15T12:00:00+08:00", "packages": {"all": {"download_url": "https://example.com/2.4.2.fpk"}}},
+                    }
+                }
+            }
+        }
+        fnpack_resp = mock.MagicMock()
+        fnpack_resp.__enter__.return_value = fnpack_resp
+        fnpack_resp.read.return_value = json.dumps(fnpack_payload).encode("utf-8")
+        err_403 = update_checker.urllib.error.HTTPError("https://api.github.com", 403, "rate limit", {}, None)
+
+        with mock.patch("update_checker.urllib.request.urlopen", side_effect=[err_403, fnpack_resp]):
+            res = checker.check(force=True)
+            self.assertTrue(res["ok"])
+            self.assertTrue(res["has_update"])
+            self.assertEqual(res["latest_version"], "2.4.2")
+            self.assertEqual(res["source"], "fnpack_json")
+            self.assertEqual(res["download_url"], "https://example.com/2.4.2.fpk")
+            self.assertEqual(res["error"], "")
+
+        with mock.patch("update_checker.urllib.request.urlopen", side_effect=OSError("network unreachable")):
+            offline = checker.check(force=True)
+            self.assertTrue(offline["ok"])
+            self.assertFalse(offline["has_update"])
+            self.assertEqual(offline["latest_version"], "")
+            self.assertIn("检查更新失败", offline["error"])
+
+    def test_http_update_check_route_auth_and_response(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        p = Path(tmp.name)
+        st = storage.StorageManager(etc_dir=str(p), data_var=str(p), share_paths="", accessible_paths="")
+        st.update_settings(
+            {
+                "auth_enabled": True,
+                "auth_password_hash": auth_manager.hash_password("123456"),
+                "auth_session_minutes": 10,
+                "auth_version": 1,
+            },
+            allow_auth_keys=True,
+        )
+        with mock.patch.object(v4l2_probe, "scan_cameras", return_value={"cameras": [], "count": 0, "errors": [], "fingerprint": "", "raw_nodes": []}):
+            streams = stream_manager.StreamManager(storage=st, ffmpeg_bin="/usr/bin/ffmpeg")
+        ctx = srv_main.AppContext(www_dir=p, gateway_prefix="/app/usb-camera", storage=st, streams=streams)
+        httpd = srv_main.ThreadingHTTPServer(("127.0.0.1", 0), srv_main.CameraHTTPHandler, ctx)
+        port = httpd.server_address[1]
+        th = threading.Thread(target=httpd.serve_forever, daemon=True)
+        th.start()
+        self.addCleanup(httpd.shutdown)
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(streams.shutdown)
+
+        c1 = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        c1.request("GET", "/app/usb-camera/api/update/check")
+        r1 = c1.getresponse()
+        r1.read()
+        c1.close()
+        self.assertEqual(r1.status, 401)
+
+        tok, _ = ctx.auth.issue_token(auth_version=1, session_minutes=10)
+        sample_resp = {
+            "ok": True,
+            "current_version": srv_main.APP_VERSION,
+            "latest_version": "2.4.1",
+            "has_update": True,
+            "release_url": "https://github.com/huijiangyuan/fnos-usb-camera/releases/tag/v2.4.1",
+            "download_url": "https://example.com/v2.4.1.fpk",
+            "changelog": "Fix",
+            "published_at": "2026-12-20T00:00:00Z",
+            "source": "github_release",
+            "checked_at": 1797200000,
+            "cached": False,
+            "error": "",
+        }
+        with mock.patch.object(ctx.updater, "check", return_value=sample_resp) as chk_mock:
+            c2 = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            c2.request("GET", "/app/usb-camera/api/update/check?force=1", headers={"X-Auth-Token": tok})
+            r2 = c2.getresponse()
+            body2 = json.loads(r2.read().decode("utf-8"))
+            c2.close()
+            self.assertEqual(r2.status, 200)
+            self.assertTrue(body2["has_update"])
+            self.assertEqual(body2["latest_version"], "2.4.1")
+            chk_mock.assert_called_once_with(force=True)
 
 
 if __name__ == "__main__":
