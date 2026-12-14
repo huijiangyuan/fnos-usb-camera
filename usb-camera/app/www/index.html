@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta name="color-scheme" content="dark" />
   <title>USB 摄像头 - 飞牛 NAS 监控控制台</title>
-  <link rel="stylesheet" href="styles.css?v=2.4.1" />
+  <link rel="stylesheet" href="styles.css?v=2.5.0" />
 </head>
 <body>
   <div class="app-shell">
@@ -48,7 +48,7 @@
       </nav>
 
       <div class="rail-footer">
-        <span class="ver-chip" id="railVersion" role="button" tabindex="0" title="点击检查更新">v2.4.1</span>
+        <span class="ver-chip" id="railVersion" role="button" tabindex="0" title="点击检查更新">v2.5.0</span>
       </div>
     </aside>
 
@@ -71,7 +71,7 @@
         </div>
 
         <div class="ctx-right">
-          <span class="mobile-ver" id="mobileVerBadge" role="button" tabindex="0" title="点击检查更新">v2.4.1</span>
+          <span class="mobile-ver" id="mobileVerBadge" role="button" tabindex="0" title="点击检查更新">v2.5.0</span>
           <span class="runtime-pill is-idle" id="pillRuntime">待机 · 0% 占用</span>
           <button class="btn btn-ghost btn-sm" id="btnQuickLock" hidden title="立即锁定应用">锁定</button>
           <button class="btn btn-ghost btn-sm" id="btnDrawerToggle" title="展开/收起今日动态">
@@ -564,13 +564,18 @@
         <div class="settings-shell">
           <!-- Secondary Navigation -->
           <aside class="settings-nav card" aria-label="设置分类">
+            <div class="snav-group-label">核心监控</div>
             <button class="snav-btn active" data-section="storage">存储路径</button>
             <button class="snav-btn" data-section="recording">定时录像</button>
             <button class="snav-btn" data-section="gpu">硬件加速</button>
+            <div class="snav-group-label">智能侦测</div>
             <button class="snav-btn" data-section="motion">移动侦测</button>
             <button class="snav-btn" data-section="ai">AI 识别</button>
+            <div class="snav-group-label">互联与开放</div>
             <button class="snav-btn" data-section="rtsp">RTSP 推流</button>
-            <button class="snav-btn" data-section="notify">报警推送</button>
+            <button class="snav-btn" data-section="notify">报警与飞书</button>
+            <button class="snav-btn" data-section="agent">Agent 访问</button>
+            <div class="snav-group-label">系统</div>
             <button class="snav-btn" data-section="security">安全隐私</button>
             <button class="snav-btn" data-section="about">关于</button>
           </aside>
@@ -1447,14 +1452,108 @@
               </div>
 
               <div class="setting-group">
-                <div class="row-between">
+                <div class="setting-row">
+                  <div class="setting-copy">
+                    <div class="setting-title">飞书开放平台自建应用</div>
+                    <div class="muted small">上传告警现场图嵌入交互卡片并直发 MP4 短视频，支持长连接接收机器人斜杠指令。</div>
+                  </div>
+                  <label class="switch">
+                    <input type="checkbox" id="chkFeishuAppEnabled" />
+                    <span class="slider"></span>
+                  </label>
+                </div>
+                <div class="nested-options" id="wrapFeishuAppBody">
+                  <div class="grid-2col">
+                    <div class="field-block">
+                      <label for="inpFeishuAppId">应用 App ID</label>
+                      <input type="text" id="inpFeishuAppId" autocomplete="off" placeholder="cli_xxxxxxxxxxxxxxxx" />
+                    </div>
+                    <div class="field-block">
+                      <label for="inpFeishuAppSecret">应用 App Secret</label>
+                      <div class="input-action-row">
+                        <input type="password" id="inpFeishuAppSecret" autocomplete="off" placeholder="飞书开放平台凭证与基础信息中查看" />
+                        <button class="btn btn-ghost btn-sm" id="btnToggleFeishuAppSecretVis" type="button">显示</button>
+                      </div>
+                    </div>
+                  </div>
+                  <div class="grid-2col">
+                    <div class="field-block">
+                      <label for="selFeishuAppReceiveType">消息接收目标类型</label>
+                      <select id="selFeishuAppReceiveType">
+                        <option value="chat_id">群聊 (chat_id)</option>
+                        <option value="open_id">个人用户 (open_id)</option>
+                      </select>
+                    </div>
+                    <div class="field-block">
+                      <label for="inpFeishuAppChatId">接收目标 Chat ID / Open ID</label>
+                      <div class="input-action-row">
+                        <input type="text" id="inpFeishuAppChatId" autocomplete="off" placeholder="可点右侧自动配对，无需手填" />
+                        <button class="btn btn-primary btn-sm" id="btnFeishuBindCode" type="button">自动配对绑定</button>
+                        <button class="btn btn-ghost btn-sm" id="btnFeishuLoadChats" type="button">拉取群列表</button>
+                      </div>
+                    </div>
+                  </div>
+                  <div class="token-secret-box" id="feishuBindCodeBox" hidden>
+                    <div class="row-between">
+                      <strong>发送配对口令到飞书机器人（私聊或群聊均可）</strong>
+                      <button class="btn btn-secondary btn-sm" id="btnCopyFeishuBindCmd" type="button">复制口令</button>
+                    </div>
+                    <code class="agent-secret-code" id="feishuBindCommand">/绑定 000000</code>
+                    <div class="muted small" id="feishuBindStatusText">请在飞书私聊机器人或在目标群 @机器人 发送上方口令（5 分钟内有效）</div>
+                  </div>
+                  <div class="field-block" id="wrapFeishuChatPicker" hidden>
+                    <label for="selFeishuAppChatPicker">选择机器人所在群聊</label>
+                    <select id="selFeishuAppChatPicker"></select>
+                  </div>
+
+                  <div class="setting-row setting-row-sep">
+                    <div class="setting-copy">
+                      <div class="setting-title">启用飞书长连接机器人指令（免公网 IP）</div>
+                      <div class="muted small">首次绑定或发送 <code>/help</code> <code>/菜单</code> 会推送可点击快捷功能菜单；也支持发文字指令 <code>/抓拍</code> <code>/status</code> <code>/布防</code> <code>/撤防</code> <code>/录像</code> <code>/停录</code> <code>/今日</code>。</div>
+                    </div>
+                    <div class="row-end" style="gap: 10px;">
+                      <span class="status-badge" id="feishuBotStateBadge">未启用</span>
+                      <label class="switch">
+                        <input type="checkbox" id="chkFeishuBotEnabled" />
+                        <span class="slider"></span>
+                      </label>
+                    </div>
+                  </div>
+
+                  <div class="nested-options" id="wrapFeishuBotBody" hidden>
+                    <div class="field-block">
+                      <label for="inpFeishuBotAllowedIds">允许执行指令的白名单 ID（可选，英文逗号分隔 Open ID / Chat ID）</label>
+                      <input type="text" id="inpFeishuBotAllowedIds" autocomplete="off" placeholder="留空表示放行机器人收到的有效消息，可填 ou_xxx,oc_xxx" />
+                    </div>
+                    <div class="muted small" id="feishuBotDetailText">需在飞书开放平台开启「机器人」，事件订阅选长连接并添加 <code>im.message.receive_v1</code>；如需直接点击卡片菜单按钮，请在「回调配置」选长连接并添加 <code>card.action.trigger</code>。</div>
+                  </div>
+
+                  <div class="row-end">
+                    <button class="btn btn-secondary btn-sm" id="btnTestFeishuApp" type="button">发送自建应用测试</button>
+                  </div>
+                </div>
+              </div>
+
+              <div class="setting-group">
+                <div class="row-between" style="flex-wrap: wrap; gap: 8px;">
                   <div class="row-between" style="gap: 8px;">
                     <span class="group-label" style="margin:0;">最近推送记录</span>
                     <span class="status-badge" id="notifyStatsBadge">成功 0 · 失败 0</span>
                   </div>
-                  <button class="btn btn-ghost btn-sm" id="btnRefreshNotify">刷新</button>
+                  <div class="notify-hist-actions">
+                    <select id="selNotifyHistoryRetention" class="compact-select" aria-label="推送记录保存时长">
+                      <option value="7">保存 7 天</option>
+                      <option value="30">保存 30 天</option>
+                      <option value="90">保存 90 天</option>
+                      <option value="180">保存 180 天</option>
+                      <option value="365">保存 1 年</option>
+                    </select>
+                    <button class="btn btn-ghost btn-sm" id="btnRefreshNotify" type="button">刷新</button>
+                    <button class="btn btn-danger btn-sm" id="btnClearNotifyHistory" type="button">清理</button>
+                  </div>
                 </div>
                 <div class="notify-history-list" id="notifyHistoryList"></div>
+                <div class="hist-toggle-row" id="notifyHistoryToggleWrap" hidden></div>
               </div>
             </section>
 
@@ -1564,7 +1663,112 @@
               </div>
             </section>
 
-            <!-- Section 8: About -->
+            <!-- Section 8: AI Agent Open Access -->
+            <section class="settings-panel card" id="sec-agent" hidden>
+              <div class="panel-head">
+                <div>
+                  <h2>AI Agent 开放访问</h2>
+                  <p class="muted small">提供标准 MCP (Streamable HTTP) 与 OpenAPI 3.0 REST 接口，通过独立分级 Bearer Token 鉴权。</p>
+                </div>
+                <span class="status-badge" id="agentListenerBadge">未开启独立端口</span>
+              </div>
+
+              <div class="setting-group">
+                <div class="setting-row">
+                  <div class="setting-copy">
+                    <div class="setting-title">开启独立 TCP 访问端口</div>
+                    <div class="muted small">外部 AI Agent 推荐开启：飞牛统一网关 <code>/app/usb-camera</code> 会校验 NAS 登录态导致外部 Token 被拒；开启后通过 Tailscale / 局域网或自建反代（HTTPS）直连独立端口（严格隔离，仅暴露 <code>/mcp</code> 与 <code>/api/agent/*</code>）。</div>
+                  </div>
+                  <label class="switch">
+                    <input type="checkbox" id="chkAgentApiEnabled" />
+                    <span class="slider"></span>
+                  </label>
+                </div>
+                <div class="nested-options" id="wrapAgentApiBody" hidden>
+                  <div class="grid-2col">
+                    <div class="field-block">
+                      <label for="selAgentApiBind">监听网卡地址</label>
+                      <div class="input-action-row">
+                        <select id="selAgentApiBind">
+                          <option value="0.0.0.0">0.0.0.0 — 所有网卡（局域网 / Tailscale / 本机均可连）</option>
+                          <option value="127.0.0.1">127.0.0.1 — lo（仅 NAS 本机回环）</option>
+                        </select>
+                        <button class="btn btn-ghost btn-sm" id="btnRefreshAgentIfaces" type="button">刷新网卡</button>
+                      </div>
+                    </div>
+                    <div class="field-block">
+                      <label for="numAgentApiPort">独立端口 (1024 - 65535)</label>
+                      <input type="number" id="numAgentApiPort" min="1024" max="65535" step="1" value="8556" />
+                    </div>
+                  </div>
+                </div>
+                <div class="muted small agent-error-text" id="agentListenError" hidden></div>
+              </div>
+
+              <div class="setting-group">
+                <div class="row-between">
+                  <div class="group-label" style="margin:0;">访问令牌管理 (Bearer Token)</div>
+                  <span class="muted small" id="agentTokenSummary">共 0 个有效令牌</span>
+                </div>
+                <div class="agent-token-create-row">
+                  <input type="text" id="inpAgentTokenName" maxlength="48" autocomplete="off" placeholder="令牌名称（如 OpenClaw / Dify / Claude）" />
+                  <select id="selAgentTokenScope">
+                    <option value="readonly">只读 (看状态/时间轴/抓拍)</option>
+                    <option value="arming">布防控 (含布防/录像/云台)</option>
+                    <option value="admin">完全控制 (admin)</option>
+                  </select>
+                  <button class="btn btn-primary btn-sm" id="btnCreateAgentToken" type="button">生成 Token</button>
+                </div>
+
+                <div class="token-secret-box" id="agentNewSecretBox" hidden>
+                  <div class="row-between">
+                    <strong>新生成的 Bearer Token（明文仅展示一次）</strong>
+                    <button class="btn btn-secondary btn-sm" id="btnCopyAgentSecret" type="button">复制 Token</button>
+                  </div>
+                  <code class="agent-secret-code" id="agentNewSecretValue"></code>
+                  <label class="agent-secret-embed-opt">
+                    <input type="checkbox" id="chkAgentEmbedNewSecret" checked />
+                    <span>自动填入下方接入示例与提示词（刷新页面即清除）</span>
+                  </label>
+                </div>
+
+                <div class="agent-token-list" id="agentTokenList"></div>
+              </div>
+
+              <div class="setting-group">
+                <div class="row-between">
+                  <div class="group-label" style="margin:0;">接入示例 (MCP / OpenAPI / 一键提示词)</div>
+                  <div class="row-end" style="gap: 8px; flex-wrap: wrap;">
+                    <button class="btn btn-ghost btn-sm" id="btnCopyAgentOpenApi" type="button">复制 OpenAPI URL</button>
+                    <button class="btn btn-secondary btn-sm" id="btnCopyAgentMcp" type="button">复制 MCP 配置</button>
+                    <button class="btn btn-primary btn-sm" id="btnCopyAgentPrompt" type="button">复制 Agent 提示词</button>
+                  </div>
+                </div>
+                <div class="field-block">
+                  <label>OpenAPI 3.0 描述地址</label>
+                  <code class="code-line-box" id="agentOpenApiUrl">-</code>
+                </div>
+                <div class="field-block">
+                  <label>MCP Streamable HTTP 客户端配置示例</label>
+                  <pre class="code-snippet-box" id="agentMcpSnippet">-</pre>
+                </div>
+                <div class="field-block">
+                  <label>一键接入提示词（直接复制发送给 Claude / OpenClaw / 任意 Agent 即可使用）</label>
+                  <pre class="code-snippet-box agent-prompt-box" id="agentPromptSnippet">-</pre>
+                </div>
+              </div>
+
+              <div class="setting-group">
+                <div class="row-between">
+                  <div class="group-label" style="margin:0;">最近 Agent 调用审计</div>
+                  <button class="btn btn-ghost btn-sm" id="btnRefreshAgent" type="button">刷新</button>
+                </div>
+                <div class="notify-history-list" id="agentAuditList"></div>
+                <div class="hist-toggle-row" id="agentAuditToggleWrap" hidden></div>
+              </div>
+            </section>
+
+            <!-- Section 9: About -->
             <section class="settings-panel card" id="sec-about" hidden>
               <div class="panel-head">
                 <div>
@@ -1574,7 +1778,7 @@
               </div>
 
               <div class="about-grid">
-                <div class="about-kv"><span>当前版本</span><strong id="aboutVersion">v2.4.1</strong></div>
+                <div class="about-kv"><span>当前版本</span><strong id="aboutVersion">v2.5.0</strong></div>
                 <div class="about-kv"><span>FFmpeg 引擎</span><strong id="aboutFfmpeg">-</strong></div>
                 <div class="about-kv"><span>当前视频编码器</span><strong id="aboutEncoder">-</strong></div>
                 <div class="about-kv"><span>当前访问账号</span><strong id="aboutUser">-</strong></div>
@@ -1731,6 +1935,6 @@
   </div>
 
   <div class="toast-container" id="toastContainer"></div>
-  <script src="app.js?v=2.4.1"></script>
+  <script src="app.js?v=2.5.0"></script>
 </body>
 </html>

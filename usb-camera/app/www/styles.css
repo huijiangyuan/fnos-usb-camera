@@ -1731,17 +1731,30 @@ body.mobile-fs-lock {
 }
 
 .settings-nav {
-  padding: 8px;
+  padding: 10px 8px;
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 3px;
   position: sticky;
   top: 0;
 }
 
+.snav-group-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-dim);
+  padding: 8px 10px 3px;
+  letter-spacing: 0.04em;
+  user-select: none;
+}
+
+.snav-group-label:first-child {
+  padding-top: 2px;
+}
+
 .snav-btn {
   position: relative;
-  padding: 9px 12px;
+  padding: 8px 12px;
   border-radius: var(--radius-sm);
   border: 1px solid transparent;
   background: transparent;
@@ -1754,6 +1767,7 @@ body.mobile-fs-lock {
   align-items: center;
   justify-content: space-between;
   gap: 6px;
+  transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
 }
 
 .snav-btn:hover {
@@ -2007,8 +2021,15 @@ body.mobile-fs-lock {
   gap: 8px;
 }
 
-.input-action-row input {
+.input-action-row input,
+.input-action-row select {
   flex: 1;
+  min-width: 0;
+}
+
+.input-action-row > button {
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 
 .custom-path-box {
@@ -2608,6 +2629,39 @@ dialog.lightbox-dialog {
   gap: 8px;
 }
 
+.notify-hist-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.compact-select {
+  width: auto !important;
+  min-width: 100px;
+  height: 28px;
+  padding: 4px 26px 4px 8px !important;
+  font-size: 12px !important;
+}
+
+.notify-history-list.is-expanded {
+  max-height: 360px;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+
+.hist-toggle-row {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding-top: 4px;
+}
+
+.hist-toggle-btn {
+  width: 100%;
+  justify-content: center;
+}
+
 .notify-hist-item {
   display: flex;
   align-items: center;
@@ -2809,6 +2863,9 @@ dialog.lightbox-dialog {
     -webkit-overflow-scrolling: touch;
   }
   .settings-nav::-webkit-scrollbar {
+    display: none;
+  }
+  .snav-group-label {
     display: none;
   }
   .snav-btn {
@@ -3606,4 +3663,129 @@ dialog.lightbox-dialog {
 
 .scope-actions select {
   min-width: 210px;
+}
+
+/* V4 Agent Access & Feishu Bot UI */
+.agent-error-text {
+  color: #fca5a5;
+  padding: 6px 10px;
+  border-radius: var(--radius-sm);
+  background: rgba(239, 68, 68, 0.12);
+  border: 1px solid rgba(248, 113, 113, 0.35);
+}
+
+.agent-token-create-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1.3fr) minmax(0, 1.1fr) auto;
+  gap: 8px;
+  align-items: center;
+}
+
+.token-secret-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  border-radius: var(--radius-sm);
+  background: rgba(16, 185, 129, 0.1);
+  border: 1px solid rgba(16, 185, 129, 0.42);
+}
+
+.agent-secret-code {
+  display: block;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: rgba(10, 13, 20, 0.72);
+  color: #6ee7b7;
+  font-size: 12px;
+  word-break: break-all;
+  user-select: all;
+}
+
+.agent-token-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.agent-token-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+}
+
+.agent-token-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.agent-token-top {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.agent-scope-pill {
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  background: rgba(59, 130, 246, 0.16);
+  color: #93c5fd;
+  border: 1px solid rgba(59, 130, 246, 0.35);
+}
+
+.code-line-box {
+  display: block;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  font-size: 12px;
+  color: #cbd5e1;
+  word-break: break-all;
+}
+
+.code-snippet-box {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: #0b101b;
+  border: 1px solid var(--border);
+  color: #cbd5e1;
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-x: auto;
+  white-space: pre;
+}
+
+.agent-secret-embed-opt {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--text-muted);
+  cursor: pointer;
+  user-select: none;
+}
+
+.agent-prompt-box {
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 280px;
+  overflow-y: auto;
+}
+
+@media (max-width: 768px) {
+  .agent-token-create-row {
+    grid-template-columns: 1fr;
+  }
 }

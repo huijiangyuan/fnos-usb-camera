@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from ai_detector import AiManager
+from feishu_app import FeishuBotRunner
 from gpu_manager import GpuManager
 from notifier import AlertNotifier
 from recorder import MotionDetector, MotionSampler, Mp4Recorder
@@ -1236,12 +1237,18 @@ class StreamManager:
         self.ffmpeg_bin = ffmpeg_bin
         self.gpu_manager = GpuManager(ffmpeg_bin=self.ffmpeg_bin)
         self.ai_manager = AiManager(data_var=self.storage.data_var)
-        self.notifier = AlertNotifier(data_var=self.storage.data_var)
+        init_settings = self.storage.get_settings()
+        self.notifier = AlertNotifier(
+            data_var=self.storage.data_var,
+            retention_days=int(init_settings.get("notify_history_retention_days", 7) or 7),
+        )
         self.rtsp_manager = RtspManager(
             data_var=self.storage.data_var,
             socket_path=socket_path,
             ffmpeg_bin=self.ffmpeg_bin,
         )
+        self.feishu_bot = FeishuBotRunner(storage=self.storage, streams=self)
+        self._on_settings_updated: Callable[[dict[str, Any]], None] | None = None
 
         self._lock = threading.RLock()
         self._scan_lock = threading.Lock()
@@ -1250,9 +1257,11 @@ class StreamManager:
         self._last_scan_ts = 0.0
         self._stop_event = threading.Event()
 
-        # Initial sync for RTSP if enabled in persisted settings
+        # Initial sync for RTSP and Feishu Bot if enabled in persisted settings
         self.get_cameras(force=True)
-        self.rtsp_manager.sync(self.storage.get_settings(), self._cached_scan["cameras"])
+        init_settings = self.storage.get_settings()
+        self.rtsp_manager.sync(init_settings, self._cached_scan["cameras"])
+        self.feishu_bot.sync(init_settings)
         threading.Thread(target=self._schedule_watchdog_loop, daemon=True).start()
 
     def _schedule_watchdog_loop(self) -> None:
@@ -1408,6 +1417,8 @@ class StreamManager:
             "rtsp_password",
         }
         rtsp_changed = any(k in patch for k in rtsp_keys)
+        feishu_keys = {"notify_feishu_bot_enabled", "notify_feishu_app_id", "notify_feishu_app_secret"}
+        feishu_changed = any(k in patch for k in feishu_keys)
         updated = self.storage.update_settings(patch)
         cams = self.get_cameras(force=False).get("cameras", [])
         with self._lock:
@@ -1417,6 +1428,15 @@ class StreamManager:
             self.ai_manager.stop()
         if rtsp_changed:
             self.rtsp_manager.sync(updated, cams, force_restart=True)
+        if feishu_changed:
+            self.feishu_bot.sync(updated)
+        if "notify_history_retention_days" in patch:
+            self.notifier.set_retention_days(int(updated.get("notify_history_retention_days", 7) or 7))
+        if self._on_settings_updated:
+            try:
+                self._on_settings_updated(updated)
+            except Exception:
+                pass
         return self.storage.get_public_settings()
 
     def capture_snapshot(
@@ -1540,5 +1560,6 @@ class StreamManager:
             self._sessions.clear()
         self.ai_manager.stop()
         self.rtsp_manager.stop()
+        self.feishu_bot.stop()
         self.notifier.shutdown(wait=False)
         self.storage.close()

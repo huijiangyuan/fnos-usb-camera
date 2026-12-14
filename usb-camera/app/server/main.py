@@ -28,7 +28,9 @@ SERVER_DIR = Path(__file__).resolve().parent
 if str(SERVER_DIR) not in sys.path:
     sys.path.insert(0, str(SERVER_DIR))
 
+from agent_manager import AgentManager, AgentToolExecutor, is_valid_ipv4_bind
 from auth_manager import AuthManager, hash_password, is_valid_pin, verify_password
+from feishu_app import FeishuAppClient
 from storage import (
     StorageManager,
     is_in_motion_schedule,
@@ -42,7 +44,7 @@ from update_checker import UpdateChecker
 from v4l2_probe import control_ptz, get_ptz_status
 
 WS_MAGIC_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
-APP_VERSION = "2.4.1"
+APP_VERSION = "2.5.0"
 
 MIME_OVERRIDES = {
     ".html": "text/html; charset=utf-8",
@@ -127,6 +129,7 @@ class AppContext:
         storage: StorageManager,
         streams: StreamManager,
         auth: AuthManager | None = None,
+        agent: AgentManager | None = None,
     ) -> None:
         self.www_dir = www_dir.resolve()
         self.gateway_prefix = gateway_prefix.rstrip("/")
@@ -134,6 +137,9 @@ class AppContext:
         self.streams = streams
         self.auth = auth or AuthManager(data_var=storage.data_var)
         self.updater = UpdateChecker(current_version=APP_VERSION)
+        self.agent = agent or AgentManager(data_var=storage.data_var)
+        self.agent_executor = AgentToolExecutor(storage=storage, streams=streams, agent_mgr=self.agent)
+        self.agent_server: Any = None
 
 
 class CameraHTTPHandler(BaseHTTPRequestHandler):
@@ -262,6 +268,28 @@ class CameraHTTPHandler(BaseHTTPRequestHandler):
 
     def _send_error_json(self, status: int, message: str) -> None:
         self._send_json({"ok": False, "error": message}, status=status)
+
+    def _extract_bearer_token(self) -> str:
+        auth_hdr = (self.headers.get("Authorization") or "").strip()
+        if auth_hdr.lower().startswith("bearer "):
+            return auth_hdr[7:].strip()
+        return ""
+
+    def _require_agent_auth(self, required_scope: str = "readonly") -> dict[str, Any] | None:
+        token = self._extract_bearer_token()
+        meta, err = self.ctx.agent.authenticate(token, required_scope=required_scope)
+        if meta is not None:
+            return meta
+        try:
+            clen = int(self.headers.get("Content-Length", "0") or 0)
+        except ValueError:
+            clen = 0
+        if clen > 0 or self.headers.get("Transfer-Encoding"):
+            self.close_connection = True
+        status = 403 if (token and ("权限" in err or "禁用" in err)) else 401
+        hdrs = [("WWW-Authenticate", 'Bearer realm="fnos-usb-camera-agent"')] if status == 401 else None
+        self._send_json({"ok": False, "error": err or "未授权的 Agent Token"}, status=status, extra_headers=hdrs)
+        return None
 
     def _read_json_body(self) -> dict[str, Any] | None:
         try:
@@ -413,6 +441,11 @@ class CameraHTTPHandler(BaseHTTPRequestHandler):
             "ai": self.ctx.streams.ai_manager.get_status(),
             "rtsp": self.ctx.streams.rtsp_manager.get_status(settings, cams),
             "notify": self.ctx.streams.notifier.get_status(settings),
+            "feishu_bot": self.ctx.streams.feishu_bot.get_status(),
+            "agent": self.ctx.agent.get_admin_status(
+                settings,
+                self.ctx.agent_server.status() if self.ctx.agent_server else None,
+            ),
             "quota_stats": self.ctx.storage.get_quota_stats(),
             "runtime": self.ctx.streams.status_summary(),
             "settings": settings,
@@ -462,6 +495,44 @@ class CameraHTTPHandler(BaseHTTPRequestHandler):
                 return
             self._handle_ws_stream(qs)
             return
+
+        if path in ("/api/agent/openapi.json", "/api/agent/cameras", "/api/agent/status", "/api/agent/timeline"):
+            tok_meta = self._require_agent_auth("readonly")
+            if tok_meta is None:
+                return
+            if path == "/api/agent/openapi.json":
+                host_hdr = (self.headers.get("Host") or "").strip()
+                base_url = ""
+                if host_hdr:
+                    scheme = "https" if (self.headers.get("X-Forwarded-Proto") == "https") else "http"
+                    prefix_for_doc = self.ctx.gateway_prefix if self.path.startswith(self.ctx.gateway_prefix) else ""
+                    base_url = f"{scheme}://{host_hdr}{prefix_for_doc}"
+                self._send_json(self.ctx.agent_executor.build_openapi_schema(base_url=base_url))
+                return
+            if path == "/api/agent/cameras":
+                _ok, st_code, data = self.ctx.agent_executor.call_tool("list_cameras", {}, tok_meta, protocol="rest")
+                self._send_json(data, status=st_code)
+                return
+            if path == "/api/agent/status":
+                args_map = {"device": qs.get("device", [""])[0]}
+                _ok, st_code, data = self.ctx.agent_executor.call_tool("get_camera_status", args_map, tok_meta, protocol="rest")
+                self._send_json(data, status=st_code)
+                return
+            if path == "/api/agent/timeline":
+                raw_tags = qs.get("tags", [""])[0]
+                tags = [t.strip() for t in raw_tags.split(",") if t.strip()] if raw_tags else []
+                args_map: dict[str, Any] = {
+                    "date": qs.get("date", [""])[0],
+                    "device": qs.get("device", [""])[0],
+                    "tags": tags,
+                }
+                if qs.get("limit"):
+                    args_map["limit"] = qs["limit"][0]
+                if qs.get("offset"):
+                    args_map["offset"] = qs["offset"][0]
+                _ok, st_code, data = self.ctx.agent_executor.call_tool("query_timeline", args_map, tok_meta, protocol="rest")
+                self._send_json(data, status=st_code)
+                return
 
         if path.startswith("/api/") and not self._require_auth(qs, path=path):
             return
@@ -618,6 +689,55 @@ class CameraHTTPHandler(BaseHTTPRequestHandler):
             self._send_json(self.ctx.updater.check(force=force))
             return
 
+        if path == "/api/agent/admin/status":
+            settings = self.ctx.storage.get_public_settings()
+            self._send_json(
+                {
+                    "ok": True,
+                    **self.ctx.agent.get_admin_status(
+                        settings,
+                        self.ctx.agent_server.status() if self.ctx.agent_server else None,
+                    ),
+                }
+            )
+            return
+
+        if path == "/api/feishu/app/bind-status":
+            st = self.ctx.storage.get_public_settings()
+            self._send_json(
+                {
+                    "ok": True,
+                    "feishu_bot": self.ctx.streams.feishu_bot.get_status(),
+                    "binding": self.ctx.streams.feishu_bot.get_bind_status(),
+                    "target": {
+                        "notify_feishu_app_enabled": bool(st.get("notify_feishu_app_enabled", False)),
+                        "notify_feishu_app_receive_type": str(st.get("notify_feishu_app_receive_type") or "chat_id"),
+                        "notify_feishu_app_chat_id": str(st.get("notify_feishu_app_chat_id") or ""),
+                        "notify_feishu_bot_enabled": bool(st.get("notify_feishu_bot_enabled", False)),
+                        "notify_feishu_bot_allowed_ids": str(st.get("notify_feishu_bot_allowed_ids") or ""),
+                    },
+                }
+            )
+            return
+
+        if path == "/api/notify/history":
+            st = self.ctx.storage.get_settings()
+            try:
+                offset = max(0, int(qs.get("offset", ["0"])[0] or 0))
+            except ValueError:
+                offset = 0
+            try:
+                limit = max(1, min(100, int(qs.get("limit", ["10"])[0] or 10)))
+            except ValueError:
+                limit = 10
+            data = self.ctx.streams.notifier.query_history(
+                offset=offset,
+                limit=limit,
+                retention_days=int(st.get("notify_history_retention_days", 7) or 7),
+            )
+            self._send_json({"ok": True, **data})
+            return
+
         self._serve_static(path)
 
     def do_POST(self) -> None:
@@ -661,6 +781,42 @@ class CameraHTTPHandler(BaseHTTPRequestHandler):
             if self._read_json_body() is None:
                 return
             self._send_json({"ok": True}, extra_headers=[self._cookie_header("", 0)])
+            return
+
+        agent_post_routes = {
+            "/mcp": None,
+            "/api/agent/snapshot": ("readonly", "capture_snapshot"),
+            "/api/agent/arming": ("arming", "set_arming"),
+            "/api/agent/record/start": ("arming", "start_recording"),
+            "/api/agent/record/stop": ("arming", "stop_recording"),
+            "/api/agent/ptz": ("arming", "control_ptz"),
+        }
+        if path in agent_post_routes:
+            if path == "/mcp":
+                tok_meta = self._require_agent_auth("readonly")
+                if tok_meta is None:
+                    return
+                body = self._read_json_body()
+                if body is None:
+                    return
+                st_code, resp = self.ctx.agent_executor.handle_mcp_rpc(body, tok_meta)
+                if resp is None:
+                    self.send_response(st_code)
+                    self.send_header("Content-Length", "0")
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                    return
+                self._send_json(resp, status=st_code)
+                return
+            req_scope, tool_name = agent_post_routes[path]  # type: ignore[misc]
+            tok_meta = self._require_agent_auth(req_scope)
+            if tok_meta is None:
+                return
+            body = self._read_json_body()
+            if body is None:
+                return
+            _ok, st_code, data = self.ctx.agent_executor.call_tool(tool_name, body, tok_meta, protocol="rest")
+            self._send_json(data, status=st_code)
             return
 
         if not self._require_auth(qs, path=path):
@@ -888,6 +1044,10 @@ class CameraHTTPHandler(BaseHTTPRequestHandler):
                 wecom_webhook=str(body.get("wecom_webhook") or ""),
                 feishu_webhook=str(body.get("feishu_webhook") or ""),
                 feishu_secret=str(body.get("feishu_secret") or ""),
+                feishu_app_id=str(body.get("feishu_app_id") or ""),
+                feishu_app_secret=str(body.get("feishu_app_secret") or ""),
+                feishu_app_chat_id=str(body.get("feishu_app_chat_id") or ""),
+                feishu_app_receive_type=str(body.get("feishu_app_receive_type") or ""),
                 attach_image=attach_image,
                 jpeg_bytes=jpeg_bytes,
                 camera_name=cam_name,
@@ -1070,6 +1230,63 @@ class CameraHTTPHandler(BaseHTTPRequestHandler):
             self._send_json({"ok": True, "auth_version": new_ver}, extra_headers=[self._cookie_header("", 0)])
             return
 
+        if path == "/api/feishu/app/chats":
+            st = self.ctx.storage.get_settings()
+            app_id = str(body.get("app_id") or st.get("notify_feishu_app_id") or "").strip()
+            app_secret = str(body.get("app_secret") or st.get("notify_feishu_app_secret") or "").strip()
+            if not app_id or not app_secret:
+                self._send_error_json(400, "请先填写飞书自建应用 App ID 与 App Secret")
+                return
+            ok, chats, err = FeishuAppClient(app_id, app_secret).list_chats(page_size=50)
+            self._send_json({"ok": ok, "chats": chats, "error": err}, status=200 if ok else 400)
+            return
+
+        if path == "/api/feishu/app/bind-code":
+            st = self.ctx.storage.get_settings()
+            app_id = str(body.get("app_id") or st.get("notify_feishu_app_id") or "").strip()
+            app_secret = str(body.get("app_secret") or st.get("notify_feishu_app_secret") or "").strip()
+            if not app_id or not app_secret:
+                self._send_error_json(400, "请先填写飞书自建应用 App ID 与 App Secret")
+                return
+            self.ctx.streams.apply_settings(
+                {
+                    "notify_feishu_app_id": app_id,
+                    "notify_feishu_app_secret": app_secret,
+                    "notify_feishu_bot_enabled": True,
+                }
+            )
+            bind_info = self.ctx.streams.feishu_bot.create_bind_code(ttl_sec=300)
+            self._send_json(
+                {
+                    "ok": True,
+                    **bind_info,
+                    "feishu_bot": self.ctx.streams.feishu_bot.get_status(),
+                }
+            )
+            return
+
+        if path == "/api/agent/admin/tokens":
+            name = str(body.get("name") or "").strip()
+            scope = str(body.get("scope") or "readonly").strip()
+            try:
+                item, secret = self.ctx.agent.create_token(name=name, scope=scope)
+            except Exception as exc:
+                self._send_error_json(400, str(exc))
+                return
+            settings = self.ctx.storage.get_public_settings()
+            self._send_json(
+                {
+                    "ok": True,
+                    "token": item,
+                    "secret": secret,
+                    "agent": self.ctx.agent.get_admin_status(
+                        settings,
+                        self.ctx.agent_server.status() if self.ctx.agent_server else None,
+                    ),
+                }
+            )
+            return
+
         self._send_error_json(404, f"Unknown API endpoint: {path}")
 
     def do_DELETE(self) -> None:
@@ -1088,6 +1305,34 @@ class CameraHTTPHandler(BaseHTTPRequestHandler):
             name = qs.get("name", [""])[0]
             ok = self.ctx.storage.delete_recording_entry(dir_id, name)
             self._send_json({"ok": ok}, status=200 if ok else 404)
+            return
+
+        if path == "/api/agent/admin/tokens":
+            token_id = qs.get("id", [""])[0].strip()
+            ok = self.ctx.agent.revoke_token(token_id)
+            settings = self.ctx.storage.get_public_settings()
+            self._send_json(
+                {
+                    "ok": ok,
+                    "agent": self.ctx.agent.get_admin_status(
+                        settings,
+                        self.ctx.agent_server.status() if self.ctx.agent_server else None,
+                    ),
+                },
+                status=200 if ok else 404,
+            )
+            return
+
+        if path == "/api/notify/history":
+            cleared = self.ctx.streams.notifier.clear_history(reset_stats=True)
+            st = self.ctx.storage.get_settings()
+            self._send_json(
+                {
+                    "ok": True,
+                    "cleared": cleared["cleared"],
+                    "notify": self.ctx.streams.notifier.get_status(st),
+                }
+            )
             return
 
         self._send_error_json(404, f"Unknown endpoint: {path}")
@@ -1273,6 +1518,122 @@ class ThreadingHTTPServer(socketserver.ThreadingMixIn, HTTPServer):
         super().__init__(server_address, handler_class)
 
 
+class AgentOnlyHTTPHandler(CameraHTTPHandler):
+    """Restricted handler for standalone Agent port: exposes ONLY /mcp and non-admin /api/agent/*."""
+
+    @staticmethod
+    def _is_agent_public_path(path: str) -> bool:
+        return path == "/mcp" or (path.startswith("/api/agent/") and not path.startswith("/api/agent/admin/"))
+
+    def do_GET(self) -> None:
+        path, _qs = self._strip_prefix(self.path)
+        if not self._is_agent_public_path(path):
+            self._send_error_json(404, "Agent listener only serves /mcp and /api/agent/*")
+            return
+        super().do_GET()
+
+    def do_POST(self) -> None:
+        path, _qs = self._strip_prefix(self.path)
+        if not self._is_agent_public_path(path):
+            try:
+                clen = int(self.headers.get("Content-Length", "0") or 0)
+            except ValueError:
+                clen = 0
+            if clen > 0 or self.headers.get("Transfer-Encoding"):
+                self.close_connection = True
+            self._send_error_json(404, "Agent listener only serves /mcp and /api/agent/*")
+            return
+        super().do_POST()
+
+    def do_DELETE(self) -> None:
+        self._send_error_json(404, "Agent listener does not expose DELETE endpoints")
+
+
+class AgentTcpServerController:
+    """Lifecycle controller for the optional standalone Agent HTTP listener."""
+
+    def __init__(self, ctx: AppContext) -> None:
+        self.ctx = ctx
+        self._lock = threading.Lock()
+        self._server: ThreadingHTTPServer | None = None
+        self._thread: threading.Thread | None = None
+        self._bind: str = ""
+        self._port: int = 0
+        self._last_error: str = ""
+
+    def sync(self, settings: dict[str, Any]) -> None:
+        enabled = bool(settings.get("agent_api_enabled", False))
+        bind = str(settings.get("agent_api_bind") or "0.0.0.0").strip()
+        if not is_valid_ipv4_bind(bind):
+            bind = "0.0.0.0"
+        try:
+            port = max(1024, min(65535, int(settings.get("agent_api_port", 8556) or 8556)))
+        except (TypeError, ValueError):
+            port = 8556
+
+        with self._lock:
+            if not enabled:
+                self._stop_locked()
+                self._last_error = ""
+                return
+            if self._server is not None and self._bind == bind and self._port == port:
+                return
+            self._stop_locked()
+            try:
+                srv = ThreadingHTTPServer((bind, port), AgentOnlyHTTPHandler, self.ctx)
+            except Exception as exc:
+                self._last_error = f"独立监听启动失败 ({bind}:{port}): {exc}"
+                print(f"[usb-camera] agent listener failed on {bind}:{port}: {exc}", flush=True)
+                return
+            self._server = srv
+            self._bind = bind
+            self._port = port
+            self._last_error = ""
+            th = threading.Thread(
+                target=srv.serve_forever,
+                kwargs={"poll_interval": 0.5},
+                daemon=True,
+                name=f"agent-http-{port}",
+            )
+            self._thread = th
+            th.start()
+            print(f"[usb-camera] agent API listening on http://{bind}:{port}", flush=True)
+
+    def _stop_locked(self) -> None:
+        srv = self._server
+        th = self._thread
+        self._server = None
+        self._thread = None
+        self._bind = ""
+        self._port = 0
+        if srv is not None:
+            try:
+                srv.shutdown()
+            except Exception:
+                pass
+            try:
+                srv.server_close()
+            except Exception:
+                pass
+        if th is not None and th.is_alive():
+            th.join(timeout=2.0)
+
+    def stop(self) -> None:
+        with self._lock:
+            self._stop_locked()
+
+    def status(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "listening": self._server is not None,
+                "running": self._server is not None,
+                "bind": self._bind,
+                "port": self._port,
+                "error": self._last_error,
+                "last_error": self._last_error,
+            }
+
+
 class ThreadingUnixHTTPServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
     daemon_threads = True
     request_queue_size = 64
@@ -1301,6 +1662,10 @@ def main() -> None:
     storage = StorageManager()
     streams = StreamManager(storage=storage, ffmpeg_bin=ffmpeg_bin, socket_path=args.socket)
     ctx = AppContext(www_dir=www_dir, gateway_prefix=gateway_prefix, storage=storage, streams=streams)
+    agent_srv = AgentTcpServerController(ctx)
+    ctx.agent_server = agent_srv
+    streams._on_settings_updated = agent_srv.sync
+    agent_srv.sync(storage.get_settings())
 
     if args.socket:
         server: Any = ThreadingUnixHTTPServer(args.socket, CameraHTTPHandler, ctx)
@@ -1324,6 +1689,7 @@ def main() -> None:
     try:
         server.serve_forever(poll_interval=0.5)
     finally:
+        agent_srv.stop()
         streams.shutdown()
         server.server_close()
         if args.socket and os.path.exists(args.socket):

@@ -38,6 +38,7 @@ EVENT_LABELS = {
 CHANNEL_LABELS = {
     "wecom": "企业微信",
     "feishu": "飞书",
+    "feishu_app": "飞书自建应用",
 }
 
 
@@ -535,11 +536,15 @@ def send_feishu(
 class AlertNotifier:
     """Coordinates alert cooldowns, quiet hours, async multi-channel delivery, and recent history."""
 
-    def __init__(self, data_var: Path | None = None) -> None:
+    MAX_HISTORY_ENTRIES = 5000
+    DEFAULT_STATUS_HISTORY_LIMIT = 5
+
+    def __init__(self, data_var: Path | None = None, retention_days: int = 7) -> None:
         self._lock = threading.Lock()
         self._last_sent: dict[str, tuple[float, str]] = {}
         self._last_ai_sent: dict[str, float] = {}
-        self._history: collections.deque[dict[str, Any]] = collections.deque(maxlen=20)
+        self._retention_days = max(1, min(3650, int(retention_days or 7)))
+        self._history: collections.deque[dict[str, Any]] = collections.deque(maxlen=self.MAX_HISTORY_ENTRIES)
         self._stats = {"sent": 0, "failed": 0}
         self._history_file: Path | None = (Path(data_var) / "notify_history.json") if data_var else None
         self._executor = concurrent.futures.ThreadPoolExecutor(max_workers=2, thread_name_prefix="alert-notify")
@@ -548,18 +553,42 @@ class AlertNotifier:
     def shutdown(self, wait: bool = False) -> None:
         self._executor.shutdown(wait=wait, cancel_futures=True)
 
+    def _prune_history_locked(self, retention_days: int | None = None) -> bool:
+        if retention_days is not None:
+            try:
+                self._retention_days = max(1, min(3650, int(retention_days or 7)))
+            except (TypeError, ValueError):
+                self._retention_days = 7
+        cutoff = time.time() - (self._retention_days * 86400.0)
+        before_len = len(self._history)
+        kept = [it for it in self._history if float(it.get("ts", 0) or 0) >= cutoff]
+        if len(kept) == before_len:
+            return False
+        self._history = collections.deque(kept, maxlen=self.MAX_HISTORY_ENTRIES)
+        return True
+
+    def set_retention_days(self, days: int) -> int:
+        with self._lock:
+            pruned = self._prune_history_locked(days)
+            if pruned:
+                self._save_history_locked()
+            return self._retention_days
+
     def _load_history(self) -> None:
         if not self._history_file or not self._history_file.exists():
             return
         try:
             data = json.loads(self._history_file.read_text(encoding="utf-8"))
             if isinstance(data, dict):
-                for item in (data.get("history") or [])[:20]:
+                for item in (data.get("history") or [])[: self.MAX_HISTORY_ENTRIES]:
                     if isinstance(item, dict):
                         self._history.append(item)
                 stats = data.get("stats") or {}
                 self._stats["sent"] = int(stats.get("sent", 0) or 0)
                 self._stats["failed"] = int(stats.get("failed", 0) or 0)
+                with self._lock:
+                    if self._prune_history_locked():
+                        self._save_history_locked()
         except Exception:
             pass
 
@@ -590,7 +619,7 @@ class AlertNotifier:
     ) -> None:
         entry = {
             "ts": round(time.time(), 3),
-            "time_str": _dt.datetime.now().strftime("%H:%M:%S"),
+            "time_str": _dt.datetime.now().strftime("%m-%d %H:%M:%S"),
             "channel": channel,
             "channel_label": CHANNEL_LABELS.get(channel, channel),
             "event": event_kind,
@@ -607,13 +636,23 @@ class AlertNotifier:
                 self._stats["sent"] += 1
             else:
                 self._stats["failed"] += 1
+            self._prune_history_locked()
             self._save_history_locked()
 
     @staticmethod
-    def _has_active_channel(settings: dict[str, Any]) -> bool:
+    def _feishu_app_configured(settings: dict[str, Any]) -> bool:
+        return (
+            bool(settings.get("notify_feishu_app_enabled"))
+            and bool((settings.get("notify_feishu_app_id") or "").strip())
+            and bool((settings.get("notify_feishu_app_secret") or "").strip())
+            and bool((settings.get("notify_feishu_app_chat_id") or "").strip())
+        )
+
+    @classmethod
+    def _has_active_channel(cls, settings: dict[str, Any]) -> bool:
         wecom_on = bool(settings.get("notify_wecom_enabled")) and bool((settings.get("notify_wecom_webhook") or "").strip())
         feishu_on = bool(settings.get("notify_feishu_enabled")) and bool((settings.get("notify_feishu_webhook") or "").strip())
-        return wecom_on or feishu_on
+        return wecom_on or feishu_on or cls._feishu_app_configured(settings)
 
     def should_dispatch(
         self,
@@ -710,20 +749,28 @@ class AlertNotifier:
         box_list = list(boxes or [])
         wecom_on = bool(settings.get("notify_wecom_enabled")) and bool((settings.get("notify_wecom_webhook") or "").strip())
         feishu_on = bool(settings.get("notify_feishu_enabled")) and bool((settings.get("notify_feishu_webhook") or "").strip())
+        feishu_app_on = self._feishu_app_configured(settings)
         wecom_url = str(settings.get("notify_wecom_webhook") or "").strip()
         feishu_url = str(settings.get("notify_feishu_webhook") or "").strip()
         feishu_secret = str(settings.get("notify_feishu_secret") or "").strip()
+        f_app_id = str(settings.get("notify_feishu_app_id") or "").strip()
+        f_app_sec = str(settings.get("notify_feishu_app_secret") or "").strip()
+        f_chat_id = str(settings.get("notify_feishu_app_chat_id") or "").strip()
+        f_recv_type = str(settings.get("notify_feishu_app_receive_type") or "chat_id").strip() or "chat_id"
+        has_media_channel = wecom_on or feishu_app_on
 
         title, lines, header_tpl = self._build_message_parts(
             camera_name=camera_name,
             device=device,
             event_kind=event_kind,
             detail=detail,
-            has_image=bool(raw_snap) and wecom_on,
-            has_video=bool(attach_video and video_collector is not None and wecom_on),
+            has_image=bool(raw_snap) and has_media_channel,
+            has_video=bool(attach_video and video_collector is not None and has_media_channel),
         )
 
         def runner() -> None:
+            from feishu_app import FeishuAppClient
+
             snap = raw_snap
             if snap and draw_boxes and box_list:
                 color = "0x10B981" if event_kind == "ai_person" else ("0xF59E0B" if event_kind == "ai_pet" else "0xEF4444")
@@ -751,26 +798,65 @@ class AlertNotifier:
                     False,
                     res["message"],
                 )
-            if wecom_on and attach_video and video_collector is not None:
+            feishu_client: FeishuAppClient | None = None
+            if feishu_app_on:
+                feishu_client = FeishuAppClient(f_app_id, f_app_sec)
+                res = feishu_client.send_alert_card(
+                    receive_id=f_chat_id,
+                    receive_id_type=f_recv_type,
+                    title=title,
+                    lines=lines,
+                    header_template=header_tpl,
+                    jpeg_bytes=snap,
+                )
+                self._record_history(
+                    "feishu_app",
+                    event_kind,
+                    camera_name,
+                    res["ok"],
+                    res["image_sent"],
+                    res["message"],
+                )
+            if (wecom_on or feishu_app_on) and attach_video and video_collector is not None:
                 try:
                     frames, clip_fps = video_collector(video_sec)
                     mp4_bytes = encode_alert_clip(ffmpeg_bin, frames, fps=clip_fps)
                     if mp4_bytes:
                         ts_tag = _dt.datetime.now().strftime("%Y%m%d_%H%M%S")
-                        v_ok, v_msg = send_wecom_file(
-                            wecom_url,
-                            filename=f"alert_{event_kind}_{ts_tag}.mp4",
-                            file_bytes=mp4_bytes,
-                        )
-                        self._record_history(
-                            "wecom",
-                            event_kind,
-                            camera_name,
-                            v_ok,
-                            False,
-                            v_msg,
-                            video_sent=v_ok,
-                        )
+                        clip_name = f"alert_{event_kind}_{ts_tag}.mp4"
+                        if wecom_on:
+                            v_ok, v_msg = send_wecom_file(
+                                wecom_url,
+                                filename=clip_name,
+                                file_bytes=mp4_bytes,
+                            )
+                            self._record_history(
+                                "wecom",
+                                event_kind,
+                                camera_name,
+                                v_ok,
+                                False,
+                                v_msg,
+                                video_sent=v_ok,
+                            )
+                        if feishu_app_on and feishu_client is not None:
+                            f_ok, f_msg = feishu_client.send_alert_video(
+                                receive_id=f_chat_id,
+                                receive_id_type=f_recv_type,
+                                filename=clip_name,
+                                mp4_bytes=mp4_bytes,
+                                cover_jpeg=snap,
+                                duration_ms=video_sec * 1000,
+                            )
+                            self._record_history(
+                                "feishu_app",
+                                event_kind,
+                                camera_name,
+                                f_ok,
+                                False,
+                                f_msg,
+                                video_sent=f_ok,
+                            )
                 except Exception:
                     pass
 
@@ -784,12 +870,18 @@ class AlertNotifier:
         wecom_webhook: str = "",
         feishu_webhook: str = "",
         feishu_secret: str = "",
+        feishu_app_id: str = "",
+        feishu_app_secret: str = "",
+        feishu_app_chat_id: str = "",
+        feishu_app_receive_type: str = "",
         attach_image: bool = True,
         jpeg_bytes: bytes | None = None,
         camera_name: str = "USB 摄像头",
         device: str = "",
     ) -> dict[str, Any]:
         """Synchronously send a test notification without mutating persisted settings."""
+        from feishu_app import FeishuAppClient
+
         ch = (channel or "all").strip().lower()
         targets = ["wecom", "feishu"] if ch == "all" else [ch]
         snap = jpeg_bytes if (attach_image and jpeg_bytes) else None
@@ -821,24 +913,87 @@ class AlertNotifier:
                 res = send_feishu(url, sec, title, lines, header_template=tpl)
                 self._record_history("feishu", "test", camera_name, res["ok"], False, res["message"])
                 results.append(res)
+            elif item == "feishu_app":
+                aid = (feishu_app_id or settings.get("notify_feishu_app_id") or "").strip()
+                asec = (feishu_app_secret or settings.get("notify_feishu_app_secret") or "").strip()
+                cid = (feishu_app_chat_id or settings.get("notify_feishu_app_chat_id") or "").strip()
+                rtype = (feishu_app_receive_type or settings.get("notify_feishu_app_receive_type") or "chat_id").strip() or "chat_id"
+                title, lines, tpl = self._build_message_parts(
+                    camera_name=camera_name,
+                    device=device,
+                    event_kind="test",
+                    detail="手动触发飞书自建应用图文告警测试",
+                    has_image=bool(snap),
+                )
+                client = FeishuAppClient(aid, asec)
+                res = client.send_alert_card(cid, rtype, title, lines, header_template=tpl, jpeg_bytes=snap)
+                self._record_history("feishu_app", "test", camera_name, res["ok"], res["image_sent"], res["message"])
+                results.append(res)
             else:
                 results.append({"channel": item, "ok": False, "image_sent": False, "message": f"不支持的推送通道: {item}"})
 
         all_ok = bool(results) and all(r["ok"] for r in results)
         return {"ok": all_ok, "results": results}
 
+    def query_history(
+        self,
+        offset: int = 0,
+        limit: int = 10,
+        retention_days: int | None = None,
+    ) -> dict[str, Any]:
+        off = max(0, int(offset or 0))
+        lim = max(1, min(100, int(limit or 10)))
+        with self._lock:
+            if self._prune_history_locked(retention_days):
+                self._save_history_locked()
+            all_items = list(self._history)
+            total = len(all_items)
+            page_items = all_items[off : off + lim]
+            return {
+                "items": page_items,
+                "total": total,
+                "offset": off,
+                "limit": lim,
+                "has_more": (off + len(page_items)) < total,
+                "retention_days": self._retention_days,
+                "sent_count": self._stats["sent"],
+                "failed_count": self._stats["failed"],
+            }
+
+    def clear_history(self, reset_stats: bool = True) -> dict[str, Any]:
+        with self._lock:
+            cleared = len(self._history)
+            self._history.clear()
+            if reset_stats:
+                self._stats = {"sent": 0, "failed": 0}
+            self._save_history_locked()
+            return {
+                "cleared": cleared,
+                "sent_count": self._stats["sent"],
+                "failed_count": self._stats["failed"],
+            }
+
     def get_status(self, settings: dict[str, Any]) -> dict[str, Any]:
         """Return sanitized notification status and recent history (never exposes URLs/secrets)."""
+        ret_days = int(settings.get("notify_history_retention_days", self._retention_days) or self._retention_days)
         with self._lock:
-            history = list(self._history)
+            if self._prune_history_locked(ret_days):
+                self._save_history_locked()
+            total = len(self._history)
+            history = list(self._history)[: self.DEFAULT_STATUS_HISTORY_LIMIT]
             sent_count = self._stats["sent"]
             failed_count = self._stats["failed"]
+            cur_days = self._retention_days
         return {
             "enabled": bool(settings.get("notify_enabled", False)),
             "wecom_configured": bool(settings.get("notify_wecom_enabled")) and bool((settings.get("notify_wecom_webhook") or "").strip()),
             "feishu_configured": bool(settings.get("notify_feishu_enabled")) and bool((settings.get("notify_feishu_webhook") or "").strip()),
+            "feishu_app_configured": self._feishu_app_configured(settings),
             "quiet_active": is_in_quiet_hours(settings),
             "sent_count": sent_count,
             "failed_count": failed_count,
+            "retention_days": cur_days,
+            "history_total": total,
+            "history_has_more": total > len(history),
             "history": history,
         }

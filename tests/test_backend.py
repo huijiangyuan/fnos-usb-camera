@@ -23,7 +23,9 @@ SERVER_DIR = Path(__file__).resolve().parent.parent / "usb-camera" / "app" / "se
 sys.path.insert(0, str(SERVER_DIR))
 
 import ai_detector  # noqa: E402
+import agent_manager  # noqa: E402
 import auth_manager  # noqa: E402
+import feishu_app  # noqa: E402
 import gpu_manager  # noqa: E402
 import main as srv_main  # noqa: E402
 import notifier  # noqa: E402
@@ -2001,6 +2003,121 @@ class TestV24Optimizations(unittest.TestCase):
             self.assertLessEqual(len(out), notifier.MAX_WECOM_IMAGE_BYTES)
             run_mock.assert_called_once()
 
+    def test_notify_history_retention_pagination_and_clear(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        p = Path(tmp.name)
+
+        st = storage.StorageManager(etc_dir=str(p), data_var=str(p), share_paths="", accessible_paths="")
+        self.assertEqual(st.get_settings()["notify_history_retention_days"], 7)
+        st.update_settings({"notify_history_retention_days": 30})
+        self.assertEqual(st.get_settings()["notify_history_retention_days"], 30)
+        st.update_settings({"notify_history_retention_days": "invalid"})
+        self.assertEqual(st.get_settings()["notify_history_retention_days"], 7)
+
+        # Pre-seed 12 recent items and 2 expired items (10 days old)
+        now = time.time()
+        seeded = [
+            {
+                "ts": now - idx * 60,
+                "time_str": "12-14 12:00:00",
+                "channel": "feishu_app",
+                "channel_label": "飞书自建应用",
+                "event": "ai_person",
+                "event_label": "检测到人形",
+                "camera_name": f"Cam{idx}",
+                "ok": True,
+                "image_sent": True,
+                "video_sent": False,
+                "message": f"msg-{idx}",
+            }
+            for idx in range(12)
+        ]
+        seeded.append(
+            {
+                "ts": now - 10 * 86400,
+                "time_str": "12-04 10:00:00",
+                "channel": "wecom",
+                "channel_label": "企业微信",
+                "event": "motion",
+                "event_label": "移动侦测",
+                "camera_name": "OldCam1",
+                "ok": True,
+                "image_sent": False,
+                "video_sent": False,
+                "message": "expired-1",
+            }
+        )
+        seeded.append(
+            {
+                "ts": now - 12 * 86400,
+                "time_str": "12-02 10:00:00",
+                "channel": "wecom",
+                "channel_label": "企业微信",
+                "event": "motion",
+                "event_label": "移动侦测",
+                "camera_name": "OldCam2",
+                "ok": False,
+                "image_sent": False,
+                "video_sent": False,
+                "message": "expired-2",
+            }
+        )
+        (p / "notify_history.json").write_text(
+            json.dumps({"history": seeded, "stats": {"sent": 13, "failed": 1}}),
+            encoding="utf-8",
+        )
+
+        with mock.patch.object(stream_manager, "scan_cameras", return_value={"cameras": [], "count": 0, "errors": [], "fingerprint": "", "raw_nodes": []}):
+            streams = stream_manager.StreamManager(storage=st, ffmpeg_bin="/usr/bin/ffmpeg")
+        self.addCleanup(streams.shutdown)
+
+        # Retention=7 days prunes the 2 expired records, status returns only latest 5
+        cur_status = streams.notifier.get_status(st.get_settings())
+        self.assertEqual(cur_status["retention_days"], 7)
+        self.assertEqual(cur_status["history_total"], 12)
+        self.assertTrue(cur_status["history_has_more"])
+        self.assertEqual(len(cur_status["history"]), 5)
+
+        ctx = srv_main.AppContext(www_dir=p, gateway_prefix="/app/usb-camera", storage=st, streams=streams)
+        httpd = srv_main.ThreadingHTTPServer(("127.0.0.1", 0), srv_main.CameraHTTPHandler, ctx)
+        port = httpd.server_address[1]
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        self.addCleanup(httpd.shutdown)
+        self.addCleanup(httpd.server_close)
+
+        def call_api(method, path):
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            conn.request(method, f"/app/usb-camera{path}")
+            resp = conn.getresponse()
+            raw = resp.read().decode("utf-8")
+            conn.close()
+            return resp.status, json.loads(raw)
+
+        st1, p1 = call_api("GET", "/api/notify/history?offset=5&limit=5")
+        self.assertEqual(st1, 200)
+        self.assertEqual(len(p1["items"]), 5)
+        self.assertEqual(p1["items"][0]["message"], "msg-5")
+        self.assertTrue(p1["has_more"])
+
+        st2, p2 = call_api("GET", "/api/notify/history?offset=10&limit=5")
+        self.assertEqual(st2, 200)
+        self.assertEqual(len(p2["items"]), 2)
+        self.assertEqual(p2["items"][1]["message"], "msg-11")
+        self.assertFalse(p2["has_more"])
+
+        st_del, del_body = call_api("DELETE", "/api/notify/history")
+        self.assertEqual(st_del, 200)
+        self.assertEqual(del_body["cleared"], 12)
+        self.assertEqual(del_body["notify"]["history_total"], 0)
+        self.assertEqual(del_body["notify"]["sent_count"], 0)
+        self.assertEqual(del_body["notify"]["failed_count"], 0)
+
+        # Reload from disk to confirm clean persistence
+        n_reloaded = notifier.AlertNotifier(data_var=p, retention_days=7)
+        self.assertEqual(n_reloaded.query_history(offset=0, limit=10)["total"], 0)
+        n_reloaded.shutdown(wait=False)
+
     def test_ai_result_respects_roi_polygons_and_invert(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -2256,6 +2373,574 @@ class TestUpdateChecker(unittest.TestCase):
             self.assertTrue(body2["has_update"])
             self.assertEqual(body2["latest_version"], "2.4.1")
             chk_mock.assert_called_once_with(force=True)
+
+
+class TestFeishuAppAndBot(unittest.TestCase):
+    def test_pbbp2_frame_roundtrip(self):
+        raw = feishu_app.encode_pbbp2_frame(
+            seq_id=42,
+            log_id=1001,
+            service=334,
+            method=1,
+            headers=[("type", "event"), ("message_id", "msg_99"), ("sum", "1"), ("seq", "0")],
+            payload_type="json",
+            payload=b'{"hello":"world"}',
+        )
+        decoded = feishu_app.decode_pbbp2_frame(raw)
+        self.assertEqual(decoded["seq_id"], 42)
+        self.assertEqual(decoded["log_id"], 1001)
+        self.assertEqual(decoded["service"], 334)
+        self.assertEqual(decoded["method"], 1)
+        self.assertEqual(decoded["headers"]["type"], "event")
+        self.assertEqual(decoded["headers"]["message_id"], "msg_99")
+        self.assertEqual(decoded["payload"], b'{"hello":"world"}')
+
+    def test_feishu_app_upload_card_and_video(self):
+        calls = []
+
+        class _FakeResp:
+            def __init__(self, body_dict):
+                self._raw = json.dumps(body_dict).encode("utf-8")
+
+            def read(self):
+                return self._raw
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        def fake_urlopen(req, timeout=10, context=None):
+            url = req.full_url
+            calls.append(url)
+            if "tenant_access_token" in url:
+                return _FakeResp({"code": 0, "tenant_access_token": "tat_mock_123", "expire": 7200})
+            if "/im/v1/images" in url:
+                return _FakeResp({"code": 0, "data": {"image_key": "img_mock_key"}})
+            if "/im/v1/files" in url:
+                return _FakeResp({"code": 0, "data": {"file_key": "file_mock_key"}})
+            if "/im/v1/messages" in url:
+                return _FakeResp({"code": 0, "data": {"message_id": "om_mock_1"}})
+            raise AssertionError(f"unexpected url: {url}")
+
+        client = feishu_app.FeishuAppClient("cli_test_app", "sec_test_123")
+        with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            res = client.send_alert_card(
+                receive_id="oc_group_1",
+                receive_id_type="chat_id",
+                title="检测到人形活动",
+                lines=["设备：门口摄像头"],
+                jpeg_bytes=b"\xff\xd8FAKEJPEG\xff\xd9",
+            )
+            self.assertTrue(res["ok"])
+            self.assertTrue(res["image_sent"])
+
+            v_ok, v_msg = client.send_alert_video(
+                receive_id="oc_group_1",
+                receive_id_type="chat_id",
+                filename="alert.mp4",
+                mp4_bytes=b"\x00\x00\x00\x20ftypmp42",
+                cover_jpeg=b"\xff\xd8COVER\xff\xd9",
+            )
+            self.assertTrue(v_ok, v_msg)
+
+        self.assertTrue(any("/im/v1/images" in u for u in calls))
+        self.assertTrue(any("/im/v1/files" in u for u in calls))
+        self.assertTrue(any("/im/v1/messages" in u for u in calls))
+
+    def test_feishu_bot_commands_and_whitelist(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        p = Path(tmp.name)
+        st = storage.StorageManager(etc_dir=str(p), data_var=str(p), share_paths="", accessible_paths="")
+        st.update_settings(
+            {
+                "notify_feishu_app_id": "cli_test",
+                "notify_feishu_app_secret": "sec_test",
+                "notify_feishu_app_chat_id": "oc_home",
+                "notify_feishu_bot_enabled": True,
+                "notify_feishu_bot_allowed_ids": "ou_owner,oc_home",
+            }
+        )
+        fake_streams = mock.MagicMock()
+        fake_streams.get_cameras.return_value = {
+            "cameras": [{"device": "/dev/video0", "name": "前门 USB"}],
+            "count": 1,
+        }
+        fake_streams.capture_snapshot.return_value = {
+            "bytes": b"\xff\xd8SNAP_TEST\xff\xd9",
+            "meta": {"filename": "snap.jpg"},
+        }
+        fake_streams.status_summary.return_value = {"active_ffmpeg_count": 0, "sessions": []}
+        fake_streams.apply_settings.side_effect = lambda patch: st.update_settings(patch)
+
+        bot = feishu_app.FeishuBotRunner(storage=st, streams=fake_streams)
+        fake_client = mock.MagicMock()
+        fake_client.upload_image.return_value = (True, "img_snap_99", "")
+        fake_client.reply_message.return_value = (True, "")
+
+        def make_evt(event_id, open_id, chat_id, text):
+            return json.dumps(
+                {
+                    "header": {"event_id": event_id, "event_type": "im.message.receive_v1"},
+                    "event": {
+                        "sender": {"sender_type": "user", "sender_id": {"open_id": open_id}},
+                        "message": {
+                            "message_id": f"om_{event_id}",
+                            "chat_id": chat_id,
+                            "chat_type": "group",
+                            "message_type": "text",
+                            "content": json.dumps({"text": f"@_user_1 {text}"}),
+                        },
+                    },
+                }
+            )
+
+        # Unlisted sender blocked
+        blocked = bot.handle_event_payload(make_evt("ev1", "ou_stranger", "oc_other", "/抓拍"), client=fake_client)
+        self.assertFalse(blocked["handled"])
+        self.assertEqual(blocked["reason"], "sender not in whitelist")
+
+        # Allowed sender executes /抓拍
+        snap_res = bot.handle_event_payload(make_evt("ev2", "ou_owner", "oc_home", "/抓拍"), client=fake_client)
+        self.assertTrue(snap_res["handled"])
+        fake_streams.capture_snapshot.assert_called_once()
+        fake_client.upload_image.assert_called_once()
+        fake_client.reply_message.assert_called_once()
+
+        # Duplicate event_id ignored
+        dup = bot.handle_event_payload(make_evt("ev2", "ou_owner", "oc_home", "/抓拍"), client=fake_client)
+        self.assertFalse(dup["handled"])
+        self.assertEqual(dup["reason"], "duplicate event")
+
+        # /布防 ai updates settings
+        arm_res = bot.handle_event_payload(make_evt("ev3", "ou_owner", "oc_home", "/布防 ai"), client=fake_client)
+        self.assertTrue(arm_res["handled"])
+        cur = st.get_settings()
+        self.assertTrue(cur["motion_enabled"])
+        self.assertTrue(cur["motion_background_armed"])
+        self.assertTrue(cur["ai_enabled"])
+        st.close()
+
+    def test_feishu_bind_code_p2p_group_and_expiry(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        p = Path(tmp.name)
+        st = storage.StorageManager(etc_dir=str(p), data_var=str(p), share_paths="", accessible_paths="")
+        with mock.patch.object(stream_manager, "scan_cameras", return_value={"cameras": [], "count": 0, "errors": [], "fingerprint": "", "raw_nodes": []}):
+            streams = stream_manager.StreamManager(storage=st, ffmpeg_bin="/usr/bin/ffmpeg")
+        self.addCleanup(streams.shutdown)
+
+        ctx = srv_main.AppContext(www_dir=p, gateway_prefix="/app/usb-camera", storage=st, streams=streams)
+        gw_srv = srv_main.ThreadingHTTPServer(("127.0.0.1", 0), srv_main.CameraHTTPHandler, ctx)
+        gw_port = gw_srv.server_address[1]
+        threading.Thread(target=gw_srv.serve_forever, daemon=True).start()
+        self.addCleanup(gw_srv.shutdown)
+        self.addCleanup(gw_srv.server_close)
+
+        def req_json(method, path, body=None):
+            conn = http.client.HTTPConnection("127.0.0.1", gw_port, timeout=5)
+            hdrs = {}
+            raw_body = None
+            if body is not None:
+                raw_body = json.dumps(body).encode("utf-8")
+                hdrs["Content-Type"] = "application/json"
+            conn.request(method, f"/app/usb-camera{path}", body=raw_body, headers=hdrs)
+            resp = conn.getresponse()
+            raw = resp.read()
+            conn.close()
+            return resp.status, (json.loads(raw.decode("utf-8")) if raw else None)
+
+        def make_evt(event_id, open_id, chat_id, chat_type, text):
+            return json.dumps(
+                {
+                    "header": {"event_id": event_id, "event_type": "im.message.receive_v1"},
+                    "event": {
+                        "sender": {"sender_type": "user", "sender_id": {"open_id": open_id}},
+                        "message": {
+                            "message_id": f"om_{event_id}",
+                            "chat_id": chat_id,
+                            "chat_type": chat_type,
+                            "message_type": "text",
+                            "content": json.dumps({"text": text}),
+                        },
+                    },
+                }
+            )
+
+        fake_client = mock.MagicMock()
+        fake_client.reply_message.return_value = (True, "")
+        bot = streams.feishu_bot
+
+        # Mock WS thread start so HTTP /bind-code doesn't open real internet sockets in unit tests
+        with mock.patch.object(bot, "sync", return_value=None):
+            st_code, bind_resp = req_json(
+                "POST",
+                "/api/feishu/app/bind-code",
+                {"app_id": "cli_test_bind", "app_secret": "sec_test_bind"},
+            )
+        self.assertEqual(st_code, 200)
+        self.assertTrue(bind_resp["ok"])
+        code1 = bind_resp["code"]
+        sid1 = bind_resp["session_id"]
+
+        # 1. Wrong code fails without writing target
+        wrong = bot.handle_event_payload(make_evt("be1", "ou_alice", "oc_p2p_1", "p2p", "/绑定 000000"), client=fake_client)
+        self.assertTrue(wrong["handled"])
+        self.assertFalse(wrong["ok"])
+        self.assertEqual(st.get_settings()["notify_feishu_app_chat_id"], "")
+
+        # 2. Correct code in P2P auto-binds open_id + adds to whitelist
+        ok_p2p = bot.handle_event_payload(make_evt("be2", "ou_alice", "oc_p2p_1", "p2p", f"/绑定 {code1}"), client=fake_client)
+        self.assertTrue(ok_p2p["ok"])
+        self.assertEqual(ok_p2p["receive_type"], "open_id")
+        self.assertEqual(ok_p2p["receive_id"], "ou_alice")
+        cur = st.get_settings()
+        self.assertTrue(cur["notify_feishu_app_enabled"])
+        self.assertEqual(cur["notify_feishu_app_receive_type"], "open_id")
+        self.assertEqual(cur["notify_feishu_app_chat_id"], "ou_alice")
+        self.assertIn("ou_alice", cur["notify_feishu_bot_allowed_ids"])
+
+        # Polling bind-status reports bound result & single-use code cannot be reused
+        st_poll, poll_resp = req_json("GET", "/api/feishu/app/bind-status")
+        self.assertEqual(st_poll, 200)
+        self.assertTrue(poll_resp["binding"]["bound"])
+        self.assertEqual(poll_resp["binding"]["result"]["session_id"], sid1)
+        reuse = bot.handle_event_payload(make_evt("be3", "ou_bob", "oc_p2p_2", "p2p", f"/绑定 {code1}"), client=fake_client)
+        self.assertFalse(reuse["ok"])
+
+        # Bound user can immediately run /帮助
+        help_res = bot.handle_event_payload(make_evt("be4", "ou_alice", "oc_p2p_1", "p2p", "/帮助"), client=fake_client)
+        self.assertTrue(help_res["handled"])
+
+        # 3. Group @bot /bind switches target to chat_id and keeps existing whitelist
+        info2 = bot.create_bind_code(ttl_sec=120)
+        ok_grp = bot.handle_event_payload(
+            make_evt("be5", "ou_bob", "oc_family_grp", "group", f"@_user_1 /bind {info2['code']}"),
+            client=fake_client,
+        )
+        self.assertTrue(ok_grp["ok"])
+        self.assertEqual(ok_grp["receive_type"], "chat_id")
+        cur2 = st.get_settings()
+        self.assertEqual(cur2["notify_feishu_app_receive_type"], "chat_id")
+        self.assertEqual(cur2["notify_feishu_app_chat_id"], "oc_family_grp")
+        self.assertIn("oc_family_grp", cur2["notify_feishu_bot_allowed_ids"])
+        self.assertIn("ou_bob", cur2["notify_feishu_bot_allowed_ids"])
+        self.assertIn("ou_alice", cur2["notify_feishu_bot_allowed_ids"])
+
+    def test_feishu_interactive_menu_card_and_callback(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        p = Path(tmp.name)
+        st = storage.StorageManager(etc_dir=str(p), data_var=str(p), share_paths="", accessible_paths="")
+        st.update_settings(
+            {
+                "notify_feishu_app_id": "cli_menu",
+                "notify_feishu_app_secret": "sec_menu",
+                "notify_feishu_app_chat_id": "oc_home",
+                "notify_feishu_bot_enabled": True,
+                "notify_feishu_bot_allowed_ids": "ou_owner,oc_home",
+            }
+        )
+        fake_streams = mock.MagicMock()
+        fake_streams.get_cameras.return_value = {
+            "cameras": [{"device": "/dev/video0", "name": "客厅 USB"}],
+            "count": 1,
+        }
+        fake_streams.capture_snapshot.return_value = {
+            "bytes": b"\xff\xd8MENU_SNAP\xff\xd9",
+            "meta": {"filename": "menu_snap.jpg"},
+        }
+        fake_streams.status_summary.return_value = {"active_ffmpeg_count": 0, "idle_zero_cpu": True, "sessions": []}
+        fake_streams.ai_manager.is_ready.return_value = True
+        fake_streams.apply_settings.side_effect = lambda patch: st.update_settings(patch)
+
+        bot = feishu_app.FeishuBotRunner(storage=st, streams=fake_streams)
+        fake_client = mock.MagicMock()
+        fake_client.upload_image.return_value = (True, "img_menu_snap", "")
+        fake_client.reply_message.return_value = (True, "")
+        fake_client.send_message.return_value = (True, "")
+
+        # 1. /help returns Schema 2.0 interactive menu card with clickable callback buttons
+        help_evt = json.dumps(
+            {
+                "header": {"event_id": "m1", "event_type": "im.message.receive_v1"},
+                "event": {
+                    "sender": {"sender_type": "user", "sender_id": {"open_id": "ou_owner"}},
+                    "message": {
+                        "message_id": "om_m1",
+                        "chat_id": "oc_home",
+                        "chat_type": "group",
+                        "message_type": "text",
+                        "content": json.dumps({"text": "/help"}),
+                    },
+                },
+            }
+        )
+        res_help = bot.handle_event_payload(help_evt, client=fake_client)
+        self.assertTrue(res_help["handled"])
+        menu_card = fake_client.reply_message.call_args[0][2]
+        self.assertEqual(menu_card["schema"], "2.0")
+        btn_cmds = []
+        for el in menu_card["body"]["elements"]:
+            if el.get("tag") == "column_set":
+                for col in el["columns"]:
+                    for item in col["elements"]:
+                        if item.get("tag") == "button":
+                            btn_cmds.append(item["behaviors"][0]["value"]["cmd"])
+        self.assertIn("/抓拍", btn_cmds)
+        self.assertIn("/status", btn_cmds)
+        self.assertIn("/布防 ai", btn_cmds)
+        self.assertIn("/撤防", btn_cmds)
+        self.assertIn("/停录", btn_cmds)
+
+        # 2. Unauthorized card callback blocked with warning toast
+        def make_cb(event_id, open_id, chat_id, cmd_val):
+            return json.dumps(
+                {
+                    "schema": "2.0",
+                    "header": {"event_id": event_id, "event_type": "card.action.trigger"},
+                    "event": {
+                        "operator": {"open_id": open_id},
+                        "action": {"value": {"cmd": cmd_val}, "tag": "button"},
+                        "context": {"open_chat_id": chat_id, "open_message_id": "om_m1"},
+                    },
+                }
+            )
+
+        unauth_resp = bot.handle_card_callback(
+            make_cb("cb1", "ou_stranger", "oc_other", "/抓拍"),
+            client=fake_client,
+            async_exec=False,
+        )
+        self.assertEqual(unauth_resp["toast"]["type"], "warning")
+        fake_streams.capture_snapshot.assert_not_called()
+
+        # 3. Authorized card callback executes /抓拍 and sends snapshot card
+        ok_snap = bot.handle_card_callback(
+            make_cb("cb2", "ou_owner", "oc_home", "/抓拍"),
+            client=fake_client,
+            async_exec=False,
+        )
+        self.assertEqual(ok_snap["toast"]["type"], "info")
+        self.assertIn("抓拍", ok_snap["toast"]["content"])
+        fake_streams.capture_snapshot.assert_called_once()
+        fake_client.send_message.assert_called()
+
+        # Duplicate callback event_id ignored
+        dup_cb = bot.handle_card_callback(
+            make_cb("cb2", "ou_owner", "oc_home", "/抓拍"),
+            client=fake_client,
+            async_exec=False,
+        )
+        self.assertIn("重复", dup_cb["toast"]["content"])
+        self.assertEqual(fake_streams.capture_snapshot.call_count, 1)
+
+        # 4. Card callback /布防 ai enables motion + AI
+        ok_arm = bot.handle_card_callback(
+            make_cb("cb3", "ou_owner", "oc_home", "/布防 ai"),
+            client=fake_client,
+            async_exec=False,
+        )
+        self.assertEqual(ok_arm["toast"]["type"], "info")
+        cur = st.get_settings()
+        self.assertTrue(cur["motion_enabled"])
+        self.assertTrue(cur["motion_background_armed"])
+        self.assertTrue(cur["ai_enabled"])
+        st.close()
+
+
+class TestAgentAccess(unittest.TestCase):
+    def test_agent_token_lifecycle_and_scopes(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        mgr = agent_manager.AgentManager(data_var=tmp.name)
+
+        ro_item, ro_secret = mgr.create_token("ReadOnly Bot", "readonly")
+        arm_item, arm_secret = mgr.create_token("HomeAssistant", "arming")
+        self.assertTrue(ro_secret.startswith("usbc_"))
+        self.assertNotIn("token_hash", ro_item)
+
+        # Only SHA-256 stored on disk
+        disk_raw = (Path(tmp.name) / "agent_tokens.json").read_text(encoding="utf-8")
+        self.assertNotIn(ro_secret, disk_raw)
+
+        meta_ok, err = mgr.authenticate(ro_secret, required_scope="readonly")
+        self.assertIsNotNone(meta_ok)
+        self.assertEqual(err, "")
+        self.assertEqual(meta_ok["call_count"], 1)
+
+        meta_denied, err2 = mgr.authenticate(ro_secret, required_scope="arming")
+        self.assertIsNone(meta_denied)
+        self.assertIn("权限不足", err2)
+
+        meta_arm, _ = mgr.authenticate(arm_secret, required_scope="arming")
+        self.assertIsNotNone(meta_arm)
+
+        self.assertTrue(mgr.revoke_token(ro_item["id"]))
+        rev_meta, _ = mgr.authenticate(ro_secret, required_scope="readonly")
+        self.assertIsNone(rev_meta)
+
+    def test_http_agent_gateway_and_standalone_isolation(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        p = Path(tmp.name)
+        st = storage.StorageManager(etc_dir=str(p), data_var=str(p), share_paths="", accessible_paths="")
+        st.update_settings(
+            {
+                "auth_enabled": True,
+                "auth_password_hash": auth_manager.hash_password("123456"),
+                "auth_session_minutes": 10,
+                "auth_version": 1,
+            },
+            allow_auth_keys=True,
+        )
+        fake_cams = {
+            "cameras": [{"device": "/dev/video0", "name": "客厅摄像头"}],
+            "count": 1,
+            "errors": [],
+            "fingerprint": "v0",
+            "raw_nodes": ["/dev/video0"],
+        }
+        with mock.patch.object(stream_manager, "scan_cameras", return_value=fake_cams):
+            streams = stream_manager.StreamManager(storage=st, ffmpeg_bin="/usr/bin/ffmpeg")
+        ctx = srv_main.AppContext(www_dir=p, gateway_prefix="/app/usb-camera", storage=st, streams=streams)
+        gw_srv = srv_main.ThreadingHTTPServer(("127.0.0.1", 0), srv_main.CameraHTTPHandler, ctx)
+        gw_port = gw_srv.server_address[1]
+        threading.Thread(target=gw_srv.serve_forever, daemon=True).start()
+
+        agent_srv = srv_main.ThreadingHTTPServer(("127.0.0.1", 0), srv_main.AgentOnlyHTTPHandler, ctx)
+        agent_port = agent_srv.server_address[1]
+        threading.Thread(target=agent_srv.serve_forever, daemon=True).start()
+
+        self.addCleanup(agent_srv.shutdown)
+        self.addCleanup(agent_srv.server_close)
+        self.addCleanup(gw_srv.shutdown)
+        self.addCleanup(gw_srv.server_close)
+        self.addCleanup(streams.shutdown)
+
+        _, ro_tok = ctx.agent.create_token("Claude", "readonly")
+        _, arm_tok = ctx.agent.create_token("HA", "arming")
+
+        def req_json(port, method, path, body=None, headers=None):
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            hdrs = dict(headers or {})
+            raw_body = None
+            if body is not None:
+                raw_body = json.dumps(body).encode("utf-8")
+                hdrs["Content-Type"] = "application/json"
+            conn.request(method, path, body=raw_body, headers=hdrs)
+            resp = conn.getresponse()
+            raw = resp.read()
+            conn.close()
+            return resp.status, (json.loads(raw.decode("utf-8")) if raw else None)
+
+        # 1. Standalone port rejects Web/admin routes even with token
+        st_404, _ = req_json(agent_port, "GET", "/api/status", headers={"Authorization": f"Bearer {arm_tok}"})
+        self.assertEqual(st_404, 404)
+        st_adm_404, _ = req_json(agent_port, "GET", "/api/agent/admin/status", headers={"Authorization": f"Bearer {arm_tok}"})
+        self.assertEqual(st_adm_404, 404)
+
+        # 2. Gateway /api/status still enforces Web PIN & rejects Agent Bearer token
+        st_gw_401, _ = req_json(gw_port, "GET", "/app/usb-camera/api/status", headers={"Authorization": f"Bearer {arm_tok}"})
+        self.assertEqual(st_gw_401, 401)
+
+        # 3. Missing Bearer rejected with 401
+        st_unauth, _ = req_json(agent_port, "GET", "/api/agent/cameras")
+        self.assertEqual(st_unauth, 401)
+
+        # 4. Readonly OpenAPI & cameras succeed on both standalone and gateway
+        st_oa, oa = req_json(agent_port, "GET", "/api/agent/openapi.json", headers={"Authorization": f"Bearer {ro_tok}"})
+        self.assertEqual(st_oa, 200)
+        self.assertEqual(oa["openapi"], "3.0.3")
+
+        st_cams, cams_body = req_json(
+            gw_port, "GET", "/app/usb-camera/api/agent/cameras", headers={"Authorization": f"Bearer {ro_tok}"}
+        )
+        self.assertEqual(st_cams, 200)
+        self.assertEqual(cams_body["count"], 1)
+
+        # 5. Readonly cannot arm (403); arming can arm (200)
+        st_forb, _ = req_json(
+            agent_port,
+            "POST",
+            "/api/agent/arming",
+            body={"motion_enabled": True},
+            headers={"Authorization": f"Bearer {ro_tok}"},
+        )
+        self.assertEqual(st_forb, 403)
+
+        st_arm, arm_body = req_json(
+            agent_port,
+            "POST",
+            "/api/agent/arming",
+            body={"motion_enabled": True, "motion_background_armed": True},
+            headers={"Authorization": f"Bearer {arm_tok}"},
+        )
+        self.assertEqual(st_arm, 200)
+        self.assertTrue(arm_body["ok"])
+        self.assertTrue(st.get_settings()["motion_enabled"])
+
+        # 6. MCP Streamable HTTP tools/list and capture_snapshot return image block
+        with mock.patch.object(
+            streams,
+            "capture_snapshot",
+            return_value={"bytes": b"\xff\xd8MCP_IMG\xff\xd9", "device": "/dev/video0", "meta": {"filename": "a.jpg"}},
+        ):
+            st_mcp, mcp_res = req_json(
+                gw_port,
+                "POST",
+                "/app/usb-camera/mcp",
+                body={"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "capture_snapshot", "arguments": {}}},
+                headers={"Authorization": f"Bearer {ro_tok}"},
+            )
+            self.assertEqual(st_mcp, 200)
+            contents = mcp_res["result"]["content"]
+            self.assertEqual(contents[0]["type"], "image")
+            self.assertEqual(contents[0]["mimeType"], "image/jpeg")
+
+    def test_list_network_interfaces_includes_tailscale_lan_and_filters_docker(self):
+        fake_ip_out = "\n".join(
+            [
+                "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever",
+                "3: wlp2s0    inet 192.168.31.123/24 brd 192.168.31.255 scope global wlp2s0",
+                "5: enp1s0-ovs    inet 192.168.31.200/24 brd 192.168.31.255 scope global enp1s0-ovs",
+                "12: docker0    inet 172.17.0.1/16 brd 172.17.255.255 scope global docker0",
+                "14: br-dd965471c892    inet 172.22.0.1/16 brd 172.22.255.255 scope global br-dd965471c892",
+                "15: veth9c871de@if43    inet 169.254.1.2/16 scope link veth9c871de",
+                "16: tailscale0    inet 100.100.1.200/32 scope global tailscale0",
+            ]
+        )
+        with mock.patch("subprocess.check_output", return_value=fake_ip_out):
+            ifaces = agent_manager.list_network_interfaces()
+        self.assertEqual(ifaces[0]["ip"], "0.0.0.0")
+        self.assertEqual(ifaces[1]["ip"], "127.0.0.1")
+        # Tailscale sorted ahead of LAN; Docker/container bridges excluded
+        self.assertEqual(ifaces[2]["ifname"], "tailscale0")
+        self.assertEqual(ifaces[2]["ip"], "100.100.1.200")
+        self.assertEqual(ifaces[2]["kind"], "tailscale")
+        kinds_by_if = {it["ifname"]: it["kind"] for it in ifaces}
+        self.assertEqual(kinds_by_if["enp1s0-ovs"], "lan")
+        self.assertEqual(kinds_by_if["wlp2s0"], "lan")
+        self.assertNotIn("docker0", kinds_by_if)
+        self.assertNotIn("br-dd965471c892", kinds_by_if)
+        self.assertNotIn("veth9c871de", kinds_by_if)
+
+    def test_agent_bind_allows_custom_ipv4_and_rejects_invalid(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        st = storage.StorageManager(etc_dir=tmp.name, data_var=tmp.name, share_paths="", accessible_paths="")
+        st.update_settings({"agent_api_enabled": True, "agent_api_bind": "100.100.1.200", "agent_api_port": 8556})
+        self.assertEqual(st.get_settings()["agent_api_bind"], "100.100.1.200")
+        st.update_settings({"agent_api_bind": "not-an-ip"})
+        self.assertEqual(st.get_settings()["agent_api_bind"], "0.0.0.0")
+
+        mgr = agent_manager.AgentManager(data_var=tmp.name)
+        status = mgr.get_admin_status(st.get_settings())
+        self.assertIsInstance(status.get("interfaces"), list)
+        self.assertGreaterEqual(len(status["interfaces"]), 2)
+        st.close()
 
 
 if __name__ == "__main__":

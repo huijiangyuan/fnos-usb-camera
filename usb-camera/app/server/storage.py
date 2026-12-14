@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 import re
@@ -541,6 +542,19 @@ class StorageManager:
             "notify_feishu_enabled": False,
             "notify_feishu_webhook": "",
             "notify_feishu_secret": "",
+            "notify_history_retention_days": 7,
+            # Feishu Open Platform Self-Built App & Long-Connection Bot (V4)
+            "notify_feishu_app_enabled": False,
+            "notify_feishu_app_id": "",
+            "notify_feishu_app_secret": "",
+            "notify_feishu_app_chat_id": "",
+            "notify_feishu_app_receive_type": "chat_id",  # chat_id | open_id
+            "notify_feishu_bot_enabled": False,
+            "notify_feishu_bot_allowed_ids": "",
+            # Agent Open Access (MCP + OpenAPI) V4
+            "agent_api_enabled": False,
+            "agent_api_port": 8556,
+            "agent_api_bind": "0.0.0.0",  # 0.0.0.0 | 127.0.0.1
         }
 
     def _load_settings(self) -> dict[str, Any]:
@@ -693,6 +707,27 @@ class StorageManager:
             self._settings["notify_feishu_enabled"] = bool(self._settings.get("notify_feishu_enabled", False))
             self._settings["notify_feishu_webhook"] = str(self._settings.get("notify_feishu_webhook") or "").strip()
             self._settings["notify_feishu_secret"] = str(self._settings.get("notify_feishu_secret") or "").strip()
+            try:
+                ret_days = int(self._settings.get("notify_history_retention_days", 7) or 7)
+            except (TypeError, ValueError):
+                ret_days = 7
+            self._settings["notify_history_retention_days"] = max(1, min(3650, ret_days))
+            self._settings["notify_feishu_app_enabled"] = bool(self._settings.get("notify_feishu_app_enabled", False))
+            self._settings["notify_feishu_app_id"] = str(self._settings.get("notify_feishu_app_id") or "").strip()[:128]
+            self._settings["notify_feishu_app_secret"] = str(self._settings.get("notify_feishu_app_secret") or "").strip()[:256]
+            self._settings["notify_feishu_app_chat_id"] = str(self._settings.get("notify_feishu_app_chat_id") or "").strip()[:128]
+            if self._settings.get("notify_feishu_app_receive_type") not in ("chat_id", "open_id"):
+                self._settings["notify_feishu_app_receive_type"] = "chat_id"
+            self._settings["notify_feishu_bot_enabled"] = bool(self._settings.get("notify_feishu_bot_enabled", False))
+            self._settings["notify_feishu_bot_allowed_ids"] = str(self._settings.get("notify_feishu_bot_allowed_ids") or "").strip()[:1000]
+            self._settings["agent_api_enabled"] = bool(self._settings.get("agent_api_enabled", False))
+            self._settings["agent_api_port"] = max(1024, min(65535, int(self._settings.get("agent_api_port", 8556) or 8556)))
+            bind_val = str(self._settings.get("agent_api_bind") or "0.0.0.0").strip()
+            try:
+                ipaddress.IPv4Address(bind_val)
+                self._settings["agent_api_bind"] = bind_val
+            except (ValueError, ipaddress.AddressValueError):
+                self._settings["agent_api_bind"] = "0.0.0.0"
 
             if any(k in patch for k in ("record_dir_id", "custom_record_path", "capture_dir_id", "custom_capture_path", "same_storage_dir")):
                 self._index_dirty = True
