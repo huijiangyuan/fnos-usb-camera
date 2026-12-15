@@ -422,14 +422,97 @@ def _fps_from_fract(num: int, den: int) -> int | None:
     return val if 1 <= val <= 240 else None
 
 
-def _read_sysfs_name(dev_name: str) -> str:
-    p = Path(f"/sys/class/video4linux/{dev_name}/name")
-    if p.exists():
-        try:
-            return p.read_text(encoding="utf-8", errors="ignore").strip()
-        except OSError:
-            pass
+def _read_sysfs_text(path: Path) -> str:
+    try:
+        if path.exists():
+            return path.read_text(encoding="utf-8", errors="ignore").strip()
+    except OSError:
+        pass
     return ""
+
+
+def _read_sysfs_name(dev_name: str) -> str:
+    return _read_sysfs_text(Path(f"/sys/class/video4linux/{dev_name}/name"))
+
+
+def _read_sysfs_usb_info(dev_name: str) -> dict[str, str]:
+    """Walk sysfs parent directories of /sys/class/video4linux/<dev> to read USB VID:PID and negotiated link speed."""
+    v4l_dir = Path(f"/sys/class/video4linux/{dev_name}")
+    out: dict[str, str] = {}
+    if not v4l_dir.exists():
+        return out
+    idx_txt = _read_sysfs_text(v4l_dir / "index")
+    if idx_txt:
+        out["v4l_index"] = idx_txt
+    dev_link = v4l_dir / "device"
+    if not dev_link.exists():
+        return out
+    try:
+        cur = dev_link.resolve()
+    except OSError:
+        return out
+    for _ in range(5):
+        vid = _read_sysfs_text(cur / "idVendor")
+        pid = _read_sysfs_text(cur / "idProduct")
+        if vid and pid:
+            out["usb_vid_pid"] = f"{vid}:{pid}"
+            spd = _read_sysfs_text(cur / "speed")
+            if spd:
+                out["usb_speed_mbps"] = spd
+            prod = _read_sysfs_text(cur / "product")
+            if prod:
+                out["usb_product"] = prod
+            mfg = _read_sysfs_text(cur / "manufacturer")
+            if mfg:
+                out["usb_manufacturer"] = mfg
+            break
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+    return out
+
+
+def probe_v4l2_node_diagnostics(video_nodes: list[str] | None = None) -> list[dict[str, Any]]:
+    """Collect read-only V4L2 capability masks, permissions, and USB link speed for all /dev/video* nodes."""
+    nodes = list(video_nodes) if video_nodes is not None else sorted(glob.glob("/dev/video*"), key=_video_sort_key)
+    by_path = _build_symlink_map("/dev/v4l/by-path")
+    results: list[dict[str, Any]] = []
+    for dev in nodes:
+        dev_base = os.path.basename(dev)
+        try:
+            real = os.path.realpath(dev)
+        except OSError:
+            real = dev
+        item: dict[str, Any] = {
+            "device": dev,
+            "readable": os.access(dev, os.R_OK),
+            "writable": os.access(dev, os.W_OK),
+            "sysfs_name": _read_sysfs_name(dev_base),
+            "by_path": by_path.get(real, ""),
+            **_read_sysfs_usb_info(dev_base),
+        }
+        fd: int | None = None
+        try:
+            fd = os.open(dev, os.O_RDONLY | os.O_NONBLOCK)
+            cap = V4L2Capability()
+            fcntl.ioctl(fd, VIDIOC_QUERYCAP, cap)
+            eff = cap.device_caps if (cap.capabilities & V4L2_CAP_DEVICE_CAPS) else cap.capabilities
+            item["driver"] = cap.driver.decode("utf-8", errors="ignore").strip("\x00 ")
+            item["card"] = cap.card.decode("utf-8", errors="ignore").strip("\x00 ")
+            item["bus_info"] = cap.bus_info.decode("utf-8", errors="ignore").strip("\x00 ")
+            item["capabilities_hex"] = f"0x{int(cap.capabilities):08x}"
+            item["device_caps_hex"] = f"0x{int(eff):08x}"
+            item["is_video_capture"] = bool(eff & V4L2_CAP_VIDEO_CAPTURE)
+        except OSError as exc:
+            item["probe_error"] = str(exc)
+        finally:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+        results.append(item)
+    return results
 
 
 def _build_symlink_map(directory: str) -> dict[str, str]:

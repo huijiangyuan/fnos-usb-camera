@@ -85,6 +85,9 @@
     selectedWidth: 1280,
     selectedHeight: 720,
     selectedFps: 30,
+    actualFrameWidth: 0,
+    actualFrameHeight: 0,
+    applyingProfile: false,
     paused: false,
     flipH: false,
     flipV: false,
@@ -173,6 +176,8 @@
     notifyHistoryLoading: false,
     agentAuditExpanded: false,
     lastNotifyData: null,
+    lastDebugReport: "",
+    lastDebugFilename: "",
   };
 
   const HISTORY_COLLAPSED_LIMIT = 5;
@@ -534,9 +539,9 @@
     try {
       const data = await apiJson("/api/status");
       state.statusPayload = data;
-      $("railVersion").textContent = `v${data.version || "2.5.0"}`;
-      if ($("mobileVerBadge")) $("mobileVerBadge").textContent = `v${data.version || "2.5.0"}`;
-      $("aboutVersion").textContent = `v${data.version || "2.5.0"}`;
+      $("railVersion").textContent = `v${data.version || "2.5.1"}`;
+      if ($("mobileVerBadge")) $("mobileVerBadge").textContent = `v${data.version || "2.5.1"}`;
+      $("aboutVersion").textContent = `v${data.version || "2.5.1"}`;
       state.authEnabled = Boolean(data.auth?.enabled);
       state.authSessionMinutes = Number(data.auth?.session_minutes ?? 0);
       if ($("btnQuickLock")) $("btnQuickLock").hidden = !state.authEnabled;
@@ -693,6 +698,8 @@
       state.sessionState = null;
       state.lastSessionId = "";
       state.lastStateSeq = 0;
+      state.actualFrameWidth = 0;
+      state.actualFrameHeight = 0;
       state.motionHistory = [];
       state.motionBoxes = [];
       state.lastMotionMeta = null;
@@ -707,7 +714,14 @@
 
     const pref = state.statusPayload?.settings || {};
     const rec = cam.recommended || { format: "mjpeg", width: 1280, height: 720, fps: 30 };
-    if (pref.preferred_device === device && pref.preferred_format) {
+    const camKey = cam.id || cam.device;
+    const camProf = (pref.camera_profiles && (pref.camera_profiles[camKey] || pref.camera_profiles[device])) || null;
+    if (camProf && camProf.preferred_width && camProf.preferred_height) {
+      state.selectedFormat = camProf.preferred_format || rec.format;
+      state.selectedWidth = Number(camProf.preferred_width || rec.width);
+      state.selectedHeight = Number(camProf.preferred_height || rec.height);
+      state.selectedFps = Number(camProf.preferred_fps || rec.fps);
+    } else if (pref.preferred_device === device && pref.preferred_format) {
       state.selectedFormat = pref.preferred_format;
       state.selectedWidth = Number(pref.preferred_width || rec.width);
       state.selectedHeight = Number(pref.preferred_height || rec.height);
@@ -755,7 +769,7 @@
     btn.classList.toggle("active", state.ptzOpen);
   }
 
-  function populateProfileSelectors(cam) {
+  function populateProfileSelectors(cam, draft = null) {
     const selFmt = $("selFormat");
     selFmt.innerHTML = "";
     const formats = cam.formats || [];
@@ -765,17 +779,22 @@
       opt.textContent = `${f.ffmpeg_format.toUpperCase()} (${f.description || f.fourcc})`;
       selFmt.appendChild(opt);
     });
-    if (!formats.some((f) => f.ffmpeg_format === state.selectedFormat) && formats[0]) {
-      state.selectedFormat = formats[0].ffmpeg_format;
+    let targetFmt = draft?.format ?? state.selectedFormat;
+    if (!formats.some((f) => f.ffmpeg_format === targetFmt) && formats[0]) {
+      targetFmt = formats[0].ffmpeg_format;
     }
-    selFmt.value = state.selectedFormat;
-    populateResolutionSelector(cam);
+    if (!draft) {
+      state.selectedFormat = targetFmt;
+    }
+    selFmt.value = targetFmt;
+    populateResolutionSelector(cam, draft ? { ...draft, format: targetFmt } : null);
   }
 
-  function populateResolutionSelector(cam) {
+  function populateResolutionSelector(cam, draft = null) {
     const selRes = $("selResolution");
     selRes.innerHTML = "";
-    const fmtObj = (cam.formats || []).find((f) => f.ffmpeg_format === state.selectedFormat) || cam.formats?.[0];
+    const fmtName = draft?.format ?? state.selectedFormat;
+    const fmtObj = (cam.formats || []).find((f) => f.ffmpeg_format === fmtName) || cam.formats?.[0];
     const resolutions = fmtObj?.resolutions || [];
     resolutions.forEach((r) => {
       const opt = document.createElement("option");
@@ -783,20 +802,29 @@
       opt.textContent = `${r.width} × ${r.height}`;
       selRes.appendChild(opt);
     });
-    const curKey = `${state.selectedWidth}x${state.selectedHeight}`;
+    let targetW = Number(draft?.width ?? state.selectedWidth);
+    let targetH = Number(draft?.height ?? state.selectedHeight);
+    const curKey = `${targetW}x${targetH}`;
     if (!resolutions.some((r) => `${r.width}x${r.height}` === curKey) && resolutions[0]) {
-      state.selectedWidth = resolutions[0].width;
-      state.selectedHeight = resolutions[0].height;
+      targetW = resolutions[0].width;
+      targetH = resolutions[0].height;
     }
-    selRes.value = `${state.selectedWidth}x${state.selectedHeight}`;
-    populateFpsSelector(fmtObj);
+    if (!draft) {
+      state.selectedWidth = targetW;
+      state.selectedHeight = targetH;
+    }
+    selRes.value = `${targetW}x${targetH}`;
+    populateFpsSelector(fmtObj, draft ? { ...draft, width: targetW, height: targetH } : null);
   }
 
-  function populateFpsSelector(fmtObj) {
+  function populateFpsSelector(fmtObj, draft = null) {
     const selFps = $("selFps");
     selFps.innerHTML = "";
+    const targetW = Number(draft?.width ?? state.selectedWidth);
+    const targetH = Number(draft?.height ?? state.selectedHeight);
+    let targetFps = Number(draft?.fps ?? state.selectedFps);
     const resObj = (fmtObj?.resolutions || []).find(
-      (r) => r.width === state.selectedWidth && r.height === state.selectedHeight
+      (r) => r.width === targetW && r.height === targetH
     );
     const fpsList = resObj?.fps?.length ? resObj.fps : [30, 25, 15, 10];
     fpsList.forEach((fps) => {
@@ -805,10 +833,13 @@
       opt.textContent = `${fps} fps`;
       selFps.appendChild(opt);
     });
-    if (!fpsList.includes(state.selectedFps)) {
-      state.selectedFps = fpsList[0];
+    if (!fpsList.includes(targetFps)) {
+      targetFps = fpsList[0];
     }
-    selFps.value = String(state.selectedFps);
+    if (!draft) {
+      state.selectedFps = targetFps;
+    }
+    selFps.value = String(targetFps);
   }
 
   function updateQualityHudText() {
@@ -816,6 +847,12 @@
       ? `${state.selectedWidth}×${state.selectedHeight} · ${state.selectedFps}fps`
       : `${(state.selectedFormat || "MJPG").toUpperCase()} · ${state.selectedWidth}×${state.selectedHeight} · ${state.selectedFps}fps`;
     $("hudQualityText").textContent = text;
+    const trig = $("btnQualityTrigger");
+    if (trig) {
+      trig.title = state.actualFrameWidth > 0 && state.actualFrameHeight > 0
+        ? `调整格式、分辨率与帧率（实收帧像素: ${state.actualFrameWidth}×${state.actualFrameHeight}）`
+        : "调整格式、分辨率与帧率";
+    }
   }
 
   // ---- WebSocket Live Stream + Canvas Overlay ----
@@ -919,6 +956,11 @@
           canvas.height = bmp.height;
           syncOverlayCanvasSize();
         }
+        if (state.actualFrameWidth !== bmp.width || state.actualFrameHeight !== bmp.height) {
+          state.actualFrameWidth = bmp.width;
+          state.actualFrameHeight = bmp.height;
+          updateQualityHudText();
+        }
         ctx.drawImage(bmp, 0, 0);
         bmp.close();
       } else {
@@ -930,6 +972,11 @@
               canvas.width = img.naturalWidth;
               canvas.height = img.naturalHeight;
               syncOverlayCanvasSize();
+            }
+            if (state.actualFrameWidth !== img.naturalWidth || state.actualFrameHeight !== img.naturalHeight) {
+              state.actualFrameWidth = img.naturalWidth;
+              state.actualFrameHeight = img.naturalHeight;
+              updateQualityHudText();
             }
             ctx.drawImage(img, 0, 0);
             URL.revokeObjectURL(imgUrl);
@@ -1371,8 +1418,9 @@
       state.selectedWidth = Number(sess.width);
       state.selectedHeight = Number(sess.height);
       state.selectedFps = Number(sess.fps);
+      const popEl = $("popoverQuality");
       const cam = currentCameraObj();
-      if (cam) {
+      if (cam && (!popEl || popEl.hidden)) {
         populateProfileSelectors(cam);
       }
       updateQualityHudText();
@@ -1490,15 +1538,21 @@
 
   // ---- Live Actions ----
   async function applyProfileChange() {
-    if (!state.selectedDevice) return;
+    if (!state.selectedDevice || state.applyingProfile) return;
     const prevFmt = state.selectedFormat;
     const prevW = state.selectedWidth;
     const prevH = state.selectedHeight;
     const prevFps = state.selectedFps;
 
-    const nextFmt = $("selFormat").value;
-    const [nextW, nextH] = ($("selResolution").value || "1280x720").split("x").map(Number);
-    const nextFps = Number($("selFps").value || 30);
+    const nextFmt = $("selFormat").value || prevFmt;
+    const [nextW, nextH] = ($("selResolution").value || `${prevW}x${prevH}`).split("x").map(Number);
+    const nextFps = Number($("selFps").value || prevFps || 30);
+    const btn = $("btnApplyProfile");
+    state.applyingProfile = true;
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "应用中...";
+    }
 
     try {
       const res = await apiJson("/api/camera/switch-profile", {
@@ -1515,24 +1569,36 @@
       state.selectedWidth = nextW;
       state.selectedHeight = nextH;
       state.selectedFps = nextFps;
+      const popEl = $("popoverQuality");
+      if (popEl) popEl.hidden = true;
       if (res.session) {
         applySessionState(res.session);
       }
+      const cam = currentCameraObj();
+      if (cam) {
+        populateProfileSelectors(cam);
+      }
       updateQualityHudText();
 
-      await apiJson("/api/settings", {
-        method: "POST",
-        body: JSON.stringify({
-          preferred_device: state.selectedDevice,
-          preferred_format: state.selectedFormat,
-          preferred_width: state.selectedWidth,
-          preferred_height: state.selectedHeight,
-          preferred_fps: state.selectedFps,
-        }),
-      });
-      const popEl = $("popoverQuality");
-      if (popEl) popEl.hidden = true;
-      if (!state.ws || state.ws.readyState !== WebSocket.OPEN) {
+      const profilePatch = {
+        preferred_format: state.selectedFormat,
+        preferred_width: state.selectedWidth,
+        preferred_height: state.selectedHeight,
+        preferred_fps: state.selectedFps,
+      };
+      const settingsBody = {
+        preferred_device: state.selectedDevice,
+        ...profilePatch,
+      };
+      const camKey = cam?.id || state.selectedDevice;
+      if (camKey) {
+        settingsBody.camera_profile_patch = {
+          key: camKey,
+          patch: profilePatch,
+        };
+      }
+      await saveSettingsPatch(settingsBody);
+      if (!state.paused && (!state.ws || state.ws.readyState !== WebSocket.OPEN)) {
         connectWs();
       }
       toast(`已切换规格: ${state.selectedWidth}×${state.selectedHeight} @ ${state.selectedFps}fps`);
@@ -1545,6 +1611,12 @@
       if (cam) populateProfileSelectors(cam);
       updateQualityHudText();
       toast(`切换规格失败: ${err.message}`, "err");
+    } finally {
+      state.applyingProfile = false;
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = "应用规格";
+      }
     }
   }
 
@@ -2339,6 +2411,9 @@
     $("chkNotifyPerson").checked = nEvents.includes("ai_person");
     $("chkNotifyPet").checked = nEvents.includes("ai_pet");
     $("chkNotifyMotion").checked = nEvents.includes("motion");
+    if ($("selNotifyChannelMode")) {
+      $("selNotifyChannelMode").value = st.notify_channel_mode === "first_success" ? "first_success" : "all";
+    }
     $("numNotifyCooldown").value = st.notify_cooldown_sec ?? 60;
     $("chkNotifyAttachImage").checked = st.notify_attach_image !== false;
     if ($("chkNotifyDrawBoxes")) $("chkNotifyDrawBoxes").checked = st.notify_draw_boxes !== false;
@@ -2395,6 +2470,9 @@
 
     // 8. Security & Privacy Lock
     renderSecuritySection(st);
+    if ($("chkDebugLogEnabled")) {
+      $("chkDebugLogEnabled").checked = Boolean(st.debug_log_enabled);
+    }
     clearAllSettingsDirty();
   }
 
@@ -3509,7 +3587,12 @@
     const trig = $("btnQualityTrigger");
     trig.addEventListener("click", (e) => {
       e.stopPropagation();
-      pop.hidden = !pop.hidden;
+      const willShow = pop.hidden;
+      if (willShow) {
+        const cam = currentCameraObj();
+        if (cam) populateProfileSelectors(cam);
+      }
+      pop.hidden = !willShow;
     });
     document.addEventListener("click", (e) => {
       if (!pop.hidden && !pop.contains(e.target) && !trig.contains(e.target)) {
@@ -3521,17 +3604,26 @@
     });
 
     $("selFormat").addEventListener("change", () => {
-      state.selectedFormat = $("selFormat").value;
       const cam = currentCameraObj();
-      if (cam) populateResolutionSelector(cam);
+      if (!cam) return;
+      const [curW, curH] = ($("selResolution").value || `${state.selectedWidth}x${state.selectedHeight}`).split("x").map(Number);
+      const curFps = Number($("selFps").value || state.selectedFps);
+      populateResolutionSelector(cam, {
+        format: $("selFormat").value,
+        width: curW,
+        height: curH,
+        fps: curFps,
+      });
     });
     $("selResolution").addEventListener("change", () => {
-      const [w, h] = ($("selResolution").value || "1280x720").split("x").map(Number);
-      state.selectedWidth = w;
-      state.selectedHeight = h;
       const cam = currentCameraObj();
-      const fmtObj = (cam?.formats || []).find((f) => f.ffmpeg_format === state.selectedFormat);
-      if (fmtObj) populateFpsSelector(fmtObj);
+      const fmtVal = $("selFormat").value || state.selectedFormat;
+      const [w, h] = ($("selResolution").value || `${state.selectedWidth}x${state.selectedHeight}`).split("x").map(Number);
+      const curFps = Number($("selFps").value || state.selectedFps);
+      const fmtObj = (cam?.formats || []).find((f) => f.ffmpeg_format === fmtVal) || cam?.formats?.[0];
+      if (fmtObj) {
+        populateFpsSelector(fmtObj, { width: w, height: h, fps: curFps });
+      }
     });
     $("btnApplyProfile").addEventListener("click", applyProfileChange);
 
@@ -4315,6 +4407,7 @@
       return {
         notify_enabled: $("chkNotifyEnabled").checked,
         notify_events: events,
+        notify_channel_mode: $("selNotifyChannelMode")?.value === "first_success" ? "first_success" : "all",
         notify_cooldown_sec: Number($("numNotifyCooldown").value || 60),
         notify_attach_image: $("chkNotifyAttachImage").checked,
         notify_draw_boxes: $("chkNotifyDrawBoxes") ? $("chkNotifyDrawBoxes").checked : true,
@@ -4489,7 +4582,9 @@
         target.id === "inpAgentTokenName" ||
         target.id === "selAgentTokenScope" ||
         target.id === "selFeishuAppChatPicker" ||
-        target.id === "chkAgentEmbedNewSecret"
+        target.id === "chkAgentEmbedNewSecret" ||
+        target.id === "selDebugLogLines" ||
+        target.id === "chkDebugLogEnabled"
       ) return;
       const panel = target.closest(".settings-panel");
       if (!panel) return;
@@ -4649,11 +4744,29 @@
     const copyTextWithFeedback = async (text, label) => {
       if (!text || text === "-") return;
       try {
-        await navigator.clipboard.writeText(text);
-        toast(`已复制${label}`);
-      } catch {
-        toast(`复制失败，请手动选中${label}复制`, "warn");
-      }
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          await navigator.clipboard.writeText(text);
+          toast(`已复制${label}`);
+          return;
+        }
+      } catch (_e) {}
+      try {
+        const ta = document.createElement("textarea");
+        ta.value = text;
+        ta.setAttribute("readonly", "readonly");
+        ta.style.position = "fixed";
+        ta.style.top = "-9999px";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        const ok = document.execCommand && document.execCommand("copy");
+        ta.remove();
+        if (ok) {
+          toast(`已复制${label}`);
+          return;
+        }
+      } catch (_e2) {}
+      toast(`复制失败，请手动选中${label}复制`, "warn");
     };
 
     const startFeishuBindPolling = (sessionId) => {
@@ -5139,6 +5252,117 @@
       renderUpdateUi(state.updateInfo);
     });
     $("btnCheckUpdate")?.addEventListener("click", () => checkAppUpdate(true, false));
+
+    const fetchDebugReport = async (showViewer = true) => {
+      const btn = $("btnLoadDebugLogs");
+      const lines = Number($("selDebugLogLines")?.value || 300);
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = "获取中...";
+      }
+      try {
+        const res = await apiJson(`/api/debug/logs?lines=${lines}`);
+        state.lastDebugReport = res.report || "";
+        state.lastDebugFilename = res.filename || `fnos-usb-camera-debug-${Date.now()}.log`;
+        if ($("debugLogMeta")) {
+          $("debugLogMeta").textContent = `已生成诊断报告（${res.generated_at || "-"} · 诊断事件 ${res.event_count ?? 0} 条 · 日志尾部 ${res.log_line_count ?? 0} 行 · 已自动脱敏）`;
+        }
+        const viewer = $("preDebugLogs");
+        if (viewer) {
+          viewer.textContent = state.lastDebugReport;
+          if (showViewer) viewer.hidden = false;
+        }
+        return res;
+      } catch (err) {
+        toast(`获取调试日志失败: ${err.message}`, "err");
+        return null;
+      } finally {
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = "刷新调试日志";
+        }
+      }
+    };
+
+    $("btnLoadDebugLogs")?.addEventListener("click", async () => {
+      const res = await fetchDebugReport(true);
+      if (res) toast("已获取脱敏调试日志");
+    });
+
+    $("chkDebugLogEnabled")?.addEventListener("change", async (e) => {
+      const enabled = Boolean(e.target.checked);
+      try {
+        await saveSettingsPatch({ debug_log_enabled: enabled });
+        toast(enabled ? "已开启详细调试日志记录" : "已关闭详细调试日志记录");
+      } catch (err) {
+        e.target.checked = !enabled;
+        toast(`切换调试日志开关失败: ${err.message}`, "err");
+      }
+    });
+
+    $("btnClearDebugLogs")?.addEventListener("click", () => {
+      askConfirm("清理调试日志", "确定清空内存诊断事件与服务端 app.log 日志内容吗？此操作不影响录像与配置。", async () => {
+        try {
+          const res = await apiJson("/api/debug/logs", { method: "DELETE" });
+          state.lastDebugReport = "";
+          state.lastDebugFilename = "";
+          const viewer = $("preDebugLogs");
+          if (viewer) {
+            viewer.textContent = "";
+            viewer.hidden = true;
+          }
+          if ($("debugLogMeta")) {
+            const kb = ((res.cleared_bytes || 0) / 1024).toFixed(1);
+            $("debugLogMeta").textContent = `已清理诊断事件 ${res.cleared_events ?? 0} 条、服务端日志 ${kb} KB。`;
+          }
+          toast("已清理调试日志");
+        } catch (err) {
+          toast(`清理调试日志失败: ${err.message}`, "err");
+        }
+      });
+    });
+
+    $("selDebugLogLines")?.addEventListener("change", () => {
+      const viewer = $("preDebugLogs");
+      if (viewer && !viewer.hidden) {
+        fetchDebugReport(true);
+      }
+    });
+
+    $("btnCopyDebugLogs")?.addEventListener("click", async () => {
+      if (!state.lastDebugReport) {
+        const res = await fetchDebugReport(true);
+        if (!res) return;
+      }
+      await copyTextWithFeedback(state.lastDebugReport, "脱敏诊断日志");
+    });
+
+    $("btnDownloadDebugLogs")?.addEventListener("click", async () => {
+      const lines = Number($("selDebugLogLines")?.value || 300);
+      const res = await fetchDebugReport(false);
+      if (res && res.report) {
+        try {
+          const blob = new Blob([res.report], { type: "text/plain;charset=utf-8" });
+          const blobUrl = URL.createObjectURL(blob);
+          const a = document.createElement("a");
+          a.href = blobUrl;
+          a.download = res.filename || "fnos-usb-camera-debug.log";
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+          setTimeout(() => URL.revokeObjectURL(blobUrl), 2000);
+          toast("已开始下载诊断日志文件");
+          return;
+        } catch (_e) {}
+      }
+      await refreshMediaTicket();
+      const a = document.createElement("a");
+      a.href = mediaUrl(`/api/debug/logs?lines=${lines}&download=1`);
+      a.download = state.lastDebugFilename || "fnos-usb-camera-debug.log";
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+    });
   }
 
   // ---- Init & Hotplug Poll ----

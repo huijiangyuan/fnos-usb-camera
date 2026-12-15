@@ -20,6 +20,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+from diag_logger import log_debug_event
 from v4l2_probe import control_ptz
 
 SCOPE_LEVELS = {
@@ -572,10 +573,11 @@ class AgentToolExecutor:
             if name == "control_ptz":
                 dev = self._resolve_device(params.get("device"))
                 action = str(params.get("action") or "").strip()
-                steps = max(1, min(10, int(params.get("steps", 1) or 1)))
-                ptz_res = control_ptz(dev, action, steps=steps)
+                steps = max(1, min(5, int(params.get("steps", params.get("step_scale", 1)) or 1)))
+                ptz_res = control_ptz(dev, action, step_scale=steps)
+                log_debug_event("ptz", f"agent control dev={dev} action={action} scale={steps} ok=True")
                 self.agent_mgr.record_audit(token_meta, protocol, name, True, f"PTZ {dev}: {action}")
-                return True, 200, {"ok": True, "device": dev, **ptz_res}
+                return True, 200, {"ok": True, "device": dev, "ptz": ptz_res, **ptz_res}
 
             return False, 400, {"ok": False, "error": f"未实现工具: {name}"}
         except Exception as exc:
@@ -606,7 +608,7 @@ class AgentToolExecutor:
                 {
                     "protocolVersion": "2024-11-05",
                     "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "fnos-usb-camera", "version": "2.5.0"},
+                    "serverInfo": {"name": "fnos-usb-camera", "version": "2.5.1"},
                 }
             )
         if method == "ping":
@@ -655,7 +657,7 @@ class AgentToolExecutor:
             "openapi": "3.0.3",
             "info": {
                 "title": "fnOS USB Camera Agent API",
-                "version": "2.5.0",
+                "version": "2.5.1",
                 "description": "面向个人 AI 助手与自动化系统的监控查询、抓拍及布防控制 OpenAPI。",
             },
             "servers": servers,

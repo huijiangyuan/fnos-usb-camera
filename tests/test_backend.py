@@ -25,6 +25,7 @@ sys.path.insert(0, str(SERVER_DIR))
 import ai_detector  # noqa: E402
 import agent_manager  # noqa: E402
 import auth_manager  # noqa: E402
+import diag_logger  # noqa: E402
 import feishu_app  # noqa: E402
 import gpu_manager  # noqa: E402
 import main as srv_main  # noqa: E402
@@ -2941,6 +2942,458 @@ class TestAgentAccess(unittest.TestCase):
         self.assertIsInstance(status.get("interfaces"), list)
         self.assertGreaterEqual(len(status["interfaces"]), 2)
         st.close()
+
+    def test_preferred_profile_fallback_and_hardware_validation(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        st = storage.StorageManager(etc_dir=tmp.name, data_var=tmp.name, share_paths="", accessible_paths="")
+        fake_scan_4k = {
+            "cameras": [
+                {
+                    "id": "usb-4k-cam-0",
+                    "device": "/dev/video0",
+                    "name": "4K UVC Camera",
+                    "raw_name": "4K UVC Camera",
+                    "formats": [
+                        {
+                            "fourcc": "MJPG",
+                            "ffmpeg_format": "mjpeg",
+                            "resolutions": [
+                                {"width": 3840, "height": 2160, "fps": [30]},
+                                {"width": 1280, "height": 720, "fps": [30]},
+                            ],
+                        }
+                    ],
+                    "recommended": {"format": "mjpeg", "width": 1280, "height": 720, "fps": 30},
+                }
+            ],
+            "count": 1,
+            "errors": [],
+            "fingerprint": "fp-4k",
+            "raw_nodes": ["/dev/video0"],
+        }
+        st.update_settings(
+            {
+                "preferred_device": "/dev/video0",
+                "preferred_format": "mjpeg",
+                "preferred_width": 3840,
+                "preferred_height": 2160,
+                "preferred_fps": 30,
+                "camera_profile_patch": {
+                    "key": "usb-4k-cam-0",
+                    "patch": {
+                        "preferred_format": "mjpeg",
+                        "preferred_width": 3840,
+                        "preferred_height": 2160,
+                        "preferred_fps": 30,
+                    },
+                },
+            }
+        )
+        with mock.patch("stream_manager.scan_cameras", return_value=fake_scan_4k), mock.patch.object(
+            stream_manager.FeishuBotRunner, "sync"
+        ):
+            mgr = stream_manager.StreamManager(storage=st, ffmpeg_bin="/usr/bin/ffmpeg")
+            self.addCleanup(mgr.shutdown)
+            sess = mgr.get_or_create_session("/dev/video0")
+            self.assertEqual((sess.fmt, sess.width, sess.height, sess.fps), ("mjpeg", 3840, 2160, 30))
+
+            # Cold capture_snapshot without explicit width/height also honors preferred 4K profile
+            with mock.patch("stream_manager.subprocess.run") as m_run:
+                m_run.return_value = mock.Mock(returncode=0, stdout=b"\xff\xd8\xff\xd9", stderr=b"")
+                mgr.capture_snapshot("/dev/video0", save_to_nas=False)
+                called_cmd = m_run.call_args[0][0]
+                size_idx = called_cmd.index("-video_size")
+                self.assertEqual(called_cmd[size_idx + 1], "3840x2160")
+
+        # When hardware is replaced with a 720p-only camera on the same /dev/video0, fallback safely to 1280x720
+        fake_scan_720p = {
+            "cameras": [
+                {
+                    "id": "usb-720p-cam-0",
+                    "device": "/dev/video0",
+                    "name": "720p Camera",
+                    "raw_name": "720p Camera",
+                    "formats": [
+                        {
+                            "fourcc": "MJPG",
+                            "ffmpeg_format": "mjpeg",
+                            "resolutions": [{"width": 1280, "height": 720, "fps": [25]}],
+                        }
+                    ],
+                    "recommended": {"format": "mjpeg", "width": 1280, "height": 720, "fps": 25},
+                }
+            ],
+            "count": 1,
+            "errors": [],
+            "fingerprint": "fp-720p",
+            "raw_nodes": ["/dev/video0"],
+        }
+        with mock.patch("stream_manager.scan_cameras", return_value=fake_scan_720p), mock.patch.object(
+            stream_manager.FeishuBotRunner, "sync"
+        ):
+            mgr2 = stream_manager.StreamManager(storage=st, ffmpeg_bin="/usr/bin/ffmpeg")
+            self.addCleanup(mgr2.shutdown)
+            sess2 = mgr2.get_or_create_session("/dev/video0")
+            self.assertEqual((sess2.fmt, sess2.width, sess2.height, sess2.fps), ("mjpeg", 1280, 720, 25))
+
+    def test_switch_profile_validates_dimensions_and_restarts_pipeline(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        st = storage.StorageManager(etc_dir=tmp.name, data_var=tmp.name, share_paths="", accessible_paths="")
+        ai_mgr = mock.MagicMock()
+        ai_mgr.is_ready.return_value = False
+        sess = stream_manager.CameraSession(
+            device="/dev/video0",
+            camera_name="MockCam",
+            ffmpeg_bin="/usr/bin/ffmpeg",
+            storage=st,
+            encoder_resolver=lambda: {"encoder": "libx264", "device": ""},
+            ai_manager=ai_mgr,
+            fmt="mjpeg",
+            width=1280,
+            height=720,
+            fps=30,
+        )
+        self.addCleanup(st.close)
+        with self.assertRaises(ValueError):
+            sess.switch_profile("mjpeg", 0, 720, 30)
+
+        fake_proc = mock.MagicMock()
+        fake_proc.poll.return_value = None
+        fake_proc.stdout.read1.return_value = b""
+        fake_proc.stderr.readline.return_value = b""
+        with mock.patch("stream_manager.os.path.exists", return_value=True), mock.patch(
+            "stream_manager.subprocess.Popen", return_value=fake_proc
+        ) as m_popen:
+            ch = sess.add_viewer("v-test")
+            self.addCleanup(lambda: sess.remove_viewer(ch.viewer_id))
+            state = sess.switch_profile("mjpeg", 3840, 2160, 30)
+            self.assertEqual((state["width"], state["height"], state["fps"]), (3840, 2160, 30))
+            last_cmd = m_popen.call_args[0][0]
+            size_idx = last_cmd.index("-video_size")
+            self.assertEqual(last_cmd[size_idx + 1], "3840x2160")
+
+    def test_merge_motion_and_ai_within_one_second_both_orders(self):
+        n = notifier.AlertNotifier()
+        self.addCleanup(lambda: n.shutdown(wait=True))
+        st = {
+            "notify_enabled": True,
+            "motion_enabled": True,
+            "ai_enabled": True,
+            "notify_events": ["ai_person", "ai_pet", "motion"],
+            "notify_cooldown_sec": 60,
+            "notify_attach_image": False,
+            "notify_attach_video": False,
+            "notify_wecom_enabled": True,
+            "notify_wecom_webhook": "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=TEST_MERGE_KEY",
+        }
+        sent_calls: list[tuple[str, list[str]]] = []
+
+        def fake_wecom(url, title, lines, jpeg_bytes=None, timeout=10.0):
+            sent_calls.append((title, lines))
+            return {"channel": "wecom", "ok": True, "image_sent": False, "message": "ok"}
+
+        with mock.patch.object(notifier, "send_wecom", side_effect=fake_wecom):
+            # 1. Motion first (t=100.0), AI person 0.15s later (t=100.15) -> merged into ONE push immediately
+            self.assertTrue(n.dispatch_event(st, "/dev/video0", "正门", "motion", "画面变化占比 4.2%", now=100.0, merge_window_sec=1.0))
+            self.assertEqual(len(sent_calls), 0)
+            self.assertTrue(
+                n.dispatch_event(st, "/dev/video0", "正门", "ai_person", "识别目标: 人形（最高置信度 92%）", now=100.15, merge_window_sec=1.0)
+            )
+            n._executor.shutdown(wait=True)
+            n._executor = notifier.concurrent.futures.ThreadPoolExecutor(max_workers=1)
+            self.assertEqual(len(sent_calls), 1)
+            self.assertIn("AI 检测到人形（含移动侦测）", sent_calls[0][0])
+            joined_1 = "\n".join(sent_calls[0][1])
+            self.assertIn("AI 检测到人形 + 触发移动侦测", joined_1)
+            self.assertIn("人形（最高置信度 92%）", joined_1)
+            self.assertIn("画面变化占比 4.2%", joined_1)
+
+            # 2. AI pet first (t=200.0), motion 0.25s later (t=200.25) -> merged into ONE push
+            sent_calls.clear()
+            self.assertTrue(n.dispatch_event(st, "/dev/video0", "正门", "ai_pet", "识别目标: 宠物", now=200.0, merge_window_sec=1.0))
+            self.assertEqual(len(sent_calls), 0)
+            self.assertTrue(n.dispatch_event(st, "/dev/video0", "正门", "motion", "画面变化占比 2.8%", now=200.25, merge_window_sec=1.0))
+            n._executor.shutdown(wait=True)
+            n._executor = notifier.concurrent.futures.ThreadPoolExecutor(max_workers=1)
+            self.assertEqual(len(sent_calls), 1)
+            self.assertIn("AI 检测到宠物（含移动侦测）", sent_calls[0][0])
+
+            # 3. Motion alone without AI follow-up flushes after merge window expires
+            sent_calls.clear()
+            self.assertTrue(n.dispatch_event(st, "/dev/video0", "正门", "motion", "仅窗帘摆动 1.5%", now=300.0, merge_window_sec=0.06))
+            time.sleep(0.15)
+            n._executor.shutdown(wait=True)
+            n._executor = notifier.concurrent.futures.ThreadPoolExecutor(max_workers=1)
+            self.assertEqual(len(sent_calls), 1)
+            self.assertEqual(sent_calls[0][0], "监控告警 · 触发移动侦测")
+
+    def test_multi_channel_first_success_stops_and_falls_back_on_error(self):
+        n = notifier.AlertNotifier()
+        self.addCleanup(lambda: n.shutdown(wait=True))
+        base_st = {
+            "notify_enabled": True,
+            "motion_enabled": True,
+            "ai_enabled": False,
+            "notify_events": ["motion"],
+            "notify_channel_mode": "first_success",
+            "notify_cooldown_sec": 60,
+            "notify_attach_image": False,
+            "notify_attach_video": False,
+            "notify_wecom_enabled": True,
+            "notify_wecom_webhook": "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=TEST_WECOM",
+            "notify_feishu_enabled": True,
+            "notify_feishu_webhook": "https://open.feishu.cn/open-apis/bot/v2/hook/TEST_FEISHU",
+        }
+        called: list[str] = []
+
+        def wecom_ok(*_a, **_kw):
+            called.append("wecom")
+            return {"channel": "wecom", "ok": True, "image_sent": False, "message": "ok"}
+
+        def wecom_fail(*_a, **_kw):
+            called.append("wecom")
+            return {"channel": "wecom", "ok": False, "image_sent": False, "message": "network error"}
+
+        def feishu_ok(*_a, **_kw):
+            called.append("feishu")
+            return {"channel": "feishu", "ok": True, "image_sent": False, "message": "ok"}
+
+        # 1. first_success: WeCom succeeds -> Feishu webhook skipped
+        with mock.patch.object(notifier, "send_wecom", side_effect=wecom_ok), mock.patch.object(
+            notifier, "send_feishu", side_effect=feishu_ok
+        ):
+            self.assertTrue(n.dispatch_event(base_st, "/dev/video0", "客厅", "motion", "变化 3%", now=100.0))
+            n._executor.shutdown(wait=True)
+            n._executor = notifier.concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        self.assertEqual(called, ["wecom"])
+
+        # 2. first_success: WeCom fails -> automatically falls back to Feishu webhook
+        called.clear()
+        with mock.patch.object(notifier, "send_wecom", side_effect=wecom_fail), mock.patch.object(
+            notifier, "send_feishu", side_effect=feishu_ok
+        ):
+            self.assertTrue(n.dispatch_event(base_st, "/dev/video0", "客厅", "motion", "变化 3%", now=200.0))
+            n._executor.shutdown(wait=True)
+            n._executor = notifier.concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        self.assertEqual(called, ["wecom", "feishu"])
+
+        # 3. all mode: both channels receive the alert
+        called.clear()
+        all_st = {**base_st, "notify_channel_mode": "all"}
+        with mock.patch.object(notifier, "send_wecom", side_effect=wecom_ok), mock.patch.object(
+            notifier, "send_feishu", side_effect=feishu_ok
+        ):
+            self.assertTrue(n.dispatch_event(all_st, "/dev/video0", "客厅", "motion", "变化 3%", now=300.0))
+            n._executor.shutdown(wait=True)
+            n._executor = notifier.concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        self.assertEqual(called, ["wecom", "feishu"])
+
+    def test_debug_logs_endpoint_auth_download_and_strict_redaction(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        p = Path(tmp.name)
+        diag_logger.clear_debug_events_for_test()
+
+        st = storage.StorageManager(etc_dir=str(p), data_var=str(p), share_paths="", accessible_paths="")
+        st.update_settings(
+            {
+                "auth_enabled": True,
+                "auth_password_hash": auth_manager.hash_password("654321"),
+                "auth_session_minutes": 60,
+                "auth_version": 2,
+                "notify_channel_mode": "first_success",
+                "notify_wecom_enabled": True,
+                "notify_wecom_webhook": "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=LEAK_WECOM_KEY_999",
+                "notify_feishu_enabled": True,
+                "notify_feishu_webhook": "https://open.feishu.cn/open-apis/bot/v2/hook/LEAK_FEISHU_HOOK_888",
+                "notify_feishu_secret": "LEAK_FEISHU_SIGN_777",
+                "notify_feishu_app_id": "cli_leakappid123456",
+                "notify_feishu_app_secret": "LEAK_APP_SECRET_666",
+                "notify_feishu_app_chat_id": "oc_leakchatid987654",
+                "notify_feishu_bot_allowed_ids": "ou_leakuserid555555",
+                "rtsp_password": "LEAK_RTSP_PASS_444",
+            },
+            allow_auth_keys=True,
+        )
+        (p / "app.log").write_text(
+            "\n".join(
+                [
+                    "2026-12-15 16:00:00 - Starting service",
+                    "webhook https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=LEAK_WECOM_KEY_999 failed",
+                    "Authorization: Bearer fnuc_leakagenttoken333",
+                    "agent token usbc_leakagenttoken999 failed",
+                    "rtsp://admin:LEAK_RTSP_PASS_444@192.168.31.200:8554/usbcam0",
+                ]
+            ),
+            encoding="utf-8",
+        )
+        # Debug logging disabled by default -> regular events ignored until enabled
+        diag_logger.set_debug_logging_enabled(False)
+        self.assertEqual(diag_logger.log_debug_event("test", "ignored_when_off", echo_stdout=False), "")
+        diag_logger.set_debug_logging_enabled(True)
+        self.addCleanup(lambda: diag_logger.set_debug_logging_enabled(False))
+        self.assertTrue(diag_logger.log_debug_event("test", "token=LEAK_QUERY_TOK_222 cli_leakappid123456", echo_stdout=False))
+
+        ten_resolutions = [
+            {"width": 3840, "height": 2160, "fps": [30]},
+            {"width": 2560, "height": 1440, "fps": [30]},
+            {"width": 1920, "height": 1080, "fps": [60, 30]},
+            {"width": 1600, "height": 1200, "fps": [30]},
+            {"width": 1280, "height": 960, "fps": [30]},
+            {"width": 1280, "height": 720, "fps": [60, 30]},
+            {"width": 1024, "height": 768, "fps": [30]},
+            {"width": 800, "height": 600, "fps": [30]},
+            {"width": 640, "height": 480, "fps": [30, 15]},
+            {"width": 320, "height": 240, "fps": [15]},
+        ]
+        fake_ptz = {
+            "supported": True,
+            "can_reset": True,
+            "pan_reset_cid": None,
+            "tilt_reset_cid": None,
+            "pan": {"cid": 10094856, "mode": "absolute", "min": -36000, "max": 36000, "step": 3600, "default": 0, "value": 7200},
+            "tilt": {"cid": 10094857, "mode": "absolute", "min": -36000, "max": 36000, "step": 3600, "default": 0, "value": -3600},
+            "zoom": {"cid": 10094861, "mode": "absolute", "min": 100, "max": 500, "step": 10, "default": 100, "value": 200},
+        }
+        fake_cams = {
+            "cameras": [
+                {
+                    "id": "usb-0",
+                    "device": "/dev/video0",
+                    "name": "客厅摄像头",
+                    "raw_name": "PTZ 4K UVC Camera",
+                    "driver": "uvcvideo",
+                    "bus_info": "usb-0000:00:14.0-4",
+                    "is_usb": True,
+                    "formats": [
+                        {
+                            "fourcc": "MJPG",
+                            "ffmpeg_format": "mjpeg",
+                            "description": "Motion-JPEG",
+                            "resolutions": ten_resolutions,
+                        }
+                    ],
+                    "recommended": {"format": "mjpeg", "width": 1280, "height": 720, "fps": 30},
+                    "ptz": fake_ptz,
+                }
+            ],
+            "count": 1,
+            "errors": [],
+            "fingerprint": "v0",
+            "raw_nodes": ["/dev/video0", "/dev/video1"],
+        }
+        fake_node_diags = [
+            {"device": "/dev/video0", "readable": True, "writable": True, "usb_vid_pid": "0bda:5830", "usb_speed_mbps": "480", "is_video_capture": True, "device_caps_hex": "0x04200001"},
+            {"device": "/dev/video1", "readable": True, "writable": True, "usb_vid_pid": "0bda:5830", "usb_speed_mbps": "480", "is_video_capture": False, "device_caps_hex": "0x04a00000"},
+        ]
+        fake_alsa = [{"id": "hw:1,0", "card": 1, "device": 0, "label": "UVC Camera · USB Audio (hw:1,0)", "accessible": True}]
+        with mock.patch.object(stream_manager, "scan_cameras", return_value=fake_cams), mock.patch.object(
+            stream_manager.FeishuBotRunner, "sync"
+        ):
+            streams = stream_manager.StreamManager(storage=st, ffmpeg_bin="/usr/bin/ffmpeg")
+        ctx = srv_main.AppContext(www_dir=p, gateway_prefix="/app/usb-camera", storage=st, streams=streams)
+        gw_srv = srv_main.ThreadingHTTPServer(("127.0.0.1", 0), srv_main.CameraHTTPHandler, ctx)
+        gw_port = gw_srv.server_address[1]
+        threading.Thread(target=gw_srv.serve_forever, daemon=True).start()
+        self.addCleanup(gw_srv.shutdown)
+        self.addCleanup(gw_srv.server_close)
+        self.addCleanup(streams.shutdown)
+
+        # 1. Locked without auth -> 401
+        conn = http.client.HTTPConnection("127.0.0.1", gw_port, timeout=5)
+        conn.request("GET", "/app/usb-camera/api/debug/logs?lines=100")
+        resp_401 = conn.getresponse()
+        resp_401.read()
+        conn.close()
+        self.assertEqual(resp_401.status, 401)
+
+        # 2. Authorized JSON response -> 200, full hardware/PTZ/ALSA capabilities & strictly redacted
+        auth_tok, _ = ctx.auth.issue_token(2, session_minutes=60)
+        with (
+            mock.patch("v4l2_probe.probe_v4l2_node_diagnostics", return_value=fake_node_diags),
+            mock.patch("v4l2_probe.discover_alsa_capture_devices", return_value=fake_alsa),
+            mock.patch("v4l2_probe.get_ptz_status", return_value=fake_ptz),
+        ):
+            conn = http.client.HTTPConnection("127.0.0.1", gw_port, timeout=5)
+            conn.request("GET", "/app/usb-camera/api/debug/logs?lines=100", headers={"X-Auth-Token": auth_tok})
+            resp_200 = conn.getresponse()
+            data = json.loads(resp_200.read().decode("utf-8"))
+            conn.close()
+        self.assertEqual(resp_200.status, 200)
+        self.assertTrue(data["ok"])
+        report = data["report"]
+        self.assertIn("fnOS USB Camera 诊断报告", report)
+        self.assertIn("first_success", report)
+        # Verify full 10th resolution (no [:8] truncation), FourCC, PTZ axes, USB speed, and ALSA mic
+        self.assertIn("[MJPG -> mjpeg | Motion-JPEG] (共 10 档)", report)
+        self.assertIn("320x240@[15]", report)
+        self.assertIn("-36000", report)
+        self.assertIn('"value": 7200', report)
+        self.assertIn('"usb_speed_mbps": "480"', report)
+        self.assertIn("hw:1,0", report)
+
+        with mock.patch("agent_manager.control_ptz", return_value=fake_ptz) as m_ptz:
+            ok_ptz, st_ptz, res_ptz = ctx.agent_executor.call_tool(
+                "control_ptz",
+                {"device": "/dev/video0", "action": "right", "steps": 2},
+                {"id": "t1", "name": "HA", "scope": "arming"},
+                protocol="rest",
+            )
+            self.assertTrue(ok_ptz)
+            self.assertEqual(st_ptz, 200)
+            m_ptz.assert_called_once_with("/dev/video0", "right", step_scale=2)
+            self.assertTrue(res_ptz["supported"])
+        for forbidden in (
+            "LEAK_WECOM_KEY_999",
+            "LEAK_FEISHU_HOOK_888",
+            "LEAK_FEISHU_SIGN_777",
+            "leakappid123456",
+            "LEAK_APP_SECRET_666",
+            "leakchatid987654",
+            "leakuserid555555",
+            "LEAK_RTSP_PASS_444",
+            "fnuc_leakagenttoken333",
+            "usbc_leakagenttoken999",
+            "LEAK_QUERY_TOK_222",
+            st.get_settings()["auth_password_hash"],
+        ):
+            self.assertNotIn(forbidden, report)
+
+        # 3. Media ticket download=1 attachment response -> 200 text/plain
+        ticket, _ = ctx.auth.issue_media_ticket(2, ttl_sec=30)
+        conn = http.client.HTTPConnection("127.0.0.1", gw_port, timeout=5)
+        conn.request("GET", f"/app/usb-camera/api/debug/logs?lines=100&download=1&ticket={ticket}")
+        resp_dl = conn.getresponse()
+        dl_text = resp_dl.read().decode("utf-8")
+        cd_hdr = resp_dl.getheader("Content-Disposition") or ""
+        conn.close()
+        self.assertEqual(resp_dl.status, 200)
+        self.assertIn("attachment; filename=", cd_hdr)
+        self.assertNotIn("LEAK_WECOM_KEY_999", dl_text)
+
+        # 4. Toggle debug_log_enabled via settings & DELETE /api/debug/logs clears ring and truncates app.log in place
+        streams.apply_settings({"debug_log_enabled": True})
+        self.assertTrue(diag_logger.is_debug_logging_enabled())
+        diag_logger.log_debug_event("test", "before_clear_marker", echo_stdout=False)
+        self.assertGreaterEqual(len(diag_logger.get_recent_debug_events()), 1)
+
+        conn = http.client.HTTPConnection("127.0.0.1", gw_port, timeout=5)
+        conn.request("DELETE", "/app/usb-camera/api/debug/logs", headers={"X-Auth-Token": auth_tok})
+        resp_clr = conn.getresponse()
+        clr_body = json.loads(resp_clr.read().decode("utf-8"))
+        conn.close()
+        self.assertEqual(resp_clr.status, 200)
+        self.assertTrue(clr_body["ok"])
+        self.assertGreaterEqual(clr_body["cleared_events"], 1)
+        self.assertGreater(clr_body["cleared_bytes"], 0)
+        self.assertEqual(diag_logger.get_recent_debug_events(), [])
+        self.assertTrue((p / "app.log").exists())
+        self.assertEqual((p / "app.log").stat().st_size, 0)
+
+        streams.apply_settings({"debug_log_enabled": False})
+        self.assertFalse(diag_logger.is_debug_logging_enabled())
 
 
 if __name__ == "__main__":

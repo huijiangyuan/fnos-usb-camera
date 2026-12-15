@@ -30,6 +30,7 @@ if str(SERVER_DIR) not in sys.path:
 
 from agent_manager import AgentManager, AgentToolExecutor, is_valid_ipv4_bind
 from auth_manager import AuthManager, hash_password, is_valid_pin, verify_password
+from diag_logger import build_diagnostic_report, clear_debug_logs, log_debug_event
 from feishu_app import FeishuAppClient
 from storage import (
     StorageManager,
@@ -44,7 +45,7 @@ from update_checker import UpdateChecker
 from v4l2_probe import control_ptz, get_ptz_status
 
 WS_MAGIC_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
-APP_VERSION = "2.5.0"
+APP_VERSION = "2.5.1"
 
 MIME_OVERRIDES = {
     ".html": "text/html; charset=utf-8",
@@ -198,6 +199,7 @@ class CameraHTTPHandler(BaseHTTPRequestHandler):
         "/api/records/stream",
         "/api/records/thumb",
         "/api/snapshot/download",
+        "/api/debug/logs",
     }
 
     @staticmethod
@@ -738,6 +740,27 @@ class CameraHTTPHandler(BaseHTTPRequestHandler):
             self._send_json({"ok": True, **data})
             return
 
+        if path == "/api/debug/logs":
+            try:
+                lines = max(20, min(800, int(qs.get("lines", ["250"])[0] or 250)))
+            except ValueError:
+                lines = 250
+            download = qs.get("download", ["0"])[0] in ("1", "true", "yes")
+            diag = build_diagnostic_report(self.ctx, tail_lines=lines, app_version=APP_VERSION)
+            if download:
+                raw_bytes = diag["report"].encode("utf-8")
+                safe_dl = self._safe_download_filename(diag["filename"])
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw_bytes)))
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Disposition", f'attachment; filename="{safe_dl}"')
+                self.end_headers()
+                self.wfile.write(raw_bytes)
+                return
+            self._send_json(diag)
+            return
+
         self._serve_static(path)
 
     def do_POST(self) -> None:
@@ -853,10 +876,17 @@ class CameraHTTPHandler(BaseHTTPRequestHandler):
 
         if path == "/api/camera/switch-profile":
             device = str(body.get("device") or "")
-            fmt = str(body.get("format") or "mjpeg")
-            width = int(body.get("width") or 1280)
-            height = int(body.get("height") or 720)
-            fps = int(body.get("fps") or 30)
+            try:
+                fmt = str(body.get("format") or "mjpeg")
+                width = int(body.get("width") or 1280)
+                height = int(body.get("height") or 720)
+                fps = int(body.get("fps") or 30)
+            except (TypeError, ValueError):
+                self._send_error_json(400, "分辨率或帧率参数格式错误")
+                return
+            if width <= 0 or height <= 0 or fps <= 0:
+                self._send_error_json(400, "分辨率与帧率必须为正整数")
+                return
             sess = self.ctx.streams.get_session(device)
             if sess is None:
                 try:
@@ -866,6 +896,9 @@ class CameraHTTPHandler(BaseHTTPRequestHandler):
                     return
             try:
                 state = sess.switch_profile(fmt, width, height, fps)
+            except ValueError as exc:
+                self._send_error_json(400, str(exc))
+                return
             except RuntimeError as exc:
                 self._send_error_json(409, str(exc))
                 return
@@ -1082,8 +1115,14 @@ class CameraHTTPHandler(BaseHTTPRequestHandler):
                     tilt=int(tilt) if tilt is not None else None,
                     zoom=int(zoom) if zoom is not None else None,
                 )
+                log_debug_event(
+                    "ptz",
+                    f"web control dev={device} action={action} scale={step_scale} ok=True "
+                    f"pan={(ptz.get('pan') or {}).get('value')} tilt={(ptz.get('tilt') or {}).get('value')} zoom={(ptz.get('zoom') or {}).get('value')}",
+                )
                 self._send_json({"ok": True, "device": device, "ptz": ptz})
             except Exception as exc:
+                log_debug_event("ptz", f"web control dev={device} action={action} scale={step_scale} ok=False err={exc}")
                 self._send_error_json(400, str(exc))
             return
 
@@ -1333,6 +1372,12 @@ class CameraHTTPHandler(BaseHTTPRequestHandler):
                     "notify": self.ctx.streams.notifier.get_status(st),
                 }
             )
+            return
+
+        if path == "/api/debug/logs":
+            log_file = Path(self.ctx.storage.data_var) / "app.log"
+            res = clear_debug_logs(log_file)
+            self._send_json(res)
             return
 
         self._send_error_json(404, f"Unknown endpoint: {path}")
@@ -1666,6 +1711,7 @@ def main() -> None:
     ctx.agent_server = agent_srv
     streams._on_settings_updated = agent_srv.sync
     agent_srv.sync(storage.get_settings())
+    log_debug_event("boot", f"usb-camera v{APP_VERSION} started (ffmpeg={ffmpeg_bin})", echo_stdout=False)
 
     if args.socket:
         server: Any = ThreadingUnixHTTPServer(args.socket, CameraHTTPHandler, ctx)

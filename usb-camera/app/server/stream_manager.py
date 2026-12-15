@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from ai_detector import AiManager
+from diag_logger import log_debug_event, set_debug_logging_enabled
 from feishu_app import FeishuBotRunner
 from gpu_manager import GpuManager
 from notifier import AlertNotifier
@@ -383,15 +384,19 @@ class CameraSession:
         with self._lock:
             if self._recorder is not None:
                 raise RuntimeError("当前正在录像，请先停止录像后再切换分辨率或帧率")
+            clean_fmt = str(fmt or "mjpeg").strip() or "mjpeg"
             width_i = int(width)
             height_i = int(height)
             fps_i = int(fps)
-            if self._running and fmt == self.fmt and width_i == self.width and height_i == self.height and fps_i == self.fps:
+            if width_i <= 0 or height_i <= 0 or fps_i <= 0:
+                raise ValueError("分辨率与帧率必须为正整数")
+            if self._running and clean_fmt == self.fmt and width_i == self.width and height_i == self.height and fps_i == self.fps:
                 return self.status_dict()
-            self.fmt = fmt
+            self.fmt = clean_fmt
             self.width = width_i
             self.height = height_i
             self.fps = fps_i
+            log_debug_event("stream", f"switch_profile device={self.device} -> {self.fmt} {self.width}x{self.height}@{self.fps}fps")
             if self._running:
                 self._restart_pipeline_locked()
             elif self.should_run():
@@ -638,10 +643,15 @@ class CameraSession:
         except OSError as exc:
             self._running = False
             self.last_error = f"启动 ffmpeg 失败: {exc}"
+            log_debug_event("stream", f"ffmpeg start failed device={self.device}: {exc}")
             self._broadcast_event_locked({"type": "error", "message": self.last_error})
             return
 
         self._proc = proc
+        log_debug_event(
+            "stream",
+            f"pipeline started device={self.device} pid={getattr(proc, 'pid', None)} {self.fmt} {self.width}x{self.height}@{self.fps}fps",
+        )
         self._reader_thread = threading.Thread(target=self._read_mjpeg_loop, args=(proc, gen), daemon=True)
         self._reader_thread.start()
         self._stderr_thread = threading.Thread(target=self._read_stderr_loop, args=(proc, gen), daemon=True)
@@ -774,6 +784,7 @@ class CameraSession:
                         self._stop_recorder_async_locked()
                     if not self.last_error:
                         self.last_error = f"摄像头采集已中断 (exit={rc})"
+                    log_debug_event("stream", f"pipeline interrupted device={self.device} exit={rc} err={self.last_error}")
                     if self.should_run():
                         self._unexpected_disconnect = True
                         self._reconnect_attempts += 1
@@ -1040,6 +1051,7 @@ class CameraSession:
                 boxes=ai_boxes,
                 ffmpeg_bin=self.ffmpeg_bin,
                 video_collector=self.collect_alert_clip_frames,
+                counterpart_active=bool(self.motion_enabled and self.is_motion_schedule_active()),
             )
 
     def _handle_motion_frame(self, gray: bytes, gen: int, source_frame: bytes = b"") -> None:
@@ -1116,6 +1128,8 @@ class CameraSession:
             self._check_motion_clip_timers_locked(now)
             self._broadcast_event_locked({"type": "motion", "data": res})
 
+        if frame_for_ai:
+            self._maybe_dispatch_ai(frame_for_ai, gen, now, min_interval=0.2)
         if motion_notify is not None and self.notifier is not None:
             snap, cam_name, ratio, m_boxes = motion_notify
             self.notifier.dispatch_event(
@@ -1128,9 +1142,8 @@ class CameraSession:
                 boxes=m_boxes,
                 ffmpeg_bin=self.ffmpeg_bin,
                 video_collector=self.collect_alert_clip_frames,
+                counterpart_active=bool(frame_for_ai),
             )
-        if frame_for_ai:
-            self._maybe_dispatch_ai(frame_for_ai, gen, now, min_interval=0.85)
 
     def _check_motion_clip_timers_locked(self, now: float) -> None:
         rec = self._recorder
@@ -1238,6 +1251,7 @@ class StreamManager:
         self.gpu_manager = GpuManager(ffmpeg_bin=self.ffmpeg_bin)
         self.ai_manager = AiManager(data_var=self.storage.data_var)
         init_settings = self.storage.get_settings()
+        set_debug_logging_enabled(bool(init_settings.get("debug_log_enabled", False)))
         self.notifier = AlertNotifier(
             data_var=self.storage.data_var,
             retention_days=int(init_settings.get("notify_history_retention_days", 7) or 7),
@@ -1331,12 +1345,25 @@ class StreamManager:
                     prev_scan = self._cached_scan
                 if still_needed:
                     scanned = scan_cameras(self.ffmpeg_bin, cached_scan=prev_scan)
+                    fp_changed = False
                     with self._lock:
                         prev_fp = self._cached_scan.get("fingerprint", "")
+                        new_fp = scanned.get("fingerprint", "")
                         self._cached_scan = scanned
                         self._last_scan_ts = time.time()
-                        if prev_fp and scanned.get("fingerprint") != prev_fp:
+                        fp_changed = new_fp != prev_fp
+                        if prev_fp and fp_changed:
                             rtsp_sync_cams = list(scanned.get("cameras") or [])
+                    if fp_changed:
+                        cam_briefs = []
+                        for c_item in scanned.get("cameras") or []:
+                            fmts = [f.get("ffmpeg_format") for f in (c_item.get("formats") or [])]
+                            ptz_sup = bool((c_item.get("ptz") or {}).get("supported"))
+                            cam_briefs.append(f"{c_item.get('device')}({c_item.get('driver')},fmts={fmts},ptz={ptz_sup})")
+                        log_debug_event(
+                            "probe",
+                            f"cameras={len(cam_briefs)} [{', '.join(cam_briefs)}] errors={scanned.get('errors') or []}",
+                        )
 
         if rtsp_sync_cams is not None:
             self.rtsp_manager.sync(settings, rtsp_sync_cams, force_restart=True)
@@ -1360,6 +1387,56 @@ class StreamManager:
             out["cameras"] = resolved_cams
             return out
 
+    def _resolve_preferred_profile(self, cam: dict[str, Any]) -> dict[str, Any]:
+        rec = dict(cam.get("recommended") or {"format": "mjpeg", "width": 1280, "height": 720, "fps": 30})
+        settings = self.storage.get_settings()
+        cid = str(cam.get("id") or "").strip()
+        dev = str(cam.get("device") or "").strip()
+        raw_profiles = settings.get("camera_profiles")
+        profiles = raw_profiles if isinstance(raw_profiles, dict) else {}
+        cam_prof = (profiles.get(cid) if cid else None) or (profiles.get(dev) if dev else None)
+
+        cand_fmt = ""
+        cand_w = 0
+        cand_h = 0
+        cand_fps = 0
+        if isinstance(cam_prof, dict) and cam_prof.get("preferred_width") and cam_prof.get("preferred_height"):
+            cand_fmt = str(cam_prof.get("preferred_format") or rec.get("format") or "mjpeg").strip()
+            cand_w = int(cam_prof.get("preferred_width") or 0)
+            cand_h = int(cam_prof.get("preferred_height") or 0)
+            cand_fps = int(cam_prof.get("preferred_fps") or rec.get("fps") or 30)
+        elif str(settings.get("preferred_device") or "") == dev and settings.get("preferred_format"):
+            cand_fmt = str(settings.get("preferred_format") or rec.get("format") or "mjpeg").strip()
+            cand_w = int(settings.get("preferred_width") or rec.get("width") or 1280)
+            cand_h = int(settings.get("preferred_height") or rec.get("height") or 720)
+            cand_fps = int(settings.get("preferred_fps") or rec.get("fps") or 30)
+
+        if not (cand_fmt and cand_w > 0 and cand_h > 0):
+            return rec
+
+        formats = cam.get("formats") or []
+        if formats:
+            fmt_obj = next((f for f in formats if f.get("ffmpeg_format") == cand_fmt), None)
+            if fmt_obj is None:
+                return rec
+            res_list = fmt_obj.get("resolutions") or []
+            if res_list:
+                res_obj = next(
+                    (r for r in res_list if int(r.get("width", 0)) == cand_w and int(r.get("height", 0)) == cand_h),
+                    None,
+                )
+                if res_obj is None:
+                    return rec
+                fps_list = [int(x) for x in (res_obj.get("fps") or []) if int(x) > 0]
+                if fps_list and cand_fps not in fps_list:
+                    cand_fps = fps_list[0]
+        return {
+            "format": cand_fmt,
+            "width": cand_w,
+            "height": cand_h,
+            "fps": cand_fps if cand_fps > 0 else int(rec.get("fps") or 30),
+        }
+
     def get_or_create_session(
         self,
         device: str,
@@ -1379,7 +1456,7 @@ class StreamManager:
                 cam = next((c for c in scan["cameras"] if c["device"] == device), None)
             if cam is None:
                 raise ValueError(f"未找到可用摄像头设备: {device}")
-            rec = cam["recommended"]
+            pref = self._resolve_preferred_profile(cam)
             sess = CameraSession(
                 device=device,
                 camera_name=cam["name"],
@@ -1389,10 +1466,10 @@ class StreamManager:
                 ai_manager=self.ai_manager,
                 notifier=self.notifier,
                 on_recording_saved=self._on_recording_saved,
-                fmt=fmt or rec["format"],
-                width=int(width or rec["width"]),
-                height=int(height or rec["height"]),
-                fps=int(fps or rec["fps"]),
+                fmt=fmt or pref["format"],
+                width=int(width or pref["width"]),
+                height=int(height or pref["height"]),
+                fps=int(fps or pref["fps"]),
                 camera_id=str(cam.get("id") or ""),
             )
             self._sessions[device] = sess
@@ -1420,6 +1497,8 @@ class StreamManager:
         feishu_keys = {"notify_feishu_bot_enabled", "notify_feishu_app_id", "notify_feishu_app_secret"}
         feishu_changed = any(k in patch for k in feishu_keys)
         updated = self.storage.update_settings(patch)
+        if "debug_log_enabled" in patch:
+            set_debug_logging_enabled(bool(updated.get("debug_log_enabled", False)))
         cams = self.get_cameras(force=False).get("cameras", [])
         with self._lock:
             for sess in self._sessions.values():
@@ -1463,10 +1542,10 @@ class StreamManager:
                 raise RuntimeError("画面帧正在初始化，请稍后重试")
 
         if not jpeg_bytes:
-            rec = cam["recommended"]
-            use_fmt = fmt or rec["format"]
-            use_w = int(width or rec["width"])
-            use_h = int(height or rec["height"])
+            pref = self._resolve_preferred_profile(cam)
+            use_fmt = fmt or pref["format"]
+            use_w = int(width or pref["width"])
+            use_h = int(height or pref["height"])
             cmd = [
                 self.ffmpeg_bin,
                 "-hide_banner",

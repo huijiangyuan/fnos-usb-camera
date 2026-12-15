@@ -22,10 +22,14 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable
 
+from diag_logger import log_debug_event
+
 MAX_WECOM_IMAGE_BYTES = 2 * 1024 * 1024
 MAX_WECOM_VIDEO_BYTES = 18 * 1024 * 1024
 HHMM_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
 VALID_NOTIFY_EVENTS = ("ai_person", "ai_pet", "motion")
+VALID_CHANNEL_MODES = ("all", "first_success")
+MERGE_WINDOW_SEC = 1.0
 
 EVENT_LABELS = {
     "ai_person": "AI 检测到人形",
@@ -543,6 +547,7 @@ class AlertNotifier:
         self._lock = threading.Lock()
         self._last_sent: dict[str, tuple[float, str]] = {}
         self._last_ai_sent: dict[str, float] = {}
+        self._pending_merge: dict[str, dict[str, Any]] = {}
         self._retention_days = max(1, min(3650, int(retention_days or 7)))
         self._history: collections.deque[dict[str, Any]] = collections.deque(maxlen=self.MAX_HISTORY_ENTRIES)
         self._stats = {"sent": 0, "failed": 0}
@@ -551,6 +556,16 @@ class AlertNotifier:
         self._load_history()
 
     def shutdown(self, wait: bool = False) -> None:
+        with self._lock:
+            pending_items = list(self._pending_merge.values())
+            self._pending_merge.clear()
+        for item in pending_items:
+            tmr = item.get("timer")
+            if tmr is not None:
+                try:
+                    tmr.cancel()
+                except Exception:
+                    pass
         self._executor.shutdown(wait=wait, cancel_futures=True)
 
     def _prune_history_locked(self, retention_days: int | None = None) -> bool:
@@ -698,6 +713,7 @@ class AlertNotifier:
         detail: str,
         has_image: bool,
         has_video: bool = False,
+        merged_motion: bool = False,
     ) -> tuple[str, list[str], str]:
         now_str = _dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         title_map = {
@@ -713,9 +729,14 @@ class AlertNotifier:
             "test": "blue",
         }
         dev_short = device or "默认设备"
+        base_title = title_map.get(event_kind, "USB 摄像头监控告警")
+        ev_label = EVENT_LABELS.get(event_kind, event_kind)
+        if merged_motion and event_kind in ("ai_person", "ai_pet"):
+            base_title = f"{base_title}（含移动侦测）"
+            ev_label = f"{ev_label} + {EVENT_LABELS['motion']}"
         lines = [
             f"- 摄像头：{camera_name or 'USB 摄像头'} ({dev_short})",
-            f"- 事件类型：{EVENT_LABELS.get(event_kind, event_kind)}",
+            f"- 事件类型：{ev_label}",
             f"- 详情：{detail or '-'}",
             f"- 触发时间：{now_str}",
         ]
@@ -723,9 +744,9 @@ class AlertNotifier:
             lines.append("- 现场抓拍：已附带目标框选画面")
         if has_video:
             lines.append("- 现场视频：稍后将追加发送告警短视频")
-        return title_map.get(event_kind, "USB 摄像头监控告警"), lines, template_map.get(event_kind, "red")
+        return base_title, lines, template_map.get(event_kind, "red")
 
-    def dispatch_event(
+    def _submit_delivery(
         self,
         settings: dict[str, Any],
         device: str,
@@ -736,15 +757,13 @@ class AlertNotifier:
         boxes: list[list[float]] | None = None,
         ffmpeg_bin: str = "/usr/bin/ffmpeg",
         video_collector: Callable[[int], tuple[list[bytes], float]] | None = None,
-    ) -> bool:
-        """Asynchronously push an alert event (with optional target boxes & short MP4 clip)."""
-        if not self.should_dispatch(settings, device, event_kind):
-            return False
-
+        merged_motion: bool = False,
+    ) -> None:
         attach = bool(settings.get("notify_attach_image", True))
         draw_boxes = bool(settings.get("notify_draw_boxes", True))
         attach_video = bool(settings.get("notify_attach_video", True))
         video_sec = max(3, min(10, int(settings.get("notify_video_sec", 5) or 5)))
+        channel_mode = "first_success" if settings.get("notify_channel_mode") == "first_success" else "all"
         raw_snap = jpeg_bytes if (attach and jpeg_bytes) else None
         box_list = list(boxes or [])
         wecom_on = bool(settings.get("notify_wecom_enabled")) and bool((settings.get("notify_wecom_webhook") or "").strip())
@@ -757,110 +776,309 @@ class AlertNotifier:
         f_app_sec = str(settings.get("notify_feishu_app_secret") or "").strip()
         f_chat_id = str(settings.get("notify_feishu_app_chat_id") or "").strip()
         f_recv_type = str(settings.get("notify_feishu_app_receive_type") or "chat_id").strip() or "chat_id"
-        has_media_channel = wecom_on or feishu_app_on
 
-        title, lines, header_tpl = self._build_message_parts(
-            camera_name=camera_name,
-            device=device,
-            event_kind=event_kind,
-            detail=detail,
-            has_image=bool(raw_snap) and has_media_channel,
-            has_video=bool(attach_video and video_collector is not None and has_media_channel),
-        )
+        # Priority order for first_success mode: rich-media Feishu App -> WeCom -> plain Feishu Webhook
+        active_channels: list[str] = []
+        if feishu_app_on:
+            active_channels.append("feishu_app")
+        if wecom_on:
+            active_channels.append("wecom")
+        if feishu_on:
+            active_channels.append("feishu")
 
         def runner() -> None:
             from feishu_app import FeishuAppClient
 
             snap = raw_snap
-            if snap and draw_boxes and box_list:
-                color = "0x10B981" if event_kind == "ai_person" else ("0xF59E0B" if event_kind == "ai_pet" else "0xEF4444")
-                snap = annotate_jpeg_boxes(ffmpeg_bin, snap, box_list, color=color)
-            elif snap and len(snap) > MAX_WECOM_IMAGE_BYTES:
-                snap = compress_jpeg_for_wecom(ffmpeg_bin, snap, MAX_WECOM_IMAGE_BYTES)
+            if snap and any(ch in ("feishu_app", "wecom") for ch in active_channels):
+                if draw_boxes and box_list:
+                    color = "0x10B981" if event_kind == "ai_person" else ("0xF59E0B" if event_kind == "ai_pet" else "0xEF4444")
+                    snap = annotate_jpeg_boxes(ffmpeg_bin, snap, box_list, color=color)
+                elif len(snap) > MAX_WECOM_IMAGE_BYTES:
+                    snap = compress_jpeg_for_wecom(ffmpeg_bin, snap, MAX_WECOM_IMAGE_BYTES)
 
-            if wecom_on:
-                res = send_wecom(wecom_url, title, lines, jpeg_bytes=snap)
-                self._record_history(
-                    "wecom",
-                    event_kind,
-                    camera_name,
-                    res["ok"],
-                    res["image_sent"],
-                    res["message"],
-                )
-            if feishu_on:
-                res = send_feishu(feishu_url, feishu_secret, title, lines, header_template=header_tpl)
-                self._record_history(
-                    "feishu",
-                    event_kind,
-                    camera_name,
-                    res["ok"],
-                    False,
-                    res["message"],
-                )
             feishu_client: FeishuAppClient | None = None
-            if feishu_app_on:
-                feishu_client = FeishuAppClient(f_app_id, f_app_sec)
-                res = feishu_client.send_alert_card(
-                    receive_id=f_chat_id,
-                    receive_id_type=f_recv_type,
-                    title=title,
-                    lines=lines,
-                    header_template=header_tpl,
-                    jpeg_bytes=snap,
+            succeeded_channels: list[str] = []
+
+            for ch in active_channels:
+                supports_media = ch in ("feishu_app", "wecom")
+                title, lines, header_tpl = self._build_message_parts(
+                    camera_name=camera_name,
+                    device=device,
+                    event_kind=event_kind,
+                    detail=detail,
+                    has_image=bool(snap) and supports_media,
+                    has_video=bool(attach_video and video_collector is not None and supports_media),
+                    merged_motion=merged_motion,
                 )
-                self._record_history(
-                    "feishu_app",
-                    event_kind,
-                    camera_name,
-                    res["ok"],
-                    res["image_sent"],
-                    res["message"],
+                if ch == "feishu_app":
+                    feishu_client = FeishuAppClient(f_app_id, f_app_sec)
+                    res = feishu_client.send_alert_card(
+                        receive_id=f_chat_id,
+                        receive_id_type=f_recv_type,
+                        title=title,
+                        lines=lines,
+                        header_template=header_tpl,
+                        jpeg_bytes=snap,
+                    )
+                    self._record_history(
+                        "feishu_app",
+                        event_kind,
+                        camera_name,
+                        res["ok"],
+                        res["image_sent"],
+                        res["message"],
+                    )
+                elif ch == "wecom":
+                    res = send_wecom(wecom_url, title, lines, jpeg_bytes=snap)
+                    self._record_history(
+                        "wecom",
+                        event_kind,
+                        camera_name,
+                        res["ok"],
+                        res["image_sent"],
+                        res["message"],
+                    )
+                else:
+                    res = send_feishu(feishu_url, feishu_secret, title, lines, header_template=header_tpl)
+                    self._record_history(
+                        "feishu",
+                        event_kind,
+                        camera_name,
+                        res["ok"],
+                        False,
+                        res["message"],
+                    )
+
+                log_debug_event(
+                    "notify",
+                    f"push ch={ch} mode={channel_mode} event={event_kind} merged={merged_motion} ok={res['ok']} msg={res['message']}",
                 )
-            if (wecom_on or feishu_app_on) and attach_video and video_collector is not None:
+                if res["ok"]:
+                    succeeded_channels.append(ch)
+                    if channel_mode == "first_success":
+                        break
+
+            video_targets = [ch for ch in succeeded_channels if ch in ("wecom", "feishu_app")]
+            if video_targets and attach_video and video_collector is not None:
                 try:
                     frames, clip_fps = video_collector(video_sec)
                     mp4_bytes = encode_alert_clip(ffmpeg_bin, frames, fps=clip_fps)
                     if mp4_bytes:
                         ts_tag = _dt.datetime.now().strftime("%Y%m%d_%H%M%S")
                         clip_name = f"alert_{event_kind}_{ts_tag}.mp4"
-                        if wecom_on:
-                            v_ok, v_msg = send_wecom_file(
-                                wecom_url,
-                                filename=clip_name,
-                                file_bytes=mp4_bytes,
-                            )
-                            self._record_history(
-                                "wecom",
-                                event_kind,
-                                camera_name,
-                                v_ok,
-                                False,
-                                v_msg,
-                                video_sent=v_ok,
-                            )
-                        if feishu_app_on and feishu_client is not None:
-                            f_ok, f_msg = feishu_client.send_alert_video(
-                                receive_id=f_chat_id,
-                                receive_id_type=f_recv_type,
-                                filename=clip_name,
-                                mp4_bytes=mp4_bytes,
-                                cover_jpeg=snap,
-                                duration_ms=video_sec * 1000,
-                            )
-                            self._record_history(
-                                "feishu_app",
-                                event_kind,
-                                camera_name,
-                                f_ok,
-                                False,
-                                f_msg,
-                                video_sent=f_ok,
-                            )
-                except Exception:
-                    pass
+                        for ch in video_targets:
+                            if ch == "wecom":
+                                v_ok, v_msg = send_wecom_file(
+                                    wecom_url,
+                                    filename=clip_name,
+                                    file_bytes=mp4_bytes,
+                                )
+                                self._record_history(
+                                    "wecom",
+                                    event_kind,
+                                    camera_name,
+                                    v_ok,
+                                    False,
+                                    v_msg,
+                                    video_sent=v_ok,
+                                )
+                            elif ch == "feishu_app" and feishu_client is not None:
+                                f_ok, f_msg = feishu_client.send_alert_video(
+                                    receive_id=f_chat_id,
+                                    receive_id_type=f_recv_type,
+                                    filename=clip_name,
+                                    mp4_bytes=mp4_bytes,
+                                    cover_jpeg=snap,
+                                    duration_ms=video_sec * 1000,
+                                )
+                                self._record_history(
+                                    "feishu_app",
+                                    event_kind,
+                                    camera_name,
+                                    f_ok,
+                                    False,
+                                    f_msg,
+                                    video_sent=f_ok,
+                                )
+                except Exception as exc:
+                    log_debug_event("notify", f"video clip push error device={device}: {exc}")
 
-        self._executor.submit(runner)
+        try:
+            self._executor.submit(runner)
+        except RuntimeError:
+            pass
+
+    def _flush_pending_merge(self, device: str, token: str) -> None:
+        item: dict[str, Any] | None = None
+        with self._lock:
+            cur = self._pending_merge.get(device)
+            if not cur or cur.get("token") != token:
+                return
+            item = self._pending_merge.pop(device, None)
+            if not item:
+                return
+            ev_kind = str(item["event_kind"])
+            ev_ts = float(item["ts"])
+            settings = item["settings"]
+            cooldown = max(10, int(settings.get("notify_cooldown_sec", 60)))
+            is_ai = ev_kind in ("ai_person", "ai_pet")
+            last = self._last_sent.get(device)
+            if last and (ev_ts - last[0]) < cooldown:
+                if not (last[1] == "motion" and is_ai and (ev_ts - self._last_ai_sent.get(device, 0.0)) >= cooldown):
+                    return
+            self._last_sent[device] = (ev_ts, ev_kind)
+            if is_ai:
+                self._last_ai_sent[device] = ev_ts
+
+        self._submit_delivery(
+            settings=item["settings"],
+            device=device,
+            camera_name=item["camera_name"],
+            event_kind=item["event_kind"],
+            detail=item["detail"],
+            jpeg_bytes=item["jpeg_bytes"],
+            boxes=item["boxes"],
+            ffmpeg_bin=item["ffmpeg_bin"],
+            video_collector=item["video_collector"],
+            merged_motion=False,
+        )
+
+    def dispatch_event(
+        self,
+        settings: dict[str, Any],
+        device: str,
+        camera_name: str,
+        event_kind: str,
+        detail: str,
+        jpeg_bytes: bytes | None = None,
+        boxes: list[list[float]] | None = None,
+        ffmpeg_bin: str = "/usr/bin/ffmpeg",
+        video_collector: Callable[[int], tuple[list[bytes], float]] | None = None,
+        now: float | None = None,
+        now_dt: _dt.datetime | None = None,
+        merge_window_sec: float = MERGE_WINDOW_SEC,
+        counterpart_active: bool | None = None,
+    ) -> bool:
+        """Asynchronously push an alert event, coalescing motion + AI triggers within 1s into a single push."""
+        if not bool(settings.get("notify_enabled", False)):
+            return False
+        if not self._has_active_channel(settings):
+            return False
+        allowed_events = normalize_notify_events(settings.get("notify_events"))
+        if event_kind not in allowed_events:
+            return False
+        if is_in_quiet_hours(settings, now_dt=now_dt):
+            return False
+
+        cur_ts = time.time() if now is None else float(now)
+        cooldown = max(10, int(settings.get("notify_cooldown_sec", 60)))
+        is_ai = event_kind in ("ai_person", "ai_pet")
+        win = max(0.0, float(merge_window_sec))
+
+        immediate_args: dict[str, Any] | None = None
+        with self._lock:
+            pending = self._pending_merge.get(device)
+            if pending is not None and (cur_ts - float(pending["ts"])) <= max(win, MERGE_WINDOW_SEC) + 0.5:
+                p_kind = str(pending["event_kind"])
+                p_is_ai = p_kind in ("ai_person", "ai_pet")
+                if (p_kind == "motion" and is_ai) or (p_is_ai and event_kind == "motion"):
+                    tmr = pending.get("timer")
+                    if tmr is not None:
+                        tmr.cancel()
+                    self._pending_merge.pop(device, None)
+                    if is_ai:
+                        m_kind = event_kind
+                        m_detail = f"{detail}｜{pending['detail']}" if pending.get("detail") else detail
+                        m_snap = jpeg_bytes or pending.get("jpeg_bytes")
+                        m_boxes = list(boxes or pending.get("boxes") or [])
+                        m_vc = video_collector or pending.get("video_collector")
+                    else:
+                        m_kind = p_kind
+                        m_detail = f"{pending['detail']}｜{detail}" if detail else str(pending.get("detail") or "")
+                        m_snap = pending.get("jpeg_bytes") or jpeg_bytes
+                        m_boxes = list(pending.get("boxes") or boxes or [])
+                        m_vc = pending.get("video_collector") or video_collector
+                    self._last_sent[device] = (cur_ts, m_kind)
+                    self._last_ai_sent[device] = cur_ts
+                    log_debug_event("notify", f"merged motion+AI within 1s device={device} -> {m_kind}")
+                    immediate_args = {
+                        "settings": settings,
+                        "device": device,
+                        "camera_name": camera_name,
+                        "event_kind": m_kind,
+                        "detail": m_detail,
+                        "jpeg_bytes": m_snap,
+                        "boxes": m_boxes,
+                        "ffmpeg_bin": ffmpeg_bin,
+                        "video_collector": m_vc,
+                        "merged_motion": True,
+                    }
+                elif p_kind == "ai_pet" and event_kind == "ai_person":
+                    pending["event_kind"] = "ai_person"
+                    pending["detail"] = detail
+                    if jpeg_bytes:
+                        pending["jpeg_bytes"] = jpeg_bytes
+                    if boxes:
+                        pending["boxes"] = list(boxes)
+                    return True
+                else:
+                    return False
+
+            if immediate_args is None:
+                is_upgrade = False
+                last = self._last_sent.get(device)
+                if last and (cur_ts - last[0]) < cooldown:
+                    if last[1] == "motion" and is_ai and (cur_ts - self._last_ai_sent.get(device, 0.0)) >= cooldown:
+                        is_upgrade = True
+                    else:
+                        return False
+
+                both_subscribed = ("motion" in allowed_events) and any(e in allowed_events for e in ("ai_person", "ai_pet"))
+                if counterpart_active is None:
+                    other_armed = bool(settings.get("ai_enabled", False)) if event_kind == "motion" else bool(settings.get("motion_enabled", False))
+                else:
+                    other_armed = bool(counterpart_active)
+
+                if win > 0 and both_subscribed and other_armed and not is_upgrade:
+                    if pending is not None and pending.get("timer") is not None:
+                        pending["timer"].cancel()
+                    token = uuid.uuid4().hex
+                    timer = threading.Timer(win, self._flush_pending_merge, args=(device, token))
+                    timer.daemon = True
+                    self._pending_merge[device] = {
+                        "token": token,
+                        "timer": timer,
+                        "ts": cur_ts,
+                        "settings": dict(settings),
+                        "camera_name": camera_name,
+                        "event_kind": event_kind,
+                        "detail": detail,
+                        "jpeg_bytes": jpeg_bytes,
+                        "boxes": list(boxes or []),
+                        "ffmpeg_bin": ffmpeg_bin,
+                        "video_collector": video_collector,
+                    }
+                    timer.start()
+                    return True
+
+                self._last_sent[device] = (cur_ts, event_kind)
+                if is_ai:
+                    self._last_ai_sent[device] = cur_ts
+                immediate_args = {
+                    "settings": settings,
+                    "device": device,
+                    "camera_name": camera_name,
+                    "event_kind": event_kind,
+                    "detail": detail,
+                    "jpeg_bytes": jpeg_bytes,
+                    "boxes": list(boxes or []),
+                    "ffmpeg_bin": ffmpeg_bin,
+                    "video_collector": video_collector,
+                    "merged_motion": False,
+                }
+
+        self._submit_delivery(**immediate_args)
         return True
 
     def send_test(
@@ -986,6 +1204,7 @@ class AlertNotifier:
             cur_days = self._retention_days
         return {
             "enabled": bool(settings.get("notify_enabled", False)),
+            "channel_mode": "first_success" if settings.get("notify_channel_mode") == "first_success" else "all",
             "wecom_configured": bool(settings.get("notify_wecom_enabled")) and bool((settings.get("notify_wecom_webhook") or "").strip()),
             "feishu_configured": bool(settings.get("notify_feishu_enabled")) and bool((settings.get("notify_feishu_webhook") or "").strip()),
             "feishu_app_configured": self._feishu_app_configured(settings),

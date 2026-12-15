@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta name="color-scheme" content="dark" />
   <title>USB 摄像头 - 飞牛 NAS 监控控制台</title>
-  <link rel="stylesheet" href="styles.css?v=2.5.0" />
+  <link rel="stylesheet" href="styles.css?v=2.5.1" />
 </head>
 <body>
   <div class="app-shell">
@@ -48,7 +48,7 @@
       </nav>
 
       <div class="rail-footer">
-        <span class="ver-chip" id="railVersion" role="button" tabindex="0" title="点击检查更新">v2.5.0</span>
+        <span class="ver-chip" id="railVersion" role="button" tabindex="0" title="点击检查更新">v2.5.1</span>
       </div>
     </aside>
 
@@ -71,7 +71,7 @@
         </div>
 
         <div class="ctx-right">
-          <span class="mobile-ver" id="mobileVerBadge" role="button" tabindex="0" title="点击检查更新">v2.5.0</span>
+          <span class="mobile-ver" id="mobileVerBadge" role="button" tabindex="0" title="点击检查更新">v2.5.1</span>
           <span class="runtime-pill is-idle" id="pillRuntime">待机 · 0% 占用</span>
           <button class="btn btn-ghost btn-sm" id="btnQuickLock" hidden title="立即锁定应用">锁定</button>
           <button class="btn btn-ghost btn-sm" id="btnDrawerToggle" title="展开/收起今日动态">
@@ -577,7 +577,7 @@
             <button class="snav-btn" data-section="agent">Agent 访问</button>
             <div class="snav-group-label">系统</div>
             <button class="snav-btn" data-section="security">安全隐私</button>
-            <button class="snav-btn" data-section="about">关于</button>
+            <button class="snav-btn" data-section="about">关于与日志</button>
           </aside>
 
           <!-- Settings Detail Panels -->
@@ -1337,6 +1337,15 @@
                     </div>
                   </div>
 
+                  <div class="field-block">
+                    <label for="selNotifyChannelMode">多渠道推送策略</label>
+                    <select id="selNotifyChannelMode">
+                      <option value="all" selected>全部已启用渠道同时推送（默认）</option>
+                      <option value="first_success">任意单渠道成功即止（按 飞书自建应用 → 企业微信 → 飞书 Webhook 依次尝试）</option>
+                    </select>
+                    <div class="muted small">开启多个推送渠道时，可选任一渠道推送成功即不再重复推送（失败自动降级下一渠道）；移动侦测与 AI 识别在 1 秒内先后触发时自动合并为 1 条推送。</div>
+                  </div>
+
                   <div class="setting-row setting-row-sep">
                     <div class="setting-copy">
                       <div class="setting-title">附带现场抓拍图（企业微信）</div>
@@ -1778,7 +1787,7 @@
               </div>
 
               <div class="about-grid">
-                <div class="about-kv"><span>当前版本</span><strong id="aboutVersion">v2.5.0</strong></div>
+                <div class="about-kv"><span>当前版本</span><strong id="aboutVersion">v2.5.1</strong></div>
                 <div class="about-kv"><span>FFmpeg 引擎</span><strong id="aboutFfmpeg">-</strong></div>
                 <div class="about-kv"><span>当前视频编码器</span><strong id="aboutEncoder">-</strong></div>
                 <div class="about-kv"><span>当前访问账号</span><strong id="aboutUser">-</strong></div>
@@ -1799,6 +1808,37 @@
                   <a class="btn btn-ghost btn-sm" id="linkUpdateRelease" href="https://github.com/huijiangyuan/fnos-usb-camera/releases" target="_blank" rel="noopener noreferrer" hidden>查看 Release</a>
                 </div>
                 <div class="muted small">下载签名 <code>.fpk</code> 后，在飞牛「应用中心 → 手动安装」直接覆盖安装即可，现有设置与录像数据自动保留。</div>
+              </div>
+
+              <div class="about-update-box">
+                <div class="about-update-head">
+                  <div>
+                    <h3>调试日志与诊断报告</h3>
+                    <div class="muted small" id="debugLogMeta">汇总运行环境、摄像头规格、云台参数、模块状态与服务端日志（所有密码、Token、Webhook 与会话 ID 已自动脱敏），便于提交 GitHub Issue 排查问题。</div>
+                  </div>
+                  <select id="selDebugLogLines" class="select-compact" aria-label="日志行数">
+                    <option value="150">最近 150 行</option>
+                    <option value="300" selected>最近 300 行</option>
+                    <option value="600">最近 600 行</option>
+                  </select>
+                </div>
+                <div class="setting-row setting-row-sep">
+                  <div class="setting-copy">
+                    <div class="setting-title">开启详细调试日志记录</div>
+                    <div class="muted small">默认关闭以减少磁盘写入；排查问题前开启可实时记录设备探测、流启停、云台控制与告警推送明细（关闭状态下仍可抓取硬件快照）。</div>
+                  </div>
+                  <label class="switch">
+                    <input type="checkbox" id="chkDebugLogEnabled" />
+                    <span class="slider"></span>
+                  </label>
+                </div>
+                <div class="about-actions">
+                  <button type="button" class="btn btn-secondary btn-sm" id="btnLoadDebugLogs">获取调试日志</button>
+                  <button type="button" class="btn btn-ghost btn-sm" id="btnCopyDebugLogs">复制诊断日志</button>
+                  <button type="button" class="btn btn-primary btn-sm" id="btnDownloadDebugLogs">下载 .log 文件</button>
+                  <button type="button" class="btn btn-ghost btn-sm" id="btnClearDebugLogs">清理日志</button>
+                </div>
+                <pre class="debug-log-viewer" id="preDebugLogs" hidden></pre>
               </div>
 
               <div class="about-repo-box">
@@ -1935,6 +1975,6 @@
   </div>
 
   <div class="toast-container" id="toastContainer"></div>
-  <script src="app.js?v=2.5.0"></script>
+  <script src="app.js?v=2.5.1"></script>
 </body>
 </html>

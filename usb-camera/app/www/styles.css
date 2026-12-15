@@ -2497,6 +2497,23 @@ body.mobile-fs-lock {
   overflow-y: auto;
 }
 
+.debug-log-viewer {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: rgba(8, 13, 24, 0.82);
+  border: 1px solid var(--border);
+  color: #cbd5e1;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11.5px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-all;
+  max-height: 340px;
+  overflow-y: auto;
+  user-select: text;
+}
+
 /* Native Dialogs (Modern Web Guidance) */
 dialog.native-dialog {
   margin: auto;

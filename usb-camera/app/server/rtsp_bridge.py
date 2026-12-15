@@ -52,7 +52,7 @@ def fetch_bridge_context(sock_path: str, device: str, token: str = "") -> tuple[
             "height": active_sess.get("height"),
             "fps": active_sess.get("fps"),
         }
-    elif st.get("preferred_width") and st.get("preferred_height"):
+    elif st.get("preferred_device") == device and st.get("preferred_width") and st.get("preferred_height"):
         profile = {
             "format": st.get("preferred_format") or "",
             "width": st.get("preferred_width"),

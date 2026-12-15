@@ -529,6 +529,7 @@ class StorageManager:
             # Active Alert Push V3
             "notify_enabled": False,
             "notify_events": ["ai_person", "ai_pet", "motion"],
+            "notify_channel_mode": "all",  # all | first_success
             "notify_cooldown_sec": 60,
             "notify_attach_image": True,
             "notify_draw_boxes": True,
@@ -555,6 +556,8 @@ class StorageManager:
             "agent_api_enabled": False,
             "agent_api_port": 8556,
             "agent_api_bind": "0.0.0.0",  # 0.0.0.0 | 127.0.0.1
+            # Diagnostics
+            "debug_log_enabled": False,
         }
 
     def _load_settings(self) -> dict[str, Any]:
@@ -655,6 +658,8 @@ class StorageManager:
 
             self._settings["notify_enabled"] = bool(self._settings.get("notify_enabled", False))
             self._settings["notify_events"] = normalize_notify_events(self._settings.get("notify_events"))
+            if self._settings.get("notify_channel_mode") not in ("all", "first_success"):
+                self._settings["notify_channel_mode"] = "all"
             self._settings["notify_cooldown_sec"] = max(10, min(3600, int(self._settings.get("notify_cooldown_sec", 60))))
             self._settings["notify_attach_image"] = bool(self._settings.get("notify_attach_image", True))
             self._settings["notify_draw_boxes"] = bool(self._settings.get("notify_draw_boxes", True))
@@ -728,6 +733,7 @@ class StorageManager:
                 self._settings["agent_api_bind"] = bind_val
             except (ValueError, ipaddress.AddressValueError):
                 self._settings["agent_api_bind"] = "0.0.0.0"
+            self._settings["debug_log_enabled"] = bool(self._settings.get("debug_log_enabled", False))
 
             if any(k in patch for k in ("record_dir_id", "custom_record_path", "capture_dir_id", "custom_capture_path", "same_storage_dir")):
                 self._index_dirty = True
