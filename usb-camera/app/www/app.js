@@ -2414,6 +2414,17 @@
     if ($("selNotifyChannelMode")) {
       $("selNotifyChannelMode").value = st.notify_channel_mode === "first_success" ? "first_success" : "all";
     }
+    const mergeSel = $("selNotifyMergeWindow");
+    if (mergeSel) {
+      const mergeSec = String(st.notify_merge_window_sec ?? 5);
+      if (![...mergeSel.options].some((o) => o.value === mergeSec)) {
+        const opt = document.createElement("option");
+        opt.value = mergeSec;
+        opt.textContent = `${mergeSec} 秒`;
+        mergeSel.appendChild(opt);
+      }
+      mergeSel.value = mergeSec;
+    }
     $("numNotifyCooldown").value = st.notify_cooldown_sec ?? 60;
     $("chkNotifyAttachImage").checked = st.notify_attach_image !== false;
     if ($("chkNotifyDrawBoxes")) $("chkNotifyDrawBoxes").checked = st.notify_draw_boxes !== false;
@@ -4408,6 +4419,7 @@
         notify_enabled: $("chkNotifyEnabled").checked,
         notify_events: events,
         notify_channel_mode: $("selNotifyChannelMode")?.value === "first_success" ? "first_success" : "all",
+        notify_merge_window_sec: Number($("selNotifyMergeWindow")?.value ?? 5),
         notify_cooldown_sec: Number($("numNotifyCooldown").value || 60),
         notify_attach_image: $("chkNotifyAttachImage").checked,
         notify_draw_boxes: $("chkNotifyDrawBoxes") ? $("chkNotifyDrawBoxes").checked : true,

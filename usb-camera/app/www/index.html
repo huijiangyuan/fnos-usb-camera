@@ -1338,12 +1338,25 @@
                   </div>
 
                   <div class="field-block">
+                    <label for="selNotifyMergeWindow">移动侦测等待 AI 合并窗口</label>
+                    <select id="selNotifyMergeWindow">
+                      <option value="0">关闭合并（移动侦测立即推送）</option>
+                      <option value="3">3 秒（高性能主机）</option>
+                      <option value="5" selected>5 秒（推荐，兼顾 AI 识别与冷启动）</option>
+                      <option value="8">8 秒（低功耗 CPU）</option>
+                      <option value="10">10 秒</option>
+                      <option value="15">15 秒</option>
+                    </select>
+                    <div class="muted small">同时开启移动侦测与 AI 识别时，移动侦测先等待该时长：期间 AI 识别到人形/宠物则取消移动侦测、仅推送最终 AI 结果；未检出目标再兜底推送移动侦测。AI 识别始终立即推送。</div>
+                  </div>
+
+                  <div class="field-block">
                     <label for="selNotifyChannelMode">多渠道推送策略</label>
                     <select id="selNotifyChannelMode">
                       <option value="all" selected>全部已启用渠道同时推送（默认）</option>
                       <option value="first_success">任意单渠道成功即止（按 飞书自建应用 → 企业微信 → 飞书 Webhook 依次尝试）</option>
                     </select>
-                    <div class="muted small">开启多个推送渠道时，可选任一渠道推送成功即不再重复推送（失败自动降级下一渠道）；移动侦测与 AI 识别在 1 秒内先后触发时自动合并为 1 条推送。</div>
+                    <div class="muted small">开启多个推送渠道时，可选任一渠道推送成功即不再重复推送（失败自动降级下一渠道）。</div>
                   </div>
 
                   <div class="setting-row setting-row-sep">

@@ -3074,7 +3074,7 @@ class TestAgentAccess(unittest.TestCase):
             size_idx = last_cmd.index("-video_size")
             self.assertEqual(last_cmd[size_idx + 1], "3840x2160")
 
-    def test_merge_motion_and_ai_within_one_second_both_orders(self):
+    def test_merge_motion_and_ai_priority_both_orders_and_config(self):
         n = notifier.AlertNotifier()
         self.addCleanup(lambda: n.shutdown(wait=True))
         st = {
@@ -3082,6 +3082,7 @@ class TestAgentAccess(unittest.TestCase):
             "motion_enabled": True,
             "ai_enabled": True,
             "notify_events": ["ai_person", "ai_pet", "motion"],
+            "notify_merge_window_sec": 5,
             "notify_cooldown_sec": 60,
             "notify_attach_image": False,
             "notify_attach_video": False,
@@ -3095,39 +3096,62 @@ class TestAgentAccess(unittest.TestCase):
             return {"channel": "wecom", "ok": True, "image_sent": False, "message": "ok"}
 
         with mock.patch.object(notifier, "send_wecom", side_effect=fake_wecom):
-            # 1. Motion first (t=100.0), AI person 0.15s later (t=100.15) -> merged into ONE push immediately
-            self.assertTrue(n.dispatch_event(st, "/dev/video0", "正门", "motion", "画面变化占比 4.2%", now=100.0, merge_window_sec=1.0))
+            # 1. Motion first (t=100.0), AI person 2.5s later (within default 5s window)
+            # -> pending motion is cancelled, ONLY final AI alert is pushed immediately
+            self.assertTrue(n.dispatch_event(st, "/dev/video0", "正门", "motion", "画面变化占比 4.2%", now=100.0))
             self.assertEqual(len(sent_calls), 0)
+            # Repeated motion while pending is ignored
+            self.assertFalse(n.dispatch_event(st, "/dev/video0", "正门", "motion", "画面变化占比 5.1%", now=101.0))
             self.assertTrue(
-                n.dispatch_event(st, "/dev/video0", "正门", "ai_person", "识别目标: 人形（最高置信度 92%）", now=100.15, merge_window_sec=1.0)
+                n.dispatch_event(st, "/dev/video0", "正门", "ai_person", "识别目标: 人形（最高置信度 92%）", now=102.5)
             )
+            # Subsequent motion within cooldown is suppressed
+            self.assertFalse(n.dispatch_event(st, "/dev/video0", "正门", "motion", "画面变化占比 6.0%", now=103.0))
             n._executor.shutdown(wait=True)
             n._executor = notifier.concurrent.futures.ThreadPoolExecutor(max_workers=1)
             self.assertEqual(len(sent_calls), 1)
-            self.assertIn("AI 检测到人形（含移动侦测）", sent_calls[0][0])
+            self.assertEqual(sent_calls[0][0], "监控告警 · AI 检测到人形")
             joined_1 = "\n".join(sent_calls[0][1])
-            self.assertIn("AI 检测到人形 + 触发移动侦测", joined_1)
             self.assertIn("人形（最高置信度 92%）", joined_1)
-            self.assertIn("画面变化占比 4.2%", joined_1)
+            self.assertNotIn("触发移动侦测", joined_1)
 
-            # 2. AI pet first (t=200.0), motion 0.25s later (t=200.25) -> merged into ONE push
+            # 2. AI pet first (t=200.0) -> dispatched IMMEDIATELY (no waiting for motion),
+            # and motion 0.25s later is suppressed by cooldown
             sent_calls.clear()
-            self.assertTrue(n.dispatch_event(st, "/dev/video0", "正门", "ai_pet", "识别目标: 宠物", now=200.0, merge_window_sec=1.0))
-            self.assertEqual(len(sent_calls), 0)
-            self.assertTrue(n.dispatch_event(st, "/dev/video0", "正门", "motion", "画面变化占比 2.8%", now=200.25, merge_window_sec=1.0))
+            self.assertTrue(n.dispatch_event(st, "/dev/video0", "正门", "ai_pet", "识别目标: 宠物", now=200.0))
+            self.assertFalse(n.dispatch_event(st, "/dev/video0", "正门", "motion", "画面变化占比 2.8%", now=200.25))
             n._executor.shutdown(wait=True)
             n._executor = notifier.concurrent.futures.ThreadPoolExecutor(max_workers=1)
             self.assertEqual(len(sent_calls), 1)
-            self.assertIn("AI 检测到宠物（含移动侦测）", sent_calls[0][0])
+            self.assertEqual(sent_calls[0][0], "监控告警 · AI 检测到宠物")
 
-            # 3. Motion alone without AI follow-up flushes after merge window expires
+            # 3. Motion alone without AI follow-up flushes as fallback after merge window expires
             sent_calls.clear()
             self.assertTrue(n.dispatch_event(st, "/dev/video0", "正门", "motion", "仅窗帘摆动 1.5%", now=300.0, merge_window_sec=0.06))
+            self.assertEqual(len(sent_calls), 0)
             time.sleep(0.15)
             n._executor.shutdown(wait=True)
             n._executor = notifier.concurrent.futures.ThreadPoolExecutor(max_workers=1)
             self.assertEqual(len(sent_calls), 1)
             self.assertEqual(sent_calls[0][0], "监控告警 · 触发移动侦测")
+
+            # 4. Merge window = 0 disables waiting: motion dispatches immediately
+            sent_calls.clear()
+            st_nowait = {**st, "notify_merge_window_sec": 0}
+            self.assertTrue(n.dispatch_event(st_nowait, "/dev/video0", "正门", "motion", "即时移动 3.1%", now=400.0))
+            n._executor.shutdown(wait=True)
+            n._executor = notifier.concurrent.futures.ThreadPoolExecutor(max_workers=1)
+            self.assertEqual(len(sent_calls), 1)
+            self.assertEqual(sent_calls[0][0], "监控告警 · 触发移动侦测")
+
+        # 5. Storage normalization for notify_merge_window_sec (default 5, clamp 0..15)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        sm = storage.StorageManager(etc_dir=tmp.name, data_var=tmp.name, share_paths="", accessible_paths="")
+        self.assertEqual(sm.get_settings()["notify_merge_window_sec"], 5)
+        self.assertEqual(sm.update_settings({"notify_merge_window_sec": 8})["notify_merge_window_sec"], 8)
+        self.assertEqual(sm.update_settings({"notify_merge_window_sec": -3})["notify_merge_window_sec"], 0)
+        self.assertEqual(sm.update_settings({"notify_merge_window_sec": 99})["notify_merge_window_sec"], 15)
 
     def test_multi_channel_first_success_stops_and_falls_back_on_error(self):
         n = notifier.AlertNotifier()

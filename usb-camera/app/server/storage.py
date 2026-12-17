@@ -530,6 +530,7 @@ class StorageManager:
             "notify_enabled": False,
             "notify_events": ["ai_person", "ai_pet", "motion"],
             "notify_channel_mode": "all",  # all | first_success
+            "notify_merge_window_sec": 5,  # 0..15 seconds: defer motion alert waiting for AI confirmation
             "notify_cooldown_sec": 60,
             "notify_attach_image": True,
             "notify_draw_boxes": True,
@@ -575,9 +576,10 @@ class StorageManager:
         defaults["motion_roi_mask"] = _normalize_roi_mask(defaults.get("motion_roi_mask"))
         defaults["motion_roi_polygons"] = _normalize_roi_polygons(defaults.get("motion_roi_polygons"))
         defaults["motion_roi_invert"] = bool(defaults.get("motion_roi_invert", False))
-        from notifier import normalize_hhmm, normalize_notify_events
+        from notifier import normalize_hhmm, normalize_merge_window_sec, normalize_notify_events
 
         defaults["notify_events"] = normalize_notify_events(defaults.get("notify_events"))
+        defaults["notify_merge_window_sec"] = normalize_merge_window_sec(defaults.get("notify_merge_window_sec"))
         defaults["notify_quiet_start"] = normalize_hhmm(defaults.get("notify_quiet_start"), "23:00")
         defaults["notify_quiet_end"] = normalize_hhmm(defaults.get("notify_quiet_end"), "07:00")
         defaults["motion_schedule_enabled"] = bool(defaults.get("motion_schedule_enabled", False))
@@ -654,12 +656,15 @@ class StorageManager:
             if not isinstance(self._settings.get("ai_targets"), list):
                 self._settings["ai_targets"] = ["person", "pet"]
 
-            from notifier import normalize_hhmm, normalize_notify_events
+            from notifier import normalize_hhmm, normalize_merge_window_sec, normalize_notify_events
 
             self._settings["notify_enabled"] = bool(self._settings.get("notify_enabled", False))
             self._settings["notify_events"] = normalize_notify_events(self._settings.get("notify_events"))
             if self._settings.get("notify_channel_mode") not in ("all", "first_success"):
                 self._settings["notify_channel_mode"] = "all"
+            self._settings["notify_merge_window_sec"] = normalize_merge_window_sec(
+                self._settings.get("notify_merge_window_sec")
+            )
             self._settings["notify_cooldown_sec"] = max(10, min(3600, int(self._settings.get("notify_cooldown_sec", 60))))
             self._settings["notify_attach_image"] = bool(self._settings.get("notify_attach_image", True))
             self._settings["notify_draw_boxes"] = bool(self._settings.get("notify_draw_boxes", True))

@@ -29,7 +29,9 @@ MAX_WECOM_VIDEO_BYTES = 18 * 1024 * 1024
 HHMM_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
 VALID_NOTIFY_EVENTS = ("ai_person", "ai_pet", "motion")
 VALID_CHANNEL_MODES = ("all", "first_success")
-MERGE_WINDOW_SEC = 1.0
+DEFAULT_MERGE_WINDOW_SEC = 5
+MAX_MERGE_WINDOW_SEC = 15
+MERGE_WINDOW_SEC = float(DEFAULT_MERGE_WINDOW_SEC)
 
 EVENT_LABELS = {
     "ai_person": "AI 检测到人形",
@@ -64,6 +66,17 @@ def normalize_notify_events(raw: Any) -> list[str]:
         if s in VALID_NOTIFY_EVENTS and s not in out:
             out.append(s)
     return out
+
+
+def normalize_merge_window_sec(raw: Any, fallback: int = DEFAULT_MERGE_WINDOW_SEC) -> int:
+    """Normalize motion-to-AI merge wait window in seconds (0 disables waiting)."""
+    if raw is None or raw == "":
+        return max(0, min(MAX_MERGE_WINDOW_SEC, int(fallback)))
+    try:
+        val = int(float(raw))
+    except (TypeError, ValueError):
+        val = int(fallback)
+    return max(0, min(MAX_MERGE_WINDOW_SEC, val))
 
 
 def validate_wecom_url(url: str) -> tuple[bool, str]:
@@ -920,17 +933,20 @@ class AlertNotifier:
                 return
             ev_kind = str(item["event_kind"])
             ev_ts = float(item["ts"])
+            win = max(0.0, float(item.get("window_sec") or 0.0))
+            send_ts = ev_ts + win
             settings = item["settings"]
             cooldown = max(10, int(settings.get("notify_cooldown_sec", 60)))
             is_ai = ev_kind in ("ai_person", "ai_pet")
             last = self._last_sent.get(device)
-            if last and (ev_ts - last[0]) < cooldown:
-                if not (last[1] == "motion" and is_ai and (ev_ts - self._last_ai_sent.get(device, 0.0)) >= cooldown):
+            if last and (send_ts - last[0]) < cooldown:
+                if not (last[1] == "motion" and is_ai and (send_ts - self._last_ai_sent.get(device, 0.0)) >= cooldown):
                     return
-            self._last_sent[device] = (ev_ts, ev_kind)
+            self._last_sent[device] = (send_ts, ev_kind)
             if is_ai:
-                self._last_ai_sent[device] = ev_ts
+                self._last_ai_sent[device] = send_ts
 
+        log_debug_event("notify", f"flush deferred {item['event_kind']} after {win:g}s device={device} (no AI hit)")
         self._submit_delivery(
             settings=item["settings"],
             device=device,
@@ -957,10 +973,20 @@ class AlertNotifier:
         video_collector: Callable[[int], tuple[list[bytes], float]] | None = None,
         now: float | None = None,
         now_dt: _dt.datetime | None = None,
-        merge_window_sec: float = MERGE_WINDOW_SEC,
+        merge_window_sec: float | None = None,
         counterpart_active: bool | None = None,
     ) -> bool:
-        """Asynchronously push an alert event, coalescing motion + AI triggers within 1s into a single push."""
+        """Asynchronously push an alert event with AI-priority motion deferral.
+
+        When both motion and AI alerts are active, motion waits up to ``merge_window_sec``
+        (default 5s) for AI confirmation:
+        - If AI hits during the wait window, the pending motion push is cancelled and only
+          the final AI recognition alert is sent immediately.
+        - If AI hits first, it is dispatched immediately and subsequent motion within the
+          cooldown window is naturally suppressed.
+        - If no AI hit arrives before the wait window expires, the deferred motion alert is
+          sent as a fallback.
+        """
         if not bool(settings.get("notify_enabled", False)):
             return False
         if not self._has_active_channel(settings):
@@ -974,75 +1000,63 @@ class AlertNotifier:
         cur_ts = time.time() if now is None else float(now)
         cooldown = max(10, int(settings.get("notify_cooldown_sec", 60)))
         is_ai = event_kind in ("ai_person", "ai_pet")
-        win = max(0.0, float(merge_window_sec))
+        if merge_window_sec is None:
+            win = float(normalize_merge_window_sec(settings.get("notify_merge_window_sec"), DEFAULT_MERGE_WINDOW_SEC))
+        else:
+            win = max(0.0, min(float(MAX_MERGE_WINDOW_SEC), float(merge_window_sec)))
 
         immediate_args: dict[str, Any] | None = None
         with self._lock:
             pending = self._pending_merge.get(device)
-            if pending is not None and (cur_ts - float(pending["ts"])) <= max(win, MERGE_WINDOW_SEC) + 0.5:
-                p_kind = str(pending["event_kind"])
-                p_is_ai = p_kind in ("ai_person", "ai_pet")
-                if (p_kind == "motion" and is_ai) or (p_is_ai and event_kind == "motion"):
+            if is_ai:
+                suppressed_motion = False
+                if pending is not None and pending.get("event_kind") == "motion":
                     tmr = pending.get("timer")
                     if tmr is not None:
                         tmr.cancel()
                     self._pending_merge.pop(device, None)
-                    if is_ai:
-                        m_kind = event_kind
-                        m_detail = f"{detail}｜{pending['detail']}" if pending.get("detail") else detail
-                        m_snap = jpeg_bytes or pending.get("jpeg_bytes")
-                        m_boxes = list(boxes or pending.get("boxes") or [])
-                        m_vc = video_collector or pending.get("video_collector")
-                    else:
-                        m_kind = p_kind
-                        m_detail = f"{pending['detail']}｜{detail}" if detail else str(pending.get("detail") or "")
-                        m_snap = pending.get("jpeg_bytes") or jpeg_bytes
-                        m_boxes = list(pending.get("boxes") or boxes or [])
-                        m_vc = pending.get("video_collector") or video_collector
-                    self._last_sent[device] = (cur_ts, m_kind)
-                    self._last_ai_sent[device] = cur_ts
-                    log_debug_event("notify", f"merged motion+AI within 1s device={device} -> {m_kind}")
-                    immediate_args = {
-                        "settings": settings,
-                        "device": device,
-                        "camera_name": camera_name,
-                        "event_kind": m_kind,
-                        "detail": m_detail,
-                        "jpeg_bytes": m_snap,
-                        "boxes": m_boxes,
-                        "ffmpeg_bin": ffmpeg_bin,
-                        "video_collector": m_vc,
-                        "merged_motion": True,
-                    }
-                elif p_kind == "ai_pet" and event_kind == "ai_person":
-                    pending["event_kind"] = "ai_person"
-                    pending["detail"] = detail
-                    if jpeg_bytes:
-                        pending["jpeg_bytes"] = jpeg_bytes
-                    if boxes:
-                        pending["boxes"] = list(boxes)
-                    return True
+                    suppressed_motion = True
+                    log_debug_event(
+                        "notify",
+                        f"suppressed pending motion for AI alert device={device} -> {event_kind}",
+                    )
                 else:
+                    last = self._last_sent.get(device)
+                    if last and (cur_ts - last[0]) < cooldown:
+                        if not (last[1] == "motion" and (cur_ts - self._last_ai_sent.get(device, 0.0)) >= cooldown):
+                            return False
+
+                self._last_sent[device] = (cur_ts, event_kind)
+                self._last_ai_sent[device] = cur_ts
+                m_snap = jpeg_bytes or (pending.get("jpeg_bytes") if suppressed_motion and pending else None)
+                m_vc = video_collector or (pending.get("video_collector") if suppressed_motion and pending else None)
+                immediate_args = {
+                    "settings": settings,
+                    "device": device,
+                    "camera_name": camera_name,
+                    "event_kind": event_kind,
+                    "detail": detail,
+                    "jpeg_bytes": m_snap,
+                    "boxes": list(boxes or []),
+                    "ffmpeg_bin": ffmpeg_bin,
+                    "video_collector": m_vc,
+                    "merged_motion": False,
+                }
+            else:
+                if pending is not None:
                     return False
 
-            if immediate_args is None:
-                is_upgrade = False
                 last = self._last_sent.get(device)
                 if last and (cur_ts - last[0]) < cooldown:
-                    if last[1] == "motion" and is_ai and (cur_ts - self._last_ai_sent.get(device, 0.0)) >= cooldown:
-                        is_upgrade = True
-                    else:
-                        return False
+                    return False
 
-                both_subscribed = ("motion" in allowed_events) and any(e in allowed_events for e in ("ai_person", "ai_pet"))
+                ai_subscribed = any(e in allowed_events for e in ("ai_person", "ai_pet"))
                 if counterpart_active is None:
-                    other_armed = bool(settings.get("ai_enabled", False)) if event_kind == "motion" else bool(settings.get("motion_enabled", False))
+                    ai_armed = bool(settings.get("ai_enabled", False))
                 else:
-                    other_armed = bool(counterpart_active)
+                    ai_armed = bool(counterpart_active)
 
-                if win > 0 and both_subscribed and other_armed and not is_upgrade:
-                    if pending is not None and pending.get("timer") is not None:
-                        pending["timer"].cancel()
+                if event_kind == "motion" and win > 0 and ai_subscribed and ai_armed:
                     token = uuid.uuid4().hex
                     timer = threading.Timer(win, self._flush_pending_merge, args=(device, token))
                     timer.daemon = True
@@ -1050,6 +1064,7 @@ class AlertNotifier:
                         "token": token,
                         "timer": timer,
                         "ts": cur_ts,
+                        "window_sec": win,
                         "settings": dict(settings),
                         "camera_name": camera_name,
                         "event_kind": event_kind,
@@ -1060,11 +1075,10 @@ class AlertNotifier:
                         "video_collector": video_collector,
                     }
                     timer.start()
+                    log_debug_event("notify", f"deferred motion alert {win:g}s waiting for AI device={device}")
                     return True
 
                 self._last_sent[device] = (cur_ts, event_kind)
-                if is_ai:
-                    self._last_ai_sent[device] = cur_ts
                 immediate_args = {
                     "settings": settings,
                     "device": device,
@@ -1205,6 +1219,7 @@ class AlertNotifier:
         return {
             "enabled": bool(settings.get("notify_enabled", False)),
             "channel_mode": "first_success" if settings.get("notify_channel_mode") == "first_success" else "all",
+            "merge_window_sec": normalize_merge_window_sec(settings.get("notify_merge_window_sec")),
             "wecom_configured": bool(settings.get("notify_wecom_enabled")) and bool((settings.get("notify_wecom_webhook") or "").strip()),
             "feishu_configured": bool(settings.get("notify_feishu_enabled")) and bool((settings.get("notify_feishu_webhook") or "").strip()),
             "feishu_app_configured": self._feishu_app_configured(settings),
