@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from ai_detector import AiManager
+from audio_manager import AudioManager
 from diag_logger import log_debug_event, set_debug_logging_enabled
 from feishu_app import FeishuBotRunner
 from gpu_manager import GpuManager
@@ -150,6 +151,7 @@ class CameraSession:
         height: int = 720,
         fps: int = 30,
         camera_id: str = "",
+        audio_manager: AudioManager | None = None,
     ) -> None:
         self.device = device
         self.camera_id = str(camera_id or "")
@@ -160,6 +162,7 @@ class CameraSession:
         self.ai_manager = ai_manager
         self.notifier = notifier
         self.on_recording_saved = on_recording_saved
+        self.audio_manager = audio_manager
 
         self.fmt = fmt or "mjpeg"
         self.width = int(width or 1280)
@@ -188,7 +191,7 @@ class CameraSession:
         self._last_prebuf_ts: float = 0.0
         self._last_timer_check_ts: float = 0.0
 
-        self._prebuffer: collections.deque[bytes] = collections.deque(maxlen=90)
+        self._prebuffer: collections.deque[tuple[float, bytes]] = collections.deque(maxlen=90)
         self._prebuffer_bytes: int = 0
         self._prebuffer_max_bytes: int = 16 * 1024 * 1024
 
@@ -217,6 +220,9 @@ class CameraSession:
         self.record_schedule_end = str(settings.get("record_schedule_end") or "22:00")
         self.record_schedule_days = list(settings.get("record_schedule_days") or [0, 1, 2, 3, 4, 5, 6])
         self.record_segment_sec = int(settings.get("record_segment_sec", 300) or 300)
+        self.record_audio_enabled = bool(settings.get("record_audio_enabled", False))
+        self.record_audio_device = str(settings.get("record_audio_device") or "auto")
+        self._audio_lease_id = f"session:{self.session_id}"
         self._detector = MotionDetector(
             sensitivity=int(settings.get("motion_sensitivity", 55)),
             roi_mask=settings.get("motion_roi_mask"),
@@ -305,6 +311,47 @@ class CameraSession:
         sched_rec_armed = self.record_schedule_enabled and self.is_record_schedule_active()
         return bool(self._viewers) or self.manual_recording or motion_armed or ai_armed or sched_rec_armed
 
+    def _needs_audio_prebuffer_locked(self) -> bool:
+        if not (self._running and self.record_audio_enabled and self.audio_manager is not None):
+            return False
+        motion_active = self.motion_enabled and self.is_motion_schedule_active()
+        ai_active = self.ai_enabled and (self.is_motion_schedule_active() if self.motion_schedule_enabled else True)
+        sched_active = self.record_schedule_enabled and self.is_record_schedule_active()
+        return motion_active or ai_active or sched_active
+
+    def _sync_audio_lease_locked(self) -> None:
+        if self.audio_manager is None:
+            return
+        if self._needs_audio_prebuffer_locked():
+            self.audio_manager.acquire_lease(self._audio_lease_id, pref=self.record_audio_device)
+        else:
+            self.audio_manager.release_lease(self._audio_lease_id)
+
+    def _create_recorder_locked(self, trigger: str, use_prebuffer: bool = False) -> Mp4Recorder:
+        loc = self.storage.get_active_record_dir()
+        pre_frames = list(self._prebuffer) if use_prebuffer else None
+        audio_ch = None
+        pre_audio: list[tuple[float, bytes]] | None = None
+        if self.record_audio_enabled and self.audio_manager is not None:
+            audio_ch = self.audio_manager.get_or_create_channel(pref=self.record_audio_device)
+            if audio_ch is not None and pre_frames:
+                pre_audio = audio_ch.get_prebuffer(since_ts=pre_frames[0][0])
+        return Mp4Recorder(
+            ffmpeg_bin=self.ffmpeg_bin,
+            device=self.device,
+            camera_name=self.camera_name,
+            trigger=trigger,
+            loc=loc,
+            storage=self.storage,
+            prebuffer_frames=pre_frames,
+            encoder_cfg=self.encoder_resolver(),
+            prebuffer_audio=pre_audio,
+            audio_channel=audio_ch,
+            width=self.width,
+            height=self.height,
+            fps=int(round(self.current_fps)) if self.current_fps >= 1.0 else self.fps,
+        )
+
     def sync_schedule_state(self) -> None:
         with self._lock:
             if self._running:
@@ -312,6 +359,7 @@ class CameraSession:
                     self._start_motion_sampler_locked(self._gen)
                 elif not self._needs_motion_sampler_locked() and self._motion_sampler is not None:
                     self._stop_motion_sampler_locked()
+                self._sync_audio_lease_locked()
                 self._ensure_scheduled_recorder_locked(time.time())
                 self._check_motion_clip_timers_locked(time.time())
                 if not self.should_run():
@@ -421,6 +469,8 @@ class CameraSession:
             self.record_schedule_end = str(eff.get("record_schedule_end") or "22:00")
             self.record_schedule_days = list(eff.get("record_schedule_days") or [0, 1, 2, 3, 4, 5, 6])
             self.record_segment_sec = int(eff.get("record_segment_sec", 300) or 300)
+            self.record_audio_enabled = bool(eff.get("record_audio_enabled", False))
+            self.record_audio_device = str(eff.get("record_audio_device") or "auto")
             self._detector.set_sensitivity(int(eff.get("motion_sensitivity", 55)))
             self._detector.set_light_suppression(bool(eff.get("motion_light_suppression", True)))
             self._detector.set_roi_mask(eff.get("motion_roi_mask"))
@@ -458,11 +508,14 @@ class CameraSession:
             if self._running:
                 if self._needs_motion_sampler_locked() and self._motion_sampler is None:
                     self._start_motion_sampler_locked(self._gen)
+                self._sync_audio_lease_locked()
                 self._ensure_scheduled_recorder_locked(time.time())
                 if not self.should_run():
                     self._schedule_idle_stop(1.0)
             elif self.should_run():
                 self._start_pipeline_locked()
+            else:
+                self._sync_audio_lease_locked()
 
             self._broadcast_event_locked({"type": "state", "data": self.status_dict()})
             return self.status_dict()
@@ -501,16 +554,7 @@ class CameraSession:
                 self._recorder = None
                 self._closing_recorders.add(old_rec.filename)
             if not self._recorder:
-                loc = self.storage.get_active_record_dir()
-                self._recorder = Mp4Recorder(
-                    ffmpeg_bin=self.ffmpeg_bin,
-                    device=self.device,
-                    camera_name=self.camera_name,
-                    trigger="manual",
-                    loc=loc,
-                    storage=self.storage,
-                    encoder_cfg=self.encoder_resolver(),
-                )
+                self._recorder = self._create_recorder_locked("manual", use_prebuffer=False)
             state = self.status_dict()
             self._broadcast_event_locked({"type": "state", "data": state})
         if old_rec is not None:
@@ -659,6 +703,7 @@ class CameraSession:
 
         if self._needs_motion_sampler_locked():
             self._start_motion_sampler_locked(gen)
+        self._sync_audio_lease_locked()
         self._ensure_scheduled_recorder_locked(time.time())
 
     def _start_motion_sampler_locked(self, gen: int) -> None:
@@ -697,6 +742,7 @@ class CameraSession:
         self._gen += 1
         self._running = False
         self._stop_motion_sampler_locked()
+        self._sync_audio_lease_locked()
         if self._recorder and (stop_manual_rec or self._recorder.trigger in ("motion", "ai", "manual", "schedule")):
             self._stop_recorder_locked()
 
@@ -722,14 +768,14 @@ class CameraSession:
         for ch in list(self._viewers.values()):
             ch.push_event(event)
 
-    def _append_prebuffer_locked(self, frame: bytes) -> None:
+    def _append_prebuffer_locked(self, frame: bytes, ts_mono: float) -> None:
         while self._prebuffer and (
             len(self._prebuffer) >= (self._prebuffer.maxlen or 90)
             or self._prebuffer_bytes + len(frame) > self._prebuffer_max_bytes
         ):
-            dropped = self._prebuffer.popleft()
+            _old_ts, dropped = self._prebuffer.popleft()
             self._prebuffer_bytes = max(0, self._prebuffer_bytes - len(dropped))
-        self._prebuffer.append(frame)
+        self._prebuffer.append((ts_mono, frame))
         self._prebuffer_bytes += len(frame)
 
     def _read_mjpeg_loop(self, proc: subprocess.Popen[bytes], gen: int) -> None:
@@ -780,6 +826,7 @@ class CameraSession:
                     self._running = False
                     self._proc = None
                     self._stop_motion_sampler_locked()
+                    self._sync_audio_lease_locked()
                     if self._recorder:
                         self._stop_recorder_async_locked()
                     if not self.last_error:
@@ -825,6 +872,7 @@ class CameraSession:
 
     def _on_frame(self, frame: bytes, gen: int) -> None:
         now = time.time()
+        now_mono = time.monotonic()
         sampler: MotionSampler | None = None
         should_dispatch_ai = False
         ai_min_interval = 0.85
@@ -846,11 +894,11 @@ class CameraSession:
                 self._broadcast_event_locked({"type": "state", "data": self.status_dict()})
 
             if self._viewers or self._recorder or (now - self._last_prebuf_ts) >= 0.066:
-                self._append_prebuffer_locked(frame)
+                self._append_prebuffer_locked(frame, now_mono)
                 self._last_prebuf_ts = now
 
             if self._recorder:
-                self._recorder.push_frame(frame)
+                self._recorder.push_frame(frame, ts_mono=now_mono)
                 if (now - self._last_timer_check_ts) >= 1.0:
                     self._last_timer_check_ts = now
                     self._ensure_scheduled_recorder_locked(now)
@@ -894,24 +942,14 @@ class CameraSession:
             and not self.manual_recording
             and now >= self._auto_record_suppress_until
         ):
-            loc = self.storage.get_active_record_dir()
-            self._recorder = Mp4Recorder(
-                ffmpeg_bin=self.ffmpeg_bin,
-                device=self.device,
-                camera_name=self.camera_name,
-                trigger="schedule",
-                loc=loc,
-                storage=self.storage,
-                prebuffer_frames=list(self._prebuffer),
-                encoder_cfg=self.encoder_resolver(),
-            )
+            self._recorder = self._create_recorder_locked("schedule", use_prebuffer=True)
             self._broadcast_event_locked({"type": "state", "data": self.status_dict()})
 
     def collect_alert_clip_frames(self, total_sec: int = 5) -> tuple[list[bytes], float]:
         """Collect ~2s prebuffer + post-trigger frames for short alert video push."""
         dur = max(3, min(10, int(total_sec or 5)))
         with self._lock:
-            pre = list(self._prebuffer)
+            pre = [f for _ts, f in self._prebuffer]
         if len(pre) > 20:
             step = max(1, len(pre) // 20)
             pre = pre[::step][:20]
@@ -1014,17 +1052,7 @@ class CameraSession:
                 if self._recorder:
                     self._recorder.add_ai_detections(tags, active_detections)
                 elif not self.manual_recording and now >= self._auto_record_suppress_until and (self.ai_filter_mode == "filter_record" or not self.motion_enabled):
-                    loc = self.storage.get_active_record_dir()
-                    self._recorder = Mp4Recorder(
-                        ffmpeg_bin=self.ffmpeg_bin,
-                        device=self.device,
-                        camera_name=self.camera_name,
-                        trigger="ai",
-                        loc=loc,
-                        storage=self.storage,
-                        prebuffer_frames=list(self._prebuffer),
-                        encoder_cfg=self.encoder_resolver(),
-                    )
+                    self._recorder = self._create_recorder_locked("ai", use_prebuffer=True)
                     self._recorder.add_ai_detections(tags, active_detections)
                     self._broadcast_event_locked({"type": "state", "data": self.status_dict()})
 
@@ -1098,31 +1126,11 @@ class CameraSession:
                         motion_notify = (source_frame or self.latest_frame, self.camera_name, float(res.get("changed_ratio", 0.0)), m_boxes)
                     if not self._recorder and not self.manual_recording and now >= self._auto_record_suppress_until:
                         if not (self.ai_enabled and self.ai_filter_mode == "filter_record" and self.ai_manager.is_ready()):
-                            loc = self.storage.get_active_record_dir()
-                            self._recorder = Mp4Recorder(
-                                ffmpeg_bin=self.ffmpeg_bin,
-                                device=self.device,
-                                camera_name=self.camera_name,
-                                trigger="motion",
-                                loc=loc,
-                                storage=self.storage,
-                                prebuffer_frames=list(self._prebuffer),
-                                encoder_cfg=self.encoder_resolver(),
-                            )
+                            self._recorder = self._create_recorder_locked("motion", use_prebuffer=True)
                             self._broadcast_event_locked({"type": "state", "data": self.status_dict()})
                 elif sched_motion_rec:
                     if not self._recorder and not self.manual_recording and now >= self._auto_record_suppress_until:
-                        loc = self.storage.get_active_record_dir()
-                        self._recorder = Mp4Recorder(
-                            ffmpeg_bin=self.ffmpeg_bin,
-                            device=self.device,
-                            camera_name=self.camera_name,
-                            trigger="schedule",
-                            loc=loc,
-                            storage=self.storage,
-                            prebuffer_frames=list(self._prebuffer),
-                            encoder_cfg=self.encoder_resolver(),
-                        )
+                        self._recorder = self._create_recorder_locked("schedule", use_prebuffer=True)
                         self._broadcast_event_locked({"type": "state", "data": self.status_dict()})
 
             self._check_motion_clip_timers_locked(now)
@@ -1160,16 +1168,7 @@ class CameraSession:
                 return
             if (now - rec.start_ts) >= self.record_segment_sec:
                 self._stop_recorder_async_locked()
-                loc = self.storage.get_active_record_dir()
-                self._recorder = Mp4Recorder(
-                    ffmpeg_bin=self.ffmpeg_bin,
-                    device=self.device,
-                    camera_name=self.camera_name,
-                    trigger="schedule",
-                    loc=loc,
-                    storage=self.storage,
-                    encoder_cfg=self.encoder_resolver(),
-                )
+                self._recorder = self._create_recorder_locked("schedule", use_prebuffer=False)
                 self._broadcast_event_locked({"type": "state", "data": self.status_dict()})
             return
 
@@ -1187,16 +1186,7 @@ class CameraSession:
         if (now - rec.start_ts) >= self.motion_max_clip_sec:
             trig = rec.trigger
             self._stop_recorder_async_locked()
-            loc = self.storage.get_active_record_dir()
-            self._recorder = Mp4Recorder(
-                ffmpeg_bin=self.ffmpeg_bin,
-                device=self.device,
-                camera_name=self.camera_name,
-                trigger=trig,
-                loc=loc,
-                storage=self.storage,
-                encoder_cfg=self.encoder_resolver(),
-            )
+            self._recorder = self._create_recorder_locked(trig, use_prebuffer=False)
             if self.ai_enabled and (now - self._last_ai_hit_ts) <= self.motion_cooldown_sec and self._last_ai_result.get("tags"):
                 self._recorder.add_ai_detections(
                     list(self._last_ai_result["tags"]),
@@ -1228,6 +1218,7 @@ class CameraSession:
                 "motion_schedule_active": self.is_motion_schedule_active(),
                 "record_schedule_enabled": self.record_schedule_enabled,
                 "record_schedule_active": self.is_record_schedule_active(),
+                "record_audio_enabled": self.record_audio_enabled,
                 "motion": self._last_motion_event,
                 "ai_enabled": self.ai_enabled,
                 "ai": self._last_ai_result,
@@ -1249,6 +1240,7 @@ class StreamManager:
         self.storage = storage
         self.ffmpeg_bin = ffmpeg_bin
         self.gpu_manager = GpuManager(ffmpeg_bin=self.ffmpeg_bin)
+        self.audio_manager = AudioManager(ffmpeg_bin=self.ffmpeg_bin)
         self.ai_manager = AiManager(data_var=self.storage.data_var)
         init_settings = self.storage.get_settings()
         set_debug_logging_enabled(bool(init_settings.get("debug_log_enabled", False)))
@@ -1471,6 +1463,7 @@ class StreamManager:
                 height=int(height or pref["height"]),
                 fps=int(fps or pref["fps"]),
                 camera_id=str(cam.get("id") or ""),
+                audio_manager=self.audio_manager,
             )
             self._sessions[device] = sess
             return sess
@@ -1638,6 +1631,7 @@ class StreamManager:
                 sess.stop_all()
             self._sessions.clear()
         self.ai_manager.stop()
+        self.audio_manager.shutdown()
         self.rtsp_manager.stop()
         self.feishu_bot.stop()
         self.notifier.shutdown(wait=False)

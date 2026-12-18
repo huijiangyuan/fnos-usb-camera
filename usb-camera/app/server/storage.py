@@ -322,6 +322,8 @@ PER_CAMERA_PROFILE_KEYS = {
     "record_schedule_end",
     "record_schedule_days",
     "record_segment_sec",
+    "record_audio_enabled",
+    "record_audio_device",
     "preferred_format",
     "preferred_width",
     "preferred_height",
@@ -346,7 +348,7 @@ def normalize_camera_profiles(raw: Any) -> dict[str, dict[str, Any]]:
         for pk, pv in prof.items():
             if pk not in PER_CAMERA_PROFILE_KEYS:
                 continue
-            if pk in ("motion_enabled", "motion_background_armed", "motion_light_suppression", "motion_roi_invert", "motion_schedule_enabled", "record_schedule_enabled"):
+            if pk in ("motion_enabled", "motion_background_armed", "motion_light_suppression", "motion_roi_invert", "motion_schedule_enabled", "record_schedule_enabled", "record_audio_enabled"):
                 cleaned[pk] = bool(pv)
             elif pk == "motion_sensitivity":
                 try:
@@ -378,6 +380,10 @@ def normalize_camera_profiles(raw: Any) -> dict[str, dict[str, Any]]:
                     cleaned[pk] = max(60, min(3600, int(pv or 300)))
                 except (TypeError, ValueError):
                     pass
+            elif pk == "record_audio_device":
+                from audio_manager import normalize_alsa_device_pref
+
+                cleaned[pk] = normalize_alsa_device_pref(pv)
             elif pk == "preferred_format":
                 cleaned[pk] = str(pv or "").strip()[:24]
             elif pk in ("preferred_width", "preferred_height", "preferred_fps"):
@@ -520,6 +526,8 @@ class StorageManager:
             "record_schedule_end": "22:00",
             "record_schedule_days": [0, 1, 2, 3, 4, 5, 6],
             "record_segment_sec": 300,
+            "record_audio_enabled": False,
+            "record_audio_device": "auto",
             # Camera preferences
             "preferred_device": "",
             "preferred_format": "",
@@ -590,8 +598,10 @@ class StorageManager:
         defaults["camera_profiles"] = normalize_camera_profiles(defaults.get("camera_profiles"))
         defaults["rtsp_webrtc_port"] = max(1024, min(65535, int(defaults.get("rtsp_webrtc_port", 8555) or 8555)))
         defaults["rtsp_webrtc_candidates"] = str(defaults.get("rtsp_webrtc_candidates") or "").strip()[:400]
+        from audio_manager import normalize_alsa_device_pref
+
         defaults["rtsp_audio_enabled"] = bool(defaults.get("rtsp_audio_enabled", False))
-        defaults["rtsp_audio_device"] = str(defaults.get("rtsp_audio_device") or "auto").strip()[:64] or "auto"
+        defaults["rtsp_audio_device"] = normalize_alsa_device_pref(defaults.get("rtsp_audio_device"))
         defaults["record_schedule_enabled"] = bool(defaults.get("record_schedule_enabled", False))
         if defaults.get("record_schedule_mode") not in ("continuous", "motion_only"):
             defaults["record_schedule_mode"] = "motion_only"
@@ -599,6 +609,8 @@ class StorageManager:
         defaults["record_schedule_end"] = normalize_hhmm(defaults.get("record_schedule_end"), "22:00")
         defaults["record_schedule_days"] = normalize_schedule_days(defaults.get("record_schedule_days"))
         defaults["record_segment_sec"] = max(60, min(3600, int(defaults.get("record_segment_sec", 300) or 300)))
+        defaults["record_audio_enabled"] = bool(defaults.get("record_audio_enabled", False))
+        defaults["record_audio_device"] = normalize_alsa_device_pref(defaults.get("record_audio_device"))
         defaults["notify_draw_boxes"] = bool(defaults.get("notify_draw_boxes", True))
         defaults["notify_attach_video"] = bool(defaults.get("notify_attach_video", True))
         defaults["notify_video_sec"] = max(3, min(10, int(defaults.get("notify_video_sec", 5) or 5)))
@@ -693,8 +705,10 @@ class StorageManager:
             self._settings["camera_profiles"] = normalize_camera_profiles(self._settings.get("camera_profiles"))
             self._settings["rtsp_webrtc_port"] = max(1024, min(65535, int(self._settings.get("rtsp_webrtc_port", 8555) or 8555)))
             self._settings["rtsp_webrtc_candidates"] = str(self._settings.get("rtsp_webrtc_candidates") or "").strip()[:400]
+            from audio_manager import normalize_alsa_device_pref
+
             self._settings["rtsp_audio_enabled"] = bool(self._settings.get("rtsp_audio_enabled", False))
-            self._settings["rtsp_audio_device"] = str(self._settings.get("rtsp_audio_device") or "auto").strip()[:64] or "auto"
+            self._settings["rtsp_audio_device"] = normalize_alsa_device_pref(self._settings.get("rtsp_audio_device"))
             self._settings["record_schedule_enabled"] = bool(self._settings.get("record_schedule_enabled", False))
             if self._settings.get("record_schedule_mode") not in ("continuous", "motion_only"):
                 self._settings["record_schedule_mode"] = "motion_only"
@@ -702,6 +716,8 @@ class StorageManager:
             self._settings["record_schedule_end"] = normalize_hhmm(self._settings.get("record_schedule_end"), "22:00")
             self._settings["record_schedule_days"] = normalize_schedule_days(self._settings.get("record_schedule_days"))
             self._settings["record_segment_sec"] = max(60, min(3600, int(self._settings.get("record_segment_sec", 300) or 300)))
+            self._settings["record_audio_enabled"] = bool(self._settings.get("record_audio_enabled", False))
+            self._settings["record_audio_device"] = normalize_alsa_device_pref(self._settings.get("record_audio_device"))
             self._settings["auth_enabled"] = bool(self._settings.get("auth_enabled", False))
             self._settings["auth_password_hash"] = str(self._settings.get("auth_password_hash") or "")
             if allow_auth_keys:

@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from storage import safe_open_remote_url, validate_remote_http_url
+from audio_manager import resolve_alsa_capture_device
 from v4l2_probe import discover_alsa_capture_devices
 
 GO2RTC_VERSION = "v1.10.0"
@@ -182,14 +183,7 @@ class RtspManager:
         if not bool(settings.get("rtsp_audio_enabled", False)):
             return ""
         pref = str(settings.get("rtsp_audio_device") or "auto").strip()
-        if pref.lower() == "none":
-            return ""
-        devs = discover_alsa_capture_devices()
-        readable = [d for d in devs if d.get("accessible")]
-        if pref and pref.lower() != "auto":
-            if any(d["id"] == pref for d in readable) or re.match(r"^hw:\d+,\d+$", pref):
-                return pref
-        return readable[0]["id"] if readable else ""
+        return resolve_alsa_capture_device(pref)
 
     def _write_config(self, settings: dict[str, Any], cameras: list[dict[str, Any]]) -> None:
         port = int(settings.get("rtsp_port", 8554))

@@ -2269,6 +2269,30 @@
     return sel.value;
   }
 
+  function populateAlsaAudioSelect(selectEl, alsaDevices, selectedValue) {
+    if (!selectEl) return;
+    const curVal = selectedValue || selectEl.value || "auto";
+    selectEl.innerHTML = '<option value="auto">自动探测首个可用麦克风 (auto)</option>';
+    if (Array.isArray(alsaDevices)) {
+      alsaDevices.forEach((ad) => {
+        const devId = ad.id || (ad.card != null && ad.device != null ? `hw:${ad.card},${ad.device}` : String(ad.device || ""));
+        if (!devId) return;
+        const opt = document.createElement("option");
+        opt.value = devId;
+        const suffix = ad.accessible === false ? "（无权限）" : "";
+        opt.textContent = `${ad.label || devId}${suffix}`;
+        selectEl.appendChild(opt);
+      });
+    }
+    if (curVal && curVal !== "auto" && !Array.from(selectEl.options).some((o) => o.value === curVal)) {
+      const extra = document.createElement("option");
+      extra.value = curVal;
+      extra.textContent = `${curVal}（未检测到）`;
+      selectEl.appendChild(extra);
+    }
+    selectEl.value = Array.from(selectEl.options).some((o) => o.value === curVal) ? curVal : "auto";
+  }
+
   function renderRecordingScopedFields(data) {
     const st = data.settings || {};
     state.recProfileScope = populateProfileScopeSelect(
@@ -2290,6 +2314,10 @@
       chk.checked = recDays.includes(Number(chk.value));
     });
     if ($("selRecSegmentSec")) $("selRecSegmentSec").value = String(eff.record_segment_sec ?? 300);
+    if ($("chkRecordAudioEnabled")) $("chkRecordAudioEnabled").checked = Boolean(eff.record_audio_enabled);
+    if ($("wrapRecordAudioDevice")) $("wrapRecordAudioDevice").hidden = !eff.record_audio_enabled;
+    const alsaList = data.audio?.alsa_devices || data.rtsp?.alsa_devices || [];
+    populateAlsaAudioSelect($("selRecordAudioDevice"), alsaList, eff.record_audio_device || "auto");
     updateRecScheduleHint(data.record_schedule_active);
   }
 
@@ -3512,17 +3540,10 @@
     const list = $("rtspStreamsList");
     const audioSel = $("selRtspAudioDevice");
     if (audioSel && Array.isArray(rtsp.alsa_devices)) {
-      const curVal = audioSel.value || state.statusPayload?.settings?.rtsp_audio_device || "auto";
-      audioSel.innerHTML = '<option value="auto">自动探测首个可用麦克风 (auto)</option>';
-      rtsp.alsa_devices.forEach((ad) => {
-        const opt = document.createElement("option");
-        opt.value = ad.device;
-        opt.textContent = `${ad.label || ad.device} (${ad.device})`;
-        audioSel.appendChild(opt);
-      });
-      if (Array.from(audioSel.options).some((o) => o.value === curVal)) {
-        audioSel.value = curVal;
-      }
+      const curVal = state.settingsDirtySections.has("rtsp")
+        ? (audioSel.value || state.statusPayload?.settings?.rtsp_audio_device || "auto")
+        : (state.statusPayload?.settings?.rtsp_audio_device || audioSel.value || "auto");
+      populateAlsaAudioSelect(audioSel, rtsp.alsa_devices, curVal);
     }
     list.innerHTML = "";
     const streams = rtsp.streams || [];
@@ -4477,6 +4498,8 @@
           record_schedule_end: $("inpRecEnd").value || "22:00",
           record_schedule_days: days,
           record_segment_sec: Number($("selRecSegmentSec").value || 300),
+          record_audio_enabled: Boolean($("chkRecordAudioEnabled")?.checked),
+          record_audio_device: ($("selRecordAudioDevice")?.value || "auto").trim() || "auto",
         };
         const recScope = state.recProfileScope || "";
         await saveSettingsPatch(
@@ -4631,6 +4654,9 @@
       clearSectionDirty("motion");
       toast("已恢复使用全局默认移动侦测与 ROI 配置");
       await loadStatus(true);
+    });
+    $("chkRecordAudioEnabled")?.addEventListener("change", (e) => {
+      if ($("wrapRecordAudioDevice")) $("wrapRecordAudioDevice").hidden = !e.target.checked;
     });
     $("chkRtspAudioEnabled")?.addEventListener("change", (e) => {
       if ($("wrapRtspAudioDevice")) $("wrapRtspAudioDevice").hidden = !e.target.checked;

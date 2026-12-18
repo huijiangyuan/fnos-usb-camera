@@ -12,6 +12,7 @@ import json
 import mimetypes
 import os
 import queue
+import select
 import signal
 import socket
 import socketserver
@@ -194,6 +195,7 @@ class CameraHTTPHandler(BaseHTTPRequestHandler):
 
     MEDIA_TICKET_PATHS = {
         "/api/stream",
+        "/api/audio/stream",
         "/ws/stream",
         "/api/captures/file",
         "/api/records/stream",
@@ -440,6 +442,7 @@ class CameraHTTPHandler(BaseHTTPRequestHandler):
             "hw_encoder": active_enc.get("encoder", "libx264"),
             "active_encoder": active_enc,
             "gpus": self.ctx.streams.gpu_manager.get_gpus(refresh=False),
+            "audio": self.ctx.streams.audio_manager.get_status(settings),
             "ai": self.ctx.streams.ai_manager.get_status(),
             "rtsp": self.ctx.streams.rtsp_manager.get_status(settings, cams),
             "notify": self.ctx.streams.notifier.get_status(settings),
@@ -554,6 +557,10 @@ class CameraHTTPHandler(BaseHTTPRequestHandler):
 
         if path == "/api/stream":
             self._handle_http_mjpeg_stream(qs)
+            return
+
+        if path == "/api/audio/stream":
+            self._handle_http_audio_stream(qs)
             return
 
         if path == "/api/snapshot/download":
@@ -1432,6 +1439,51 @@ class CameraHTTPHandler(BaseHTTPRequestHandler):
             pass
         finally:
             sess.remove_viewer(viewer_id)
+
+    def _handle_http_audio_stream(self, qs: dict[str, list[str]]) -> None:
+        pref = (qs.get("device", ["auto"])[0] or "auto").strip()
+        ch = self.ctx.streams.audio_manager.get_or_create_channel(pref=pref)
+        if ch is None:
+            self._send_error_json(404, "未找到可用的 ALSA 麦克风音频设备")
+            return
+        sub_id = f"http-audio-{threading.get_ident()}-{time.monotonic_ns()}"
+        sub = ch.subscribe(sub_id, queue_maxsize=60)
+        self.send_response(200)
+        self.send_header("Content-Type", "application/octet-stream")
+        self.send_header("X-Audio-Format", "s16le")
+        self.send_header("X-Audio-Rate", "16000")
+        self.send_header("X-Audio-Channels", "1")
+        self.send_header("X-Audio-Device", ch.device_id)
+        self.send_header("Cache-Control", "no-store, no-cache")
+        self.send_header("X-Accel-Buffering", "no")
+        self.end_headers()
+        self.close_connection = True
+        try:
+            assert sub.queue is not None
+            while True:
+                try:
+                    item = sub.queue.get(timeout=1.0)
+                except queue.Empty:
+                    if sub.closed.is_set():
+                        break
+                    # Detect peer disconnect even when ALSA produces 0 PCM chunks
+                    try:
+                        rlist, _, _ = select.select([self.connection], [], [], 0)
+                        if rlist and self.connection.recv(1, socket.MSG_PEEK) == b"":
+                            break
+                    except OSError:
+                        break
+                    continue
+                if item is None:
+                    break
+                _ts_mono, pcm = item
+                if pcm:
+                    self.wfile.write(pcm)
+                    self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+        finally:
+            ch.unsubscribe(sub_id)
 
     def _handle_ws_stream(self, qs: dict[str, list[str]]) -> None:
         ws_key = self.headers.get("Sec-WebSocket-Key")

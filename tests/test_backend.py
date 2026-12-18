@@ -24,6 +24,7 @@ sys.path.insert(0, str(SERVER_DIR))
 
 import ai_detector  # noqa: E402
 import agent_manager  # noqa: E402
+import audio_manager  # noqa: E402
 import auth_manager  # noqa: E402
 import diag_logger  # noqa: E402
 import feishu_app  # noqa: E402
@@ -31,6 +32,7 @@ import gpu_manager  # noqa: E402
 import main as srv_main  # noqa: E402
 import notifier  # noqa: E402
 import recorder  # noqa: E402
+import rtsp_bridge  # noqa: E402
 import rtsp_manager  # noqa: E402
 import storage  # noqa: E402
 import stream_manager  # noqa: E402
@@ -3418,6 +3420,678 @@ class TestAgentAccess(unittest.TestCase):
 
         streams.apply_settings({"debug_log_enabled": False})
         self.assertFalse(diag_logger.is_debug_logging_enabled())
+
+
+class TestPrebufferAndUnifiedAudio(unittest.TestCase):
+    def test_audio_device_pref_normalization_and_resolution(self) -> None:
+        self.assertEqual(audio_manager.normalize_alsa_device_pref("auto"), "auto")
+        self.assertEqual(audio_manager.normalize_alsa_device_pref("NONE"), "none")
+        self.assertEqual(audio_manager.normalize_alsa_device_pref("hw:2,0"), "hw:2,0")
+        self.assertEqual(audio_manager.normalize_alsa_device_pref("plughw:1,0"), "plughw:1,0")
+        # Reject unsafe shell/argument injection strings
+        self.assertEqual(audio_manager.normalize_alsa_device_pref("hw:1,0; rm -rf /"), "auto")
+        self.assertEqual(audio_manager.normalize_alsa_device_pref("-i /etc/passwd"), "auto")
+
+        fake_devs = [
+            {"id": "hw:0,0", "accessible": False},
+            {"id": "hw:1,0", "accessible": True},
+        ]
+        self.assertEqual(audio_manager.resolve_alsa_capture_device("auto", discovered=fake_devs), "hw:1,0")
+        self.assertEqual(audio_manager.resolve_alsa_capture_device("none", discovered=fake_devs), "")
+        self.assertEqual(audio_manager.resolve_alsa_capture_device("plughw:1,0", discovered=fake_devs), "plughw:1,0")
+        # Nonexistent or inaccessible devices must be rejected (M3)
+        self.assertEqual(audio_manager.resolve_alsa_capture_device("hw:2,1", discovered=fake_devs), "")
+        self.assertEqual(audio_manager.resolve_alsa_capture_device("hw:0,0", discovered=fake_devs), "")
+
+    def test_record_audio_settings_global_and_per_camera_profile(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        st = storage.StorageManager(etc_dir=tmp.name, data_var=tmp.name, share_paths="", accessible_paths="")
+
+        self.assertFalse(st.get_settings()["record_audio_enabled"])
+        self.assertEqual(st.get_settings()["record_audio_device"], "auto")
+
+        st.update_settings({"record_audio_enabled": True, "record_audio_device": "hw:1,0"})
+        self.assertTrue(st.get_settings()["record_audio_enabled"])
+        self.assertEqual(st.get_settings()["record_audio_device"], "hw:1,0")
+
+        st.update_settings(
+            {
+                "camera_profile_patch": {
+                    "key": "cam-living",
+                    "patch": {"record_audio_enabled": False, "record_audio_device": "plughw:2,0"},
+                }
+            }
+        )
+        eff = storage.get_effective_camera_settings(st.get_settings(), camera_id="cam-living", device="/dev/video0")
+        self.assertFalse(eff["record_audio_enabled"])
+        self.assertEqual(eff["record_audio_device"], "plughw:2,0")
+
+    def test_audio_manager_single_channel_fanout_plughw_fallback_and_idle_stop(self) -> None:
+        chunk_bytes = audio_manager.AUDIO_CHUNK_BYTES
+        sample_pcm = b"\x11\x22" * (chunk_bytes // 2)
+
+        spawned_cmds: list[list[str]] = []
+        stop_ev = threading.Event()
+
+        class FakeProc:
+            def __init__(self, emit_pcm: bool) -> None:
+                self.pid = 4321
+                self.returncode: int | None = None
+                self.stderr = io.BytesIO(b"ALSA open error\n" if not emit_pcm else b"")
+                r_fd, w_fd = os.pipe()
+                self.stdout = os.fdopen(r_fd, "rb", buffering=0)
+                self._w_fd = w_fd
+                if emit_pcm:
+                    def feed() -> None:
+                        try:
+                            for _ in range(4):
+                                os.write(w_fd, sample_pcm)
+                                time.sleep(0.01)
+                            stop_ev.wait(timeout=2.0)
+                        except OSError:
+                            pass
+                        finally:
+                            try:
+                                os.close(w_fd)
+                            except OSError:
+                                pass
+                    threading.Thread(target=feed, daemon=True).start()
+                else:
+                    os.close(w_fd)
+                    self.returncode = 1
+
+            def poll(self) -> int | None:
+                return self.returncode
+
+            def wait(self, timeout: float | None = None) -> int:
+                self.returncode = 0 if self.returncode is None else self.returncode
+                return self.returncode
+
+            def terminate(self) -> None:
+                stop_ev.set()
+                self.returncode = 0
+
+            def kill(self) -> None:
+                stop_ev.set()
+                self.returncode = -9
+
+        def fake_popen(cmd, **_kwargs):
+            spawned_cmds.append(list(cmd))
+            # First attempt on raw hw:1,0 fails early -> must auto-fallback to plughw:1,0
+            return FakeProc(emit_pcm=(len(spawned_cmds) >= 2))
+
+        mgr = audio_manager.AudioManager(ffmpeg_bin="/usr/bin/ffmpeg")
+        self.addCleanup(mgr.shutdown)
+        fake_devs = [{"id": "hw:1,0", "accessible": True, "label": "USB Mic (hw:1,0)"}]
+
+        with (
+            mock.patch("audio_manager.discover_alsa_capture_devices", return_value=fake_devs),
+            mock.patch("audio_manager.subprocess.Popen", side_effect=fake_popen),
+        ):
+            ch1 = mgr.get_or_create_channel("auto")
+            ch2 = mgr.get_or_create_channel("hw:1,0")
+            ch3 = mgr.get_or_create_channel("plughw:1,0")
+            self.assertIsNotNone(ch1)
+            self.assertIs(ch1, ch2, "Recorder and RTSP targeting same mic must share ONE AudioCaptureChannel")
+            self.assertIs(ch1, ch3, "hw:1,0 and plughw:1,0 must map to the same physical AudioCaptureChannel (M3)")
+
+            got_a: list[tuple[float, bytes]] = []
+            got_b: list[bytes] = []
+            assert ch1 is not None
+            ch1.subscribe("rec1", callback=lambda ts, b: got_a.append((ts, b)))
+            ch1.subscribe("rtsp1", callback=lambda _ts, b: got_b.append(b))
+
+            deadline = time.time() + 2.5
+            while time.time() < deadline and (len(got_a) < 4 or len(got_b) < 4):
+                time.sleep(0.02)
+
+            self.assertGreaterEqual(len(spawned_cmds), 2)
+            self.assertIn("hw:1,0", spawned_cmds[0])
+            self.assertIn("plughw:1,0", spawned_cmds[1])
+            self.assertGreaterEqual(len(got_a), 4)
+            self.assertGreaterEqual(len(got_b), 4)
+            # Timestamps must be strictly monotonic even under pipe bursts (M2)
+            ts_list = [ts for ts, _ in got_a]
+            self.assertEqual(ts_list, sorted(ts_list))
+            self.assertTrue(all(ts_list[i] < ts_list[i + 1] for i in range(len(ts_list) - 1)))
+            self.assertGreaterEqual(len(ch1.get_prebuffer()), 4)
+
+            ch1.unsubscribe("rec1")
+            ch1.unsubscribe("rtsp1")
+            stop_ev.set()
+            mgr.shutdown()
+            self.assertFalse(ch1.status_dict()["running"])
+
+    def test_mp4_recorder_hw_encoder_early_crash_falls_back_to_libx264(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        st = storage.StorageManager(etc_dir=tmp.name, data_var=tmp.name, share_paths="", accessible_paths="")
+        loc = st.get_active_record_dir()
+
+        spawned_cmds: list[list[str]] = []
+        sw_written = bytearray()
+
+        class BrokenStdin:
+            def write(self, _data: bytes) -> int:
+                raise BrokenPipeError("vaapi init failed")
+
+            def flush(self) -> None:
+                pass
+
+            def close(self) -> None:
+                pass
+
+        class GoodStdin:
+            def write(self, data: bytes) -> int:
+                sw_written.extend(data)
+                return len(data)
+
+            def flush(self) -> None:
+                pass
+
+            def close(self) -> None:
+                pass
+
+        hw_proc = mock.MagicMock()
+        hw_proc.stdin = BrokenStdin()
+        hw_proc.stderr = io.BytesIO(b"vaapi device failed\n")
+        hw_proc.returncode = 1
+        hw_proc.poll.return_value = 1
+
+        sw_proc = mock.MagicMock()
+        sw_proc.stdin = GoodStdin()
+        sw_proc.stderr = io.BytesIO(b"")
+        sw_proc.returncode = 0
+        sw_proc.poll.return_value = 0
+
+        def fake_popen(cmd, **_kwargs):
+            spawned_cmds.append(list(cmd))
+            return hw_proc if len(spawned_cmds) == 1 else sw_proc
+
+        # Minimal valid JPEG SOF0 header for 320x240
+        fake_jpeg = b"\xff\xd8\xff\xc0\x00\x0b\x08\x00\xf0\x01\x40\x01\x01\x11\x00\xff\xd9"
+        self.assertEqual(recorder.parse_jpeg_size(fake_jpeg), (320, 240))
+
+        with mock.patch("recorder.subprocess.Popen", side_effect=fake_popen):
+            rec = recorder.Mp4Recorder(
+                ffmpeg_bin="/usr/bin/ffmpeg",
+                device="/dev/video0",
+                camera_name="Cam",
+                trigger="manual",
+                loc=loc,
+                storage=st,
+                encoder_cfg={"encoder": "h264_vaapi", "device": "/dev/dri/renderD128"},
+                width=320,
+                height=240,
+            )
+            rec.push_frame(fake_jpeg, ts_mono=100.0)
+            rec.push_frame(fake_jpeg, ts_mono=100.1)
+            deadline = time.time() + 2.0
+            while time.time() < deadline and rec.encoder != "libx264":
+                time.sleep(0.02)
+            rec.stop()
+
+        self.assertEqual(len(spawned_cmds), 2)
+        self.assertIn("h264_vaapi", spawned_cmds[0])
+        self.assertIn("libx264", spawned_cmds[1])
+        self.assertEqual(rec.encoder, "libx264")
+        self.assertIn(b"matroska", bytes(sw_written))
+        self.assertIn(fake_jpeg, bytes(sw_written))
+
+    def test_mp4_recorder_real_ffmpeg_preserves_prebuffer_frames_and_audio_track(self) -> None:
+        import math
+        import shutil
+        import struct
+        import subprocess
+
+        ffmpeg_bin = shutil.which("ffmpeg")
+        ffprobe_bin = shutil.which("ffprobe")
+        if not ffmpeg_bin or not ffprobe_bin:
+            self.skipTest("ffmpeg/ffprobe not available in PATH")
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        st = storage.StorageManager(etc_dir=tmp.name, data_var=tmp.name, share_paths="", accessible_paths="")
+        loc = st.get_active_record_dir()
+
+        # Generate 45 real 320x180 JPEG frames (3s @ 15fps) via lavfi testsrc
+        raw_mjpeg = subprocess.check_output(
+            [
+                ffmpeg_bin,
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=size=320x180:rate=15",
+                "-t",
+                "3",
+                "-q:v",
+                "5",
+                "-f",
+                "image2pipe",
+                "-vcodec",
+                "mjpeg",
+                "pipe:1",
+            ]
+        )
+        frames: list[bytes] = []
+        pos = 0
+        while True:
+            s = raw_mjpeg.find(b"\xff\xd8", pos)
+            if s < 0:
+                break
+            e = raw_mjpeg.find(b"\xff\xd9", s + 2)
+            if e < 0:
+                break
+            frames.append(raw_mjpeg[s : e + 2])
+            pos = e + 2
+        self.assertEqual(len(frames), 45)
+        self.assertEqual(recorder.parse_jpeg_size(frames[0]), (320, 180))
+
+        # 30 frames (2.0s) prebuffer burst + 15 frames (1.0s) live + aligned 3.0s sine PCM audio
+        t_start = time.monotonic() - 2.0
+        pre_video = [(t_start + i / 15.0, frames[i]) for i in range(30)]
+        sr = audio_manager.AUDIO_SAMPLE_RATE
+        pcm_chunks: list[tuple[float, bytes]] = []
+        for ci in range(60):  # 60 * 50ms = 3.0s
+            samples = [int(10000 * math.sin(2 * math.pi * 440 * (ci * 800 + k) / sr)) for k in range(800)]
+            pcm_chunks.append((t_start + ci * 0.05, struct.pack("<800h", *samples)))
+
+        rec = recorder.Mp4Recorder(
+            ffmpeg_bin=ffmpeg_bin,
+            device="/dev/video0",
+            camera_name="TestCam",
+            trigger="motion",
+            loc=loc,
+            storage=st,
+            prebuffer_frames=pre_video,
+            prebuffer_audio=pcm_chunks[:40],
+            encoder_cfg={"encoder": "libx264", "device": ""},
+            width=320,
+            height=180,
+            fps=15,
+        )
+        for i in range(30, 45):
+            rec.push_frame(frames[i], ts_mono=t_start + i / 15.0)
+        for ts_a, pcm in pcm_chunks[40:]:
+            rec.push_audio(ts_a, pcm)
+        entry = rec.stop()
+        self.assertIsNotNone(entry)
+        assert entry is not None
+        self.assertGreaterEqual(entry["duration"], 2.0)
+
+        probe = json.loads(
+            subprocess.check_output(
+                [
+                    ffprobe_bin,
+                    "-v",
+                    "error",
+                    "-count_frames",
+                    "-show_entries",
+                    "stream=codec_type,codec_name,nb_read_frames,duration:format=duration",
+                    "-of",
+                    "json",
+                    str(rec.filepath),
+                ]
+            ).decode("utf-8")
+        )
+        streams_by_type = {s["codec_type"]: s for s in probe.get("streams", [])}
+        self.assertIn("video", streams_by_type)
+        self.assertIn("audio", streams_by_type)
+        self.assertEqual(streams_by_type["video"]["codec_name"], "h264")
+        self.assertEqual(int(streams_by_type["video"]["nb_read_frames"]), 45)
+        self.assertGreaterEqual(float(streams_by_type["video"]["duration"]), 2.8)
+        self.assertEqual(streams_by_type["audio"]["codec_name"], "aac")
+        self.assertGreaterEqual(float(streams_by_type["audio"]["duration"]), 2.5)
+
+    def test_rtsp_bridge_uses_internal_mkv_pipe_and_http_audio_stream_endpoint(self) -> None:
+        cmd_av = rtsp_bridge.build_rtsp_ffmpeg_cmd(
+            "/usr/bin/ffmpeg",
+            {"encoder": "libx264", "device": ""},
+            "rtsp://127.0.0.1:8554/usbcam0",
+            has_audio=True,
+        )
+        self.assertIn("matroska", cmd_av)
+        self.assertIn("-probesize", cmd_av)
+        self.assertIn("-analyzeduration", cmd_av)
+        self.assertIn("aac", cmd_av)
+        self.assertNotIn("alsa", cmd_av)
+
+        cmd_v = rtsp_bridge.build_rtsp_ffmpeg_cmd(
+            "/usr/bin/ffmpeg",
+            {"encoder": "libx264", "device": ""},
+            "rtsp://127.0.0.1:8554/usbcam0",
+            has_audio=False,
+        )
+        self.assertIn("image2pipe", cmd_v)
+        self.assertNotIn("aac", cmd_v)
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        p = Path(tmp.name)
+        st = storage.StorageManager(etc_dir=str(p), data_var=str(p), share_paths="", accessible_paths="")
+        with mock.patch("stream_manager.scan_cameras", return_value={"cameras": [], "count": 0, "errors": [], "fingerprint": ""}):
+            streams = stream_manager.StreamManager(storage=st, ffmpeg_bin="/usr/bin/ffmpeg", socket_path="")
+        self.addCleanup(streams.shutdown)
+        auth = auth_manager.AuthManager(data_var=p)
+        agent = agent_manager.AgentManager(data_var=p)
+        ctx = srv_main.AppContext(
+            storage=st,
+            streams=streams,
+            auth=auth,
+            agent=agent,
+            www_dir=p,
+            gateway_prefix="/app/usb-camera",
+        )
+        srv = srv_main.ThreadingHTTPServer(("127.0.0.1", 0), srv_main.CameraHTTPHandler, ctx)
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+
+        # 1. No ALSA mic available -> 404
+        with mock.patch("audio_manager.discover_alsa_capture_devices", return_value=[]):
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            conn.request(
+                "GET",
+                "/app/usb-camera/api/audio/stream?device=auto",
+                headers={"X-Internal-Bridge-Token": auth.bridge_token},
+            )
+            resp = conn.getresponse()
+            _ = resp.read()
+            conn.close()
+            self.assertEqual(resp.status, 404)
+
+        # 2. Active channel pushes PCM -> 200 raw s16le stream with expected headers
+        fake_pcm = b"\x01\x02" * 800
+
+        class FakeAudioChannel:
+            device_id = "hw:1,0"
+
+            def subscribe(self, sub_id: str, callback=None, queue_maxsize: int = 60):
+                sub = audio_manager.AudioSubscriber(sub_id=sub_id, callback=callback, queue_maxsize=queue_maxsize)
+                sub.push(time.monotonic(), fake_pcm)
+                sub.close()
+                return sub
+
+            def unsubscribe(self, _sub_id: str) -> None:
+                pass
+
+        with mock.patch.object(streams.audio_manager, "get_or_create_channel", return_value=FakeAudioChannel()):
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            conn.request(
+                "GET",
+                "/app/usb-camera/api/audio/stream?device=hw:1,0",
+                headers={"X-Internal-Bridge-Token": auth.bridge_token},
+            )
+            resp = conn.getresponse()
+            body = resp.read()
+            fmt_hdr = resp.getheader("X-Audio-Format")
+            rate_hdr = resp.getheader("X-Audio-Rate")
+            conn.close()
+            self.assertEqual(resp.status, 200)
+            self.assertEqual(fmt_hdr, "s16le")
+            self.assertEqual(rate_hdr, "16000")
+            self.assertEqual(body, fake_pcm)
+
+    def test_camera_session_prebuffer_tuples_and_audio_lease_lifecycle(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        st = storage.StorageManager(etc_dir=tmp.name, data_var=tmp.name, share_paths="", accessible_paths="")
+        st.update_settings({"motion_enabled": True, "record_audio_enabled": True, "record_audio_device": "hw:1,0"})
+        ai_mgr = ai_detector.AiManager(data_var=Path(tmp.name))
+        aud_mgr = mock.MagicMock(spec=audio_manager.AudioManager)
+        sess = stream_manager.CameraSession(
+            device="/dev/video0",
+            camera_name="Cam0",
+            ffmpeg_bin="/usr/bin/ffmpeg",
+            storage=st,
+            encoder_resolver=lambda: {"encoder": "libx264", "device": ""},
+            ai_manager=ai_mgr,
+            audio_manager=aud_mgr,
+        )
+
+        # Prebuffer stores (ts_mono, jpeg) tuples and collect_alert_clip_frames unpacks bytes cleanly
+        with sess._lock:
+            sess._append_prebuffer_locked(b"\xff\xd8AAA\xff\xd9", 10.0)
+            sess._append_prebuffer_locked(b"\xff\xd8BBB\xff\xd9", 10.1)
+            sess._running = True
+            sess._sync_audio_lease_locked()
+        aud_mgr.acquire_lease.assert_called_once_with(sess._audio_lease_id, pref="hw:1,0")
+
+        with mock.patch("stream_manager.time.sleep", return_value=None):
+            with sess._lock:
+                sess._running = False
+            frames, est_fps = sess.collect_alert_clip_frames(total_sec=3)
+        self.assertEqual(frames, [b"\xff\xd8AAA\xff\xd9", b"\xff\xd8BBB\xff\xd9"])
+        self.assertGreaterEqual(est_fps, 5.0)
+
+        # Disabling record_audio_enabled releases the audio lease
+        sess.apply_settings({**st.get_settings(), "record_audio_enabled": False})
+        aud_mgr.release_lease.assert_called_with(sess._audio_lease_id)
+
+    def test_http_audio_stream_detects_disconnect_with_zero_pcm(self) -> None:
+        """B2 regression: client disconnect must trigger unsubscribe even when ALSA yields 0 PCM."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        p = Path(tmp.name)
+        st = storage.StorageManager(etc_dir=str(p), data_var=str(p), share_paths="", accessible_paths="")
+        with mock.patch("stream_manager.scan_cameras", return_value={"cameras": [], "count": 0, "errors": [], "fingerprint": ""}):
+            streams = stream_manager.StreamManager(storage=st, ffmpeg_bin="/usr/bin/ffmpeg", socket_path="")
+        self.addCleanup(streams.shutdown)
+        auth = auth_manager.AuthManager(data_var=p)
+        agent = agent_manager.AgentManager(data_var=p)
+        ctx = srv_main.AppContext(
+            storage=st,
+            streams=streams,
+            auth=auth,
+            agent=agent,
+            www_dir=p,
+            gateway_prefix="/app/usb-camera",
+        )
+        srv = srv_main.ThreadingHTTPServer(("127.0.0.1", 0), srv_main.CameraHTTPHandler, ctx)
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+
+        unsub_ev = threading.Event()
+
+        class SilentAudioChannel:
+            device_id = "hw:1,0"
+
+            def subscribe(self, sub_id: str, callback=None, queue_maxsize: int = 60):
+                return audio_manager.AudioSubscriber(sub_id=sub_id, callback=callback, queue_maxsize=queue_maxsize)
+
+            def unsubscribe(self, _sub_id: str) -> None:
+                unsub_ev.set()
+
+        with mock.patch.object(streams.audio_manager, "get_or_create_channel", return_value=SilentAudioChannel()):
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            conn.request(
+                "GET",
+                "/app/usb-camera/api/audio/stream?device=hw:1,0",
+                headers={"X-Internal-Bridge-Token": auth.bridge_token},
+            )
+            resp = conn.getresponse()
+            self.assertEqual(resp.status, 200)
+            # Close both response fp and connection so TCP FIN is actually sent
+            resp.close()
+            conn.close()
+            self.assertTrue(unsub_ev.wait(timeout=3.0), "Silent /api/audio/stream leaked subscriber after client disconnect")
+
+    def test_mp4_recorder_silent_mic_keeps_streaming_without_blocking(self) -> None:
+        """B1 regression: has_audio=True with 0 real PCM chunks must still produce a valid MP4 via silence keepalive."""
+        import shutil
+        import subprocess
+
+        ffmpeg_bin = shutil.which("ffmpeg")
+        ffprobe_bin = shutil.which("ffprobe")
+        if not ffmpeg_bin or not ffprobe_bin:
+            self.skipTest("ffmpeg/ffprobe not available in PATH")
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        st = storage.StorageManager(etc_dir=tmp.name, data_var=tmp.name, share_paths="", accessible_paths="")
+        loc = st.get_active_record_dir()
+
+        raw_mjpeg = subprocess.check_output(
+            [
+                ffmpeg_bin,
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=size=320x180:rate=15",
+                "-t",
+                "2",
+                "-q:v",
+                "6",
+                "-f",
+                "image2pipe",
+                "-vcodec",
+                "mjpeg",
+                "pipe:1",
+            ]
+        )
+        frames: list[bytes] = []
+        pos = 0
+        while True:
+            s = raw_mjpeg.find(b"\xff\xd8", pos)
+            if s < 0:
+                break
+            e = raw_mjpeg.find(b"\xff\xd9", s + 2)
+            if e < 0:
+                break
+            frames.append(raw_mjpeg[s : e + 2])
+            pos = e + 2
+        self.assertEqual(len(frames), 30)
+
+        class SilentChannel:
+            def subscribe(self, _sub_id: str, callback=None, queue_maxsize: int = 60):
+                return audio_manager.AudioSubscriber(sub_id=_sub_id, callback=callback, queue_maxsize=queue_maxsize)
+
+            def unsubscribe(self, _sub_id: str) -> None:
+                pass
+
+        t0 = time.monotonic()
+        rec = recorder.Mp4Recorder(
+            ffmpeg_bin=ffmpeg_bin,
+            device="/dev/video0",
+            camera_name="SilentMicCam",
+            trigger="manual",
+            loc=loc,
+            storage=st,
+            audio_channel=SilentChannel(),
+            encoder_cfg={"encoder": "libx264", "device": ""},
+            width=320,
+            height=180,
+            fps=15,
+        )
+        for i, f in enumerate(frames):
+            rec.push_frame(f, ts_mono=t0 + i / 15.0)
+        entry = rec.stop()
+        self.assertIsNotNone(entry)
+        probe = json.loads(
+            subprocess.check_output(
+                [
+                    ffprobe_bin,
+                    "-v",
+                    "error",
+                    "-count_frames",
+                    "-show_entries",
+                    "stream=codec_type,codec_name,nb_read_frames",
+                    "-of",
+                    "json",
+                    str(rec.filepath),
+                ]
+            ).decode("utf-8")
+        )
+        by_type = {s["codec_type"]: s for s in probe.get("streams", [])}
+        self.assertEqual(int(by_type["video"]["nb_read_frames"]), 30)
+        self.assertEqual(by_type["audio"]["codec_name"], "aac")
+
+    def test_mp4_recorder_hw_poll_exit_fallback_preserves_audio_prebuffer(self) -> None:
+        """M1 regression: hw encoder exit detected via poll() even without BrokenPipe, keeping >80 mixed prebuffer packets."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        st = storage.StorageManager(etc_dir=tmp.name, data_var=tmp.name, share_paths="", accessible_paths="")
+        loc = st.get_active_record_dir()
+
+        spawned_cmds: list[list[str]] = []
+        sw_written = bytearray()
+
+        class BufferedOkStdin:
+            def __init__(self, sink: bytearray | None = None) -> None:
+                self.sink = sink
+
+            def write(self, data: bytes) -> int:
+                if self.sink is not None:
+                    self.sink.extend(data)
+                return len(data)
+
+            def flush(self) -> None:
+                pass
+
+            def close(self) -> None:
+                pass
+
+        # Simulate VAAPI process exiting after 10 frames while pipe buffer still accepts writes
+        hw_proc = mock.MagicMock()
+        hw_proc.stdin = BufferedOkStdin()
+        hw_proc.stderr = io.BytesIO(b"vaapi encode error\n")
+        hw_proc.returncode = 1
+        poll_calls = {"n": 0}
+
+        def hw_poll():
+            poll_calls["n"] += 1
+            return None if poll_calls["n"] <= 10 else 1
+
+        hw_proc.poll.side_effect = hw_poll
+
+        sw_proc = mock.MagicMock()
+        sw_proc.stdin = BufferedOkStdin(sw_written)
+        sw_proc.stderr = io.BytesIO(b"")
+        sw_proc.returncode = 0
+        sw_proc.poll.return_value = 0
+
+        def fake_popen(cmd, **_kwargs):
+            spawned_cmds.append(list(cmd))
+            return hw_proc if len(spawned_cmds) == 1 else sw_proc
+
+        fake_jpeg = b"\xff\xd8\xff\xc0\x00\x0b\x08\x00\xf0\x01\x40\x01\x01\x11\x00\xff\xd9"
+        # 15 video frames + 75 audio chunks = 90 packets (> old 80-packet cap)
+        pre_v = [(100.0 + i * 0.1, fake_jpeg) for i in range(15)]
+        pre_a = [(100.0 + i * 0.02, b"\x01\x02" * 800) for i in range(75)]
+
+        with mock.patch("recorder.subprocess.Popen", side_effect=fake_popen):
+            rec = recorder.Mp4Recorder(
+                ffmpeg_bin="/usr/bin/ffmpeg",
+                device="/dev/video0",
+                camera_name="Cam",
+                trigger="motion",
+                loc=loc,
+                storage=st,
+                prebuffer_frames=pre_v,
+                prebuffer_audio=pre_a,
+                encoder_cfg={"encoder": "h264_vaapi", "device": "/dev/dri/renderD128"},
+                width=320,
+                height=240,
+            )
+            deadline = time.time() + 2.0
+            while time.time() < deadline and rec.encoder != "libx264":
+                time.sleep(0.02)
+            rec.stop()
+
+        self.assertEqual(len(spawned_cmds), 2)
+        self.assertEqual(rec.encoder, "libx264")
+        # All 15 prebuffer video frames must have been replayed to libx264 (not wiped at packet 80)
+        self.assertGreaterEqual(bytes(sw_written).count(fake_jpeg), 15)
 
 
 if __name__ == "__main__":

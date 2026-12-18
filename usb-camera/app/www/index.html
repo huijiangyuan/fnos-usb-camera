@@ -772,6 +772,27 @@
                   </div>
                 </div>
               </div>
+
+              <div class="setting-group">
+                <div class="group-label">录像同步收音 (ALSA)</div>
+                <div class="setting-row">
+                  <div class="setting-copy">
+                    <div class="setting-title">录像同步采集麦克风音频</div>
+                    <div class="muted small">手动、移动侦测、AI 与定时录像自动合入 AAC 音轨，与应用内 RTSP 共用同一采集通道不冲突；无录制与布防时保持 0 占用。</div>
+                  </div>
+                  <label class="switch">
+                    <input type="checkbox" id="chkRecordAudioEnabled" />
+                    <span class="slider"></span>
+                  </label>
+                </div>
+
+                <div class="field-block" id="wrapRecordAudioDevice" hidden>
+                  <label for="selRecordAudioDevice">ALSA 音频输入设备</label>
+                  <select id="selRecordAudioDevice">
+                    <option value="auto">自动探测首个可用麦克风 (auto)</option>
+                  </select>
+                </div>
+              </div>
             </section>
 
             <!-- Section 2: GPU & Hardware Acceleration -->
@@ -1244,7 +1265,7 @@
                 <div class="setting-row setting-row-sep">
                   <div class="setting-copy">
                     <div class="setting-title">RTSP 同步采集麦克风音频 (ALSA)</div>
-                    <div class="muted small">仅当摄像头自带可用麦克风时开启，推流时编码为 AAC 音频轨。</div>
+                    <div class="muted small">仅当摄像头或主机接有可用麦克风时开启；通过应用内统一音频通道复用，与本地录像同时开启不冲突。</div>
                   </div>
                   <label class="switch">
                     <input type="checkbox" id="chkRtspAudioEnabled" />

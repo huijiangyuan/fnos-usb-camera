@@ -6,6 +6,7 @@ from collections import deque
 import os
 import queue
 import select
+import struct
 import subprocess
 import threading
 import time
@@ -13,8 +14,164 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
+from diag_logger import log_debug_event
 from gpu_manager import build_hw_env
 from storage import StorageLocation, StorageManager, scale_jpeg_bytes
+
+AUDIO_SAMPLE_RATE = 16000
+AUDIO_CHANNELS = 1
+AUDIO_SILENCE_100MS = b"\x00" * (AUDIO_SAMPLE_RATE * AUDIO_CHANNELS * 2 // 10)  # 3200B = 100ms (>1 AAC frame)
+
+_JPEG_SOF_MARKERS = {
+    0xC0, 0xC1, 0xC2, 0xC3,
+    0xC5, 0xC6, 0xC7,
+    0xC9, 0xCA, 0xCB,
+    0xCD, 0xCE, 0xCF,
+}
+
+
+def parse_jpeg_size(jpeg_bytes: bytes) -> tuple[int, int]:
+    """Parse (width, height) from JPEG SOF header without external dependencies."""
+    n = len(jpeg_bytes)
+    if n < 4 or jpeg_bytes[0] != 0xFF or jpeg_bytes[1] != 0xD8:
+        return 0, 0
+    pos = 2
+    while pos + 4 <= n:
+        if jpeg_bytes[pos] != 0xFF:
+            pos += 1
+            continue
+        while pos < n and jpeg_bytes[pos] == 0xFF:
+            pos += 1
+        if pos >= n:
+            break
+        marker = jpeg_bytes[pos]
+        pos += 1
+        if marker in (0xD8, 0xD9) or (0xD0 <= marker <= 0xD7) or marker == 0x01:
+            continue
+        if marker == 0xDA:  # Start of Scan — no SOF beyond here
+            break
+        if pos + 2 > n:
+            break
+        seg_len = (jpeg_bytes[pos] << 8) | jpeg_bytes[pos + 1]
+        if seg_len < 2 or pos + seg_len > n:
+            break
+        if marker in _JPEG_SOF_MARKERS and seg_len >= 7:
+            height, width = struct.unpack(">HH", jpeg_bytes[pos + 3 : pos + 7])
+            if width > 0 and height > 0:
+                return int(width), int(height)
+        pos += seg_len
+    return 0, 0
+
+
+def _ebml_vint_size(n: int) -> bytes:
+    if n < 0x7F:
+        return bytes([0x80 | n])
+    if n < 0x3FFF:
+        return struct.pack(">H", 0x4000 | n)
+    if n < 0x1FFFFF:
+        return struct.pack(">I", 0x200000 | n)[1:]
+    if n < 0x0FFFFFFF:
+        return struct.pack(">I", 0x10000000 | n)
+    raise ValueError(f"EBML payload too large: {n}")
+
+
+def _ebml_el(eid: bytes, payload: bytes) -> bytes:
+    return eid + _ebml_vint_size(len(payload)) + payload
+
+
+def _ebml_uint(eid: bytes, val: int) -> bytes:
+    b = b"\x00" if val <= 0 else val.to_bytes((val.bit_length() + 7) // 8, "big")
+    return _ebml_el(eid, b)
+
+
+def _ebml_float64(eid: bytes, val: float) -> bytes:
+    return _ebml_el(eid, struct.pack(">d", float(val)))
+
+
+class MkvStreamMuxer:
+    """Minimal pure-Python Matroska streaming muxer for V_MJPEG + optional A_PCM/INT/LIT with ms PTS."""
+
+    def __init__(
+        self,
+        width: int,
+        height: int,
+        has_audio: bool = False,
+        sample_rate: int = AUDIO_SAMPLE_RATE,
+        channels: int = AUDIO_CHANNELS,
+    ) -> None:
+        self.width = max(16, int(width or 1280))
+        self.height = max(16, int(height or 720))
+        self.has_audio = bool(has_audio)
+        self.sample_rate = int(sample_rate or AUDIO_SAMPLE_RATE)
+        self.channels = int(channels or AUDIO_CHANNELS)
+        self._cluster_ts: int | None = None
+
+    def header(self) -> bytes:
+        ebml_hdr = _ebml_el(
+            b"\x1a\x45\xdf\xa3",
+            _ebml_uint(b"\x42\x86", 1)
+            + _ebml_uint(b"\x42\xf7", 1)
+            + _ebml_uint(b"\x42\xf2", 4)
+            + _ebml_uint(b"\x42\xf3", 8)
+            + _ebml_el(b"\x42\x82", b"matroska")
+            + _ebml_uint(b"\x42\x87", 4)
+            + _ebml_uint(b"\x42\x85", 2),
+        )
+        # Segment with unknown size (streaming mode)
+        seg_hdr = b"\x18\x53\x80\x67\x01\xff\xff\xff\xff\xff\xff\xff"
+        info = _ebml_el(
+            b"\x15\x49\xa9\x66",
+            _ebml_uint(b"\x2a\xd7\xb1", 1_000_000)  # TimecodeScale = 1ms
+            + _ebml_el(b"\x4d\x80", b"fnos-usb-camera"),
+        )
+        v_video = _ebml_el(
+            b"\xe0",
+            _ebml_uint(b"\xb0", self.width) + _ebml_uint(b"\xba", self.height),
+        )
+        track1 = _ebml_el(
+            b"\xae",
+            _ebml_uint(b"\xd7", 1)
+            + _ebml_uint(b"\x73\xc5", 1)
+            + _ebml_uint(b"\x83", 1)  # Video
+            + _ebml_el(b"\x86", b"V_MJPEG")
+            + v_video,
+        )
+        tracks_payload = track1
+        if self.has_audio:
+            a_info = _ebml_el(
+                b"\xe1",
+                _ebml_float64(b"\xb5", float(self.sample_rate))
+                + _ebml_uint(b"\x9f", self.channels)
+                + _ebml_uint(b"\x62\x64", 16),
+            )
+            track2 = _ebml_el(
+                b"\xae",
+                _ebml_uint(b"\xd7", 2)
+                + _ebml_uint(b"\x73\xc5", 2)
+                + _ebml_uint(b"\x83", 2)  # Audio
+                + _ebml_el(b"\x86", b"A_PCM/INT/LIT")
+                + a_info,
+            )
+            tracks_payload += track2
+        tracks = _ebml_el(b"\x16\x54\xae\x6b", tracks_payload)
+        return ebml_hdr + seg_hdr + info + tracks
+
+    def packet(self, track_num: int, pts_ms: int, payload: bytes) -> bytes:
+        pts_ms = max(0, int(pts_ms))
+        out = bytearray()
+        if (
+            self._cluster_ts is None
+            or pts_ms < self._cluster_ts - 5000
+            or (pts_ms - self._cluster_ts) >= 20000
+        ):
+            self._cluster_ts = pts_ms
+            # Cluster with unknown size + Cluster Timecode
+            out.extend(b"\x1f\x43\xb6\x75\x01\xff\xff\xff\xff\xff\xff\xff")
+            out.extend(_ebml_uint(b"\xe7", self._cluster_ts))
+        rel = max(-32768, min(32767, pts_ms - self._cluster_ts))
+        block = bytes([0x80 | track_num]) + struct.pack(">hB", rel, 0x80) + payload
+        out.extend(_ebml_el(b"\xa3", block))
+        return bytes(out)
 
 
 def _point_in_polygon(x: float, y: float, poly: list[list[float]]) -> bool:
@@ -350,7 +507,7 @@ class MotionDetector:
 
 
 class Mp4Recorder:
-    """Writes JPEG frames into a crash-safe fragmented MP4 using selected GPU/CPU encoder."""
+    """Writes timestamped JPEG frames (+ optional PCM audio) into a crash-safe fragmented MP4."""
 
     def __init__(
         self,
@@ -360,21 +517,33 @@ class Mp4Recorder:
         trigger: str,
         loc: StorageLocation,
         storage: StorageManager,
-        prebuffer_frames: list[bytes] | None = None,
+        prebuffer_frames: list[Any] | None = None,
         encoder_cfg: dict[str, Any] | None = None,
+        prebuffer_audio: list[tuple[float, bytes]] | None = None,
+        audio_channel: Any | None = None,
+        width: int = 0,
+        height: int = 0,
+        fps: int = 15,
     ) -> None:
         self.ffmpeg_bin = ffmpeg_bin
         self.device = device
         self.camera_name = camera_name
-        self.trigger = trigger  # "manual" | "motion" | "ai"
+        self.trigger = trigger  # "manual" | "motion" | "ai" | "schedule"
         self.loc = loc
         self.storage = storage
+        self.width = int(width or 0)
+        self.height = int(height or 0)
+        self.fps = max(1, int(fps or 15))
 
         cfg = encoder_cfg or {"encoder": "libx264", "device": ""}
         self.encoder = str(cfg.get("encoder") or "libx264")
-        enc_dev = str(cfg.get("device") or "")
+        self._enc_dev = str(cfg.get("device") or "")
+        self._audio_channel = audio_channel
+        self._audio_sub_id = ""
+        self.has_audio = bool(audio_channel is not None or prebuffer_audio)
 
         now_ts = time.time()
+        trigger_mono = time.monotonic()
         dt = datetime.fromtimestamp(now_ts)
         prefix = (
             "SCH"
@@ -399,31 +568,86 @@ class Mp4Recorder:
         self.start_ts = now_ts
         self.date_str = dt.strftime("%Y-%m-%d")
         self._thumb_saved = False
-        self._queue: queue.Queue[bytes | None] = queue.Queue(maxsize=90)
+        self._queue: queue.Queue[tuple[int, float, bytes] | None] = queue.Queue(maxsize=240)
         self._stop_event = threading.Event()
+        self._proc_lock = threading.Lock()
         self._proc: subprocess.Popen[bytes] | None = None
         self._writer_thread: threading.Thread | None = None
         self._frames_written = 0
+        self._audio_chunks_written = 0
         self._closed = False
+        self._fallback_attempted = False
 
         self._ai_lock = threading.Lock()
         self._ai_tags: set[str] = set()
         self._ai_confidence: float = 0.0
 
-        cmd, proc_env = self.build_command(self.ffmpeg_bin, self.encoder, enc_dev, self.filepath)
-        self._proc = subprocess.Popen(
+        # Normalize prebuffer video frames (supports both [(ts_mono, jpeg), ...] and legacy [jpeg, ...])
+        pre_video: list[tuple[float, bytes]] = []
+        if prebuffer_frames:
+            n_pre = len(prebuffer_frames)
+            step = 1.0 / float(self.fps)
+            for idx, item in enumerate(prebuffer_frames):
+                if isinstance(item, tuple) and len(item) == 2:
+                    ts_val, frame_b = float(item[0]), item[1]
+                else:
+                    ts_val = trigger_mono - (n_pre - idx) * step
+                    frame_b = item
+                if frame_b:
+                    pre_video.append((ts_val, frame_b))
+
+        self._initial_packets: list[tuple[float, int, bytes]] = []
+        self._origin_mono: float | None = None
+        self._prebuffer_span_sec: float = 0.0
+
+        if pre_video:
+            first_v_ts = pre_video[0][0]
+            self._origin_mono = first_v_ts
+            self._prebuffer_span_sec = min(15.0, max(0.0, trigger_mono - first_v_ts))
+            self._save_thumb_once(pre_video[0][1])
+            for ts_v, fb in pre_video:
+                self._initial_packets.append((ts_v, 1, fb))
+            if prebuffer_audio:
+                min_a_ts = first_v_ts - 0.1
+                for ts_a, ab in prebuffer_audio:
+                    if ab and ts_a >= min_a_ts:
+                        self._initial_packets.append((ts_a, 2, ab))
+                        if ts_a < self._origin_mono:
+                            self._origin_mono = ts_a
+        elif prebuffer_audio:
+            for ts_a, ab in prebuffer_audio:
+                if ab:
+                    self._initial_packets.append((ts_a, 2, ab))
+
+        self._initial_packets.sort(key=lambda item: (item[0], item[1]))
+
+        self._proc = self._spawn_ffmpeg(self.encoder, self._enc_dev)
+        if self._audio_channel is not None:
+            self._audio_sub_id = f"rec:{self.filename}:{id(self)}"
+            try:
+                self._audio_channel.subscribe(self._audio_sub_id, callback=self.push_audio)
+            except Exception as exc:
+                log_debug_event("record", f"audio subscribe failed {self.filename}: {exc}")
+                self._audio_sub_id = ""
+
+        self._writer_thread = threading.Thread(target=self._writer_loop, daemon=True)
+        self._writer_thread.start()
+
+    def _spawn_ffmpeg(self, encoder: str, enc_dev: str) -> subprocess.Popen[bytes]:
+        cmd, proc_env = self.build_command(
+            self.ffmpeg_bin,
+            encoder,
+            enc_dev,
+            self.filepath,
+            has_audio=self.has_audio,
+        )
+        return subprocess.Popen(
             cmd,
             stdin=subprocess.PIPE,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
             env=proc_env,
         )
-        self._writer_thread = threading.Thread(target=self._writer_loop, daemon=True)
-        self._writer_thread.start()
-
-        if prebuffer_frames:
-            for frame in prebuffer_frames:
-                self.push_frame(frame)
 
     @staticmethod
     def build_command(
@@ -431,6 +655,7 @@ class Mp4Recorder:
         encoder: str,
         enc_dev: str,
         filepath: Path,
+        has_audio: bool = False,
     ) -> tuple[list[str], dict[str, str] | None]:
         cmd = [ffmpeg_bin, "-hide_banner", "-loglevel", "error", "-y"]
         proc_env: dict[str, str] | None = None
@@ -442,18 +667,52 @@ class Mp4Recorder:
             cmd.extend(["-init_hw_device", f"qsv=hw:{enc_dev}", "-filter_hw_device", "hw"])
             proc_env = build_hw_env()
 
-        cmd.extend(["-use_wallclock_as_timestamps", "1", "-f", "image2pipe", "-vcodec", "mjpeg", "-i", "pipe:0"])
+        cmd.extend(
+            [
+                "-fflags",
+                "+genpts",
+                "-probesize",
+                "131072",
+                "-analyzeduration",
+                "300000",
+                "-f",
+                "matroska",
+                "-i",
+                "pipe:0",
+            ]
+        )
+        cmd.extend(["-map", "0:v:0"])
+        if has_audio:
+            cmd.extend(["-map", "0:a:0?"])
 
         if encoder == "h264_vaapi" and enc_dev:
-            cmd.extend(["-vf", "format=nv12,hwupload", "-c:v", "h264_vaapi", "-qp", "24"])
+            cmd.extend(["-vf", "format=nv12,hwupload", "-c:v", "h264_vaapi", "-qp", "24", "-g", "60"])
         elif encoder == "h264_qsv" and enc_dev:
-            cmd.extend(["-vf", "format=nv12,hwupload=extra_hw_frames=64", "-c:v", "h264_qsv", "-global_quality", "24"])
+            cmd.extend(["-vf", "format=nv12,hwupload=extra_hw_frames=64", "-c:v", "h264_qsv", "-global_quality", "24", "-g", "60"])
         elif encoder == "h264_nvenc":
-            cmd.extend(["-c:v", "h264_nvenc", "-preset", "p4", "-cq", "24", "-pix_fmt", "yuv420p"])
+            cmd.extend(["-c:v", "h264_nvenc", "-preset", "p4", "-cq", "24", "-g", "60", "-pix_fmt", "yuv420p"])
         else:
-            cmd.extend(["-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-threads", "2", "-pix_fmt", "yuv420p"])
+            cmd.extend(["-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-g", "60", "-threads", "2", "-pix_fmt", "yuv420p"])
 
-        cmd.extend(["-movflags", "+frag_keyframe+empty_moov+default_base_moof", str(filepath)])
+        cmd.extend(["-vsync", "passthrough"])
+
+        if has_audio:
+            cmd.extend(
+                [
+                    "-af",
+                    "aresample=async=1000:first_pts=0",
+                    "-c:a",
+                    "aac",
+                    "-b:a",
+                    "64k",
+                    "-ar",
+                    str(AUDIO_SAMPLE_RATE),
+                    "-ac",
+                    str(AUDIO_CHANNELS),
+                ]
+            )
+
+        cmd.extend(["-movflags", "+frag_keyframe+empty_moov+default_base_moof", "-flush_packets", "1", str(filepath)])
         return cmd, proc_env
 
     def add_ai_detections(self, tags: list[str], detections: list[dict[str, Any]]) -> None:
@@ -466,52 +725,274 @@ class Mp4Recorder:
                 if sc > self._ai_confidence:
                     self._ai_confidence = sc
 
-    def push_frame(self, jpeg_bytes: bytes) -> None:
-        if self._closed or self._stop_event.is_set() or not jpeg_bytes:
+    def _save_thumb_once(self, jpeg_bytes: bytes) -> None:
+        if self._thumb_saved or not jpeg_bytes:
             return
-        if not self._thumb_saved:
-            self._thumb_saved = True
-            try:
-                self.thumb_path.write_bytes(jpeg_bytes)
-            except OSError:
-                pass
-            if len(jpeg_bytes) > 64 * 1024:
-                threading.Thread(
-                    target=scale_jpeg_bytes,
-                    args=(self.ffmpeg_bin, jpeg_bytes, self.thumb_path, 480),
-                    daemon=True,
-                ).start()
+        self._thumb_saved = True
         try:
-            self._queue.put_nowait(jpeg_bytes)
+            self.thumb_path.write_bytes(jpeg_bytes)
+        except OSError:
+            pass
+        if len(jpeg_bytes) > 64 * 1024:
+            threading.Thread(
+                target=scale_jpeg_bytes,
+                args=(self.ffmpeg_bin, jpeg_bytes, self.thumb_path, 480),
+                daemon=True,
+            ).start()
+
+    def _enqueue_packet(self, item: tuple[int, float, bytes]) -> None:
+        try:
+            self._queue.put_nowait(item)
         except queue.Full:
             try:
                 self._queue.get_nowait()
-                self._queue.put_nowait(jpeg_bytes)
-            except queue.Empty:
+                self._queue.put_nowait(item)
+            except (queue.Empty, queue.Full):
                 pass
 
+    def push_frame(self, jpeg_bytes: bytes, ts_mono: float | None = None) -> None:
+        if self._closed or self._stop_event.is_set() or not jpeg_bytes:
+            return
+        self._save_thumb_once(jpeg_bytes)
+        ts = time.monotonic() if ts_mono is None else float(ts_mono)
+        self._enqueue_packet((1, ts, jpeg_bytes))
+
+    def push_audio(self, ts_mono: float, pcm_bytes: bytes) -> None:
+        if self._closed or self._stop_event.is_set() or not self.has_audio or not pcm_bytes:
+            return
+        self._enqueue_packet((2, float(ts_mono), pcm_bytes))
+
+    def _read_proc_stderr(self, proc: subprocess.Popen[bytes] | None) -> str:
+        if not proc or not proc.stderr:
+            return ""
+        try:
+            raw = proc.stderr.read(2048)
+            if isinstance(raw, bytes):
+                return raw.decode("utf-8", errors="ignore").strip()[-300:]
+            return str(raw).strip()[-300:]
+        except Exception:
+            return ""
+
+    def _fallback_to_libx264(
+        self,
+        mux_w: int,
+        mux_h: int,
+        replay_packets: list[tuple[int, int, bytes]],
+    ) -> tuple[subprocess.Popen[bytes], MkvStreamMuxer] | None:
+        if self._stop_event.is_set():
+            return None
+        with self._proc_lock:
+            if self._stop_event.is_set():
+                return None
+            old_proc = self._proc
+        err_text = ""
+        if old_proc is not None:
+            try:
+                if old_proc.stdin:
+                    old_proc.stdin.close()
+            except OSError:
+                pass
+            try:
+                old_proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                old_proc.kill()
+                try:
+                    old_proc.wait(timeout=1)
+                except subprocess.TimeoutExpired:
+                    pass
+            err_text = self._read_proc_stderr(old_proc)
+            if old_proc.stderr:
+                try:
+                    old_proc.stderr.close()
+                except OSError:
+                    pass
+
+        log_debug_event(
+            "record",
+            f"hw encoder {self.encoder} failed early for {self.filename}, falling back to libx264: {err_text}",
+        )
+        self.encoder = "libx264"
+        self._enc_dev = ""
+        self._fallback_attempted = True
+        try:
+            with self._proc_lock:
+                if self._stop_event.is_set():
+                    return None
+                new_proc = self._spawn_ffmpeg("libx264", "")
+                self._proc = new_proc
+            new_mux = MkvStreamMuxer(width=mux_w, height=mux_h, has_audio=self.has_audio)
+            assert new_proc.stdin is not None
+            new_proc.stdin.write(new_mux.header())
+            for trk, pts_ms, payload in replay_packets:
+                new_proc.stdin.write(new_mux.packet(trk, pts_ms, payload))
+            new_proc.stdin.flush()
+            return new_proc, new_mux
+        except Exception as exc:
+            log_debug_event("record", f"libx264 fallback failed for {self.filename}: {exc}")
+            return None
+
     def _writer_loop(self) -> None:
-        proc = self._proc
+        with self._proc_lock:
+            proc = self._proc
         if not proc or not proc.stdin:
             return
+
+        mux: MkvStreamMuxer | None = None
+        mux_w = self.width
+        mux_h = self.height
+        origin_mono = self._origin_mono
+        last_v_pts_ms = -1
+        audio_end_pts_ms = 0
+        any_audio_written = False
+        pending_audio: deque[tuple[float, bytes]] = deque(maxlen=40)
+        replay_packets: list[tuple[int, int, bytes]] = []
+        replay_bytes = 0
+        max_replay_bytes = 4 * 1024 * 1024
+        has_initial_audio = any(t == 2 for _, t, _ in self._initial_packets)
+
+        def _pcm_duration_ms(pcm: bytes) -> int:
+            # 16kHz * 1ch * 2B = 32 bytes/ms
+            return max(1, len(pcm) // (AUDIO_SAMPLE_RATE * AUDIO_CHANNELS * 2 // 1000))
+
+        def write_packet(trk: int, ts_mono: float, payload: bytes) -> bool:
+            nonlocal proc, mux, mux_w, mux_h, origin_mono, last_v_pts_ms, audio_end_pts_ms, any_audio_written
+            if mux is None:
+                if trk == 2:
+                    pending_audio.append((ts_mono, payload))
+                    return True
+                # First video frame determines exact pixel dimensions and opens Matroska stream
+                jw, jh = parse_jpeg_size(payload)
+                mux_w = jw or self.width or 1280
+                mux_h = jh or self.height or 720
+                if origin_mono is None:
+                    origin_mono = ts_mono
+                    if pending_audio and pending_audio[0][0] < origin_mono:
+                        origin_mono = max(ts_mono - 0.5, pending_audio[0][0])
+                mux = MkvStreamMuxer(width=mux_w, height=mux_h, has_audio=self.has_audio)
+                try:
+                    assert proc is not None and proc.stdin is not None
+                    proc.stdin.write(mux.header())
+                    if self.encoder != "libx264" and not self._fallback_attempted:
+                        proc.stdin.flush()
+                        if proc.poll() is not None:
+                            raise BrokenPipeError("hw encoder exited on header")
+                except (BrokenPipeError, OSError):
+                    if self.encoder != "libx264" and not self._fallback_attempted and not self._stop_event.is_set():
+                        res = self._fallback_to_libx264(mux_w, mux_h, [])
+                        if res is None:
+                            return False
+                        proc, mux = res
+                    else:
+                        return False
+                # Flush any audio that arrived just before the first video frame
+                if pending_audio:
+                    for a_ts, a_pcm in list(pending_audio):
+                        if a_ts >= origin_mono - 0.05:
+                            raw_a = max(0, int(round((a_ts - origin_mono) * 1000)))
+                            a_pts = max(raw_a, audio_end_pts_ms) if any_audio_written else raw_a
+                            if not _emit(2, a_pts, a_pcm):
+                                return False
+                            audio_end_pts_ms = a_pts + _pcm_duration_ms(a_pcm)
+                            any_audio_written = True
+                    pending_audio.clear()
+                elif self.has_audio and not has_initial_audio:
+                    # Seed 100ms silence (>1 AAC frame) so ffmpeg initializes audio filtergraph immediately
+                    if not _emit(2, 0, AUDIO_SILENCE_100MS):
+                        return False
+                    audio_end_pts_ms = 100
+                    any_audio_written = True
+
+            assert origin_mono is not None
+            raw_pts = max(0, int(round((ts_mono - origin_mono) * 1000)))
+            if trk == 1:
+                pts_ms = max(raw_pts, last_v_pts_ms + 1)
+                last_v_pts_ms = pts_ms
+                if not _emit(1, pts_ms, payload):
+                    return False
+                # Keep audio track advancing during prolonged mic silence/disconnect so fragmented MP4 never stalls
+                if self.has_audio and (not any_audio_written or (pts_ms - audio_end_pts_ms) >= 500):
+                    keep_pts = max(audio_end_pts_ms, pts_ms - 100) if any_audio_written else 0
+                    if not _emit(2, keep_pts, AUDIO_SILENCE_100MS):
+                        return False
+                    audio_end_pts_ms = keep_pts + 100
+                    any_audio_written = True
+                return True
+
+            a_pts = max(raw_pts, audio_end_pts_ms) if any_audio_written else raw_pts
+            if not _emit(2, a_pts, payload):
+                return False
+            audio_end_pts_ms = a_pts + _pcm_duration_ms(payload)
+            any_audio_written = True
+            return True
+
+        def _emit(trk: int, pts_ms: int, payload: bytes) -> bool:
+            nonlocal proc, mux, replay_bytes
+            assert mux is not None and proc is not None and proc.stdin is not None
+            hw_watching = self.encoder != "libx264" and not self._fallback_attempted
+            if hw_watching:
+                if self._frames_written < 20:
+                    if replay_bytes + len(payload) <= max_replay_bytes:
+                        replay_packets.append((trk, pts_ms, payload))
+                        replay_bytes += len(payload)
+                elif replay_packets:
+                    replay_packets.clear()
+                    replay_bytes = 0
+            try:
+                proc.stdin.write(mux.packet(trk, pts_ms, payload))
+                if hw_watching and trk == 1 and self._frames_written < 20:
+                    proc.stdin.flush()
+                    if proc.poll() is not None:
+                        raise BrokenPipeError(f"hw encoder exited early rc={proc.returncode}")
+                if trk == 1:
+                    self._frames_written += 1
+                else:
+                    self._audio_chunks_written += 1
+                return True
+            except (BrokenPipeError, OSError):
+                if (
+                    self.encoder != "libx264"
+                    and not self._fallback_attempted
+                    and self._frames_written < 20
+                    and not self._stop_event.is_set()
+                ):
+                    res = self._fallback_to_libx264(mux_w, mux_h, replay_packets)
+                    if res is not None:
+                        proc, mux = res
+                        self._frames_written = sum(1 for t, _, _ in replay_packets if t == 1)
+                        self._audio_chunks_written = sum(1 for t, _, _ in replay_packets if t == 2)
+                        replay_packets.clear()
+                        replay_bytes = 0
+                        return True
+                return False
+
         try:
+            # Drain all prebuffer packets first so prebuffer frames & audio are never dropped
+            for ts_mono, trk, payload in self._initial_packets:
+                if not write_packet(trk, ts_mono, payload):
+                    return
+            self._initial_packets.clear()
+
             while True:
                 item = self._queue.get()
                 if item is None:
                     break
-                proc.stdin.write(item)
-                self._frames_written += 1
+                trk, ts_mono, payload = item
+                if not write_packet(trk, ts_mono, payload):
+                    break
         except (BrokenPipeError, OSError):
             pass
         finally:
-            try:
-                proc.stdin.flush()
-            except OSError:
-                pass
-            try:
-                proc.stdin.close()
-            except OSError:
-                pass
+            with self._proc_lock:
+                cur_proc = self._proc
+            if cur_proc and cur_proc.stdin:
+                try:
+                    cur_proc.stdin.flush()
+                except OSError:
+                    pass
+                try:
+                    cur_proc.stdin.close()
+                except OSError:
+                    pass
 
     def stop(self) -> dict[str, Any] | None:
         if self._closed:
@@ -519,24 +1000,62 @@ class Mp4Recorder:
         self._closed = True
         self._stop_event.set()
         try:
-            self._queue.put(None, timeout=1)
-        except queue.Full:
-            pass
-
-        if self._writer_thread and self._writer_thread.is_alive():
-            self._writer_thread.join(timeout=4)
-
-        proc = self._proc
-        if proc:
-            try:
-                proc.wait(timeout=6)
-            except subprocess.TimeoutExpired:
-                proc.terminate()
+            if self._audio_channel is not None and self._audio_sub_id:
                 try:
-                    proc.wait(timeout=3)
+                    self._audio_channel.unsubscribe(self._audio_sub_id)
+                except Exception:
+                    pass
+                self._audio_sub_id = ""
+
+            try:
+                self._queue.put(None, timeout=1)
+            except queue.Full:
+                try:
+                    self._queue.get_nowait()
+                    self._queue.put_nowait(None)
+                except (queue.Empty, queue.Full):
+                    pass
+
+            if self._writer_thread and self._writer_thread.is_alive():
+                self._writer_thread.join(timeout=4)
+
+            with self._proc_lock:
+                proc = self._proc
+            if proc:
+                try:
+                    proc.wait(timeout=6)
                 except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait(timeout=2)
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=2)
+                if proc.returncode not in (0, None):
+                    err_text = self._read_proc_stderr(proc)
+                    if err_text:
+                        log_debug_event("record", f"ffmpeg exit={proc.returncode} file={self.filename}: {err_text}")
+                if proc.stderr:
+                    try:
+                        proc.stderr.close()
+                    except OSError:
+                        pass
+            with self._proc_lock:
+                latest_proc = self._proc
+            if latest_proc is not None and latest_proc is not proc and latest_proc.poll() is None:
+                latest_proc.terminate()
+                try:
+                    latest_proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    latest_proc.kill()
+                    latest_proc.wait(timeout=1)
+        finally:
+            if self._audio_channel is not None and self._audio_sub_id:
+                try:
+                    self._audio_channel.unsubscribe(self._audio_sub_id)
+                except Exception:
+                    pass
+                self._audio_sub_id = ""
 
         end_ts = time.time()
         if not self.filepath.exists() or self.filepath.stat().st_size == 0:
@@ -573,7 +1092,7 @@ class Mp4Recorder:
             "date": self.date_str,
             "start_ts": round(self.start_ts, 3),
             "end_ts": round(end_ts, 3),
-            "duration": round(max(1.0, end_ts - self.start_ts), 1),
+            "duration": round(max(1.0, (end_ts - self.start_ts) + self._prebuffer_span_sec), 1),
             "size_bytes": size_bytes,
             "has_thumb": self.thumb_path.exists(),
         }
@@ -587,6 +1106,7 @@ class Mp4Recorder:
             "active": not self._closed,
             "trigger": self.trigger,
             "encoder": self.encoder,
+            "has_audio": self.has_audio,
             "ai_tags": ai_tags,
             "filename": self.filename,
             "dir_id": self.loc.id,
