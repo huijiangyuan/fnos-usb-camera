@@ -18,19 +18,39 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Set up Node.js 20
+      - name: Set up Node.js 22
         uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          node-version: "22"
 
       - name: Compile Python server modules
-        run: python3 -m py_compile usb-camera/app/server/*.py
+        run: python3 -m py_compile usb-camera/app/server/*.py scripts/bump_version.py
+
+      - name: Verify version consistency
+        run: python3 scripts/bump_version.py --check
 
       - name: Run unit tests
         run: python3 -m unittest discover -s tests -v
 
-      - name: Check frontend JavaScript syntax
-        run: node --check usb-camera/app/www/app.js
+      - name: Check frontend JavaScript syntax & DOM consistency
+        run: |
+          for f in usb-camera/app/www/app.js usb-camera/app/www/js/*.js; do
+            node --check "$f"
+          done
+          python3 - <<'EOF'
+          import re
+          from pathlib import Path
+          css = Path("usb-camera/app/www/styles.css").read_text(encoding="utf-8")
+          assert css.count("{") == css.count("}"), "CSS braces mismatch"
+          html = Path("usb-camera/app/www/index.html").read_text(encoding="utf-8")
+          html_ids = set(re.findall(r'\bid="([^"]+)"', html))
+          js_ids = set()
+          for p in [Path("usb-camera/app/www/app.js"), *sorted(Path("usb-camera/app/www/js").glob("*.js"))]:
+              js_ids.update(re.findall(r'\$\("([^"]+)"\)', p.read_text(encoding="utf-8")))
+          missing = sorted(js_ids - html_ids)
+          assert not missing, f"Missing HTML IDs referenced in JS: {missing}"
+          print(f"OK: {len(js_ids)} JS DOM IDs verified against index.html")
+          EOF
 
       - name: Check deploy script syntax
         run: bash -n scripts/deploy_nas.sh

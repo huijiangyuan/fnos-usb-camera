@@ -4093,6 +4093,50 @@ class TestPrebufferAndUnifiedAudio(unittest.TestCase):
         # All 15 prebuffer video frames must have been replayed to libx264 (not wiped at packet 80)
         self.assertGreaterEqual(bytes(sw_written).count(fake_jpeg), 15)
 
+    def test_static_es_module_subdirectory_serving_and_traversal_block(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        p = Path(tmp.name)
+        st = storage.StorageManager(etc_dir=str(p), data_var=str(p), share_paths="", accessible_paths="")
+        with mock.patch("stream_manager.scan_cameras", return_value={"cameras": [], "count": 0, "errors": [], "fingerprint": ""}):
+            streams = stream_manager.StreamManager(storage=st, ffmpeg_bin="/usr/bin/ffmpeg", socket_path="")
+        self.addCleanup(streams.shutdown)
+        www_dir = Path(__file__).resolve().parent.parent / "usb-camera" / "app" / "www"
+        ctx = srv_main.AppContext(
+            storage=st,
+            streams=streams,
+            auth=auth_manager.AuthManager(data_var=p),
+            agent=agent_manager.AgentManager(data_var=p),
+            www_dir=www_dir,
+            gateway_prefix="/app/usb-camera",
+        )
+        srv = srv_main.ThreadingHTTPServer(("127.0.0.1", 0), srv_main.CameraHTTPHandler, ctx)
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+
+        for req_path in ("/app/usb-camera/app.js", "/app/usb-camera/js/core.js", "/app/usb-camera/js/settings.js"):
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            conn.request("GET", req_path)
+            resp = conn.getresponse()
+            body = resp.read()
+            ctype = resp.getheader("Content-Type") or ""
+            cc = resp.getheader("Cache-Control") or ""
+            conn.close()
+            self.assertEqual(resp.status, 200, f"Expected 200 for {req_path}")
+            self.assertIn("application/javascript", ctype)
+            self.assertIn("no-store", cc)
+            self.assertGreater(len(body), 50)
+
+        # Traversal outside www_dir must be rejected with 403
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn.request("GET", "/app/usb-camera/js/../../manifest")
+        resp_bad = conn.getresponse()
+        _ = resp_bad.read()
+        conn.close()
+        self.assertEqual(resp_bad.status, 403)
+
 
 if __name__ == "__main__":
     unittest.main()
