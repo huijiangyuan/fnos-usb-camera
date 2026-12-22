@@ -13,22 +13,23 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
-from ai_detector import AiManager
+from ai_detector import AiManager, ObjectTracker, normalize_ai_targets, normalize_tripwire_line
 from audio_manager import AudioManager
 from diag_logger import log_debug_event, set_debug_logging_enabled
 from feishu_app import FeishuBotRunner
 from gpu_manager import GpuManager
 from notifier import AlertNotifier
-from recorder import MotionDetector, MotionSampler, Mp4Recorder
+from recorder import EcoFrameScaler, H264Prebuffer, MotionDetector, MotionSampler, Mp4Recorder
 from rtsp_manager import RtspManager
 from storage import (
     StorageManager,
     get_effective_camera_settings,
+    is_image_daytime,
     is_in_motion_schedule,
     is_in_record_schedule,
     resolve_camera_name,
 )
-from v4l2_probe import scan_cameras
+from v4l2_probe import apply_image_controls, scan_cameras
 
 SOI = b"\xff\xd8"
 EOI = b"\xff\xd9"
@@ -47,6 +48,8 @@ class ViewerChannel:
         self._frame_seq: int = 0
         self.closed = threading.Event()
         self.paused_bg = False
+        self.eco = False
+        self.mute_frames = False
         self.debug_motion = False
         self.debug_ai = False
 
@@ -57,13 +60,22 @@ class ViewerChannel:
             if changed and not self.paused_bg:
                 self._cond.notify_all()
 
+    def set_preview_opts(self, eco: bool | None = None, mute_frames: bool | None = None) -> None:
+        with self._ev_lock:
+            if eco is not None:
+                self.eco = bool(eco)
+            if mute_frames is not None:
+                self.mute_frames = bool(mute_frames)
+            if not self.mute_frames and not self.paused_bg:
+                self._cond.notify_all()
+
     def close(self) -> None:
         with self._ev_lock:
             self.closed.set()
             self._cond.notify_all()
 
     def push_frame(self, frame: bytes) -> None:
-        if self.closed.is_set() or self.paused_bg:
+        if self.closed.is_set() or self.paused_bg or self.mute_frames:
             return
         try:
             self.frames.put_nowait(frame)
@@ -77,7 +89,7 @@ class ViewerChannel:
             except queue.Full:
                 pass
         with self._ev_lock:
-            if not self.closed.is_set() and not self.paused_bg:
+            if not self.closed.is_set() and not self.paused_bg and not self.mute_frames:
                 self._latest_frame = frame
                 self._frame_seq += 1
                 self._cond.notify_all()
@@ -114,6 +126,7 @@ class ViewerChannel:
                 has_events = bool(self._events)
                 has_frame = (
                     not self.paused_bg
+                    and not self.mute_frames
                     and bool(self._latest_frame)
                     and self._frame_seq != last_frame_seq
                 )
@@ -127,7 +140,7 @@ class ViewerChannel:
             self._events.clear()
             frame: bytes | None = None
             next_seq = last_frame_seq
-            if not self.paused_bg and self._latest_frame and self._frame_seq != last_frame_seq:
+            if not self.paused_bg and not self.mute_frames and self._latest_frame and self._frame_seq != last_frame_seq:
                 frame = self._latest_frame
                 next_seq = self._frame_seq
             return frame, events, next_seq
@@ -176,6 +189,10 @@ class CameraSession:
         self._reader_thread: threading.Thread | None = None
         self._stderr_thread: threading.Thread | None = None
         self._motion_sampler: MotionSampler | None = None
+        self._eco_scaler: EcoFrameScaler | None = None
+        self._h264_thread: threading.Thread | None = None
+        self._h264_active = False
+        self._h264_prebuffer = H264Prebuffer()
         self._idle_timer: threading.Timer | None = None
 
         self._running = False
@@ -199,11 +216,15 @@ class CameraSession:
         self._recorder: Mp4Recorder | None = None
         self._auto_record_suppress_until: float = 0.0
         self._closing_recorders: set[str] = set()
+        self._closing_rec_objs: list[Mp4Recorder] = []
         self.session_id: str = uuid.uuid4().hex[:12]
         self._state_seq: int = 0
         self._reconnect_attempts: int = 0
         self._next_reconnect_ts: float = 0.0
         self._unexpected_disconnect: bool = False
+        self._offline_alert_pending: bool = False
+        self._offline_alerted: bool = False
+        self._offline_recovered_pending: bool = False
 
         settings = get_effective_camera_settings(self.storage.get_settings(), self.camera_id, self.device)
         self.motion_enabled = bool(settings.get("motion_enabled", False))
@@ -235,10 +256,20 @@ class CameraSession:
 
         # AI settings & async worker dispatch
         self.ai_enabled = bool(settings.get("ai_enabled", False))
-        self.ai_targets = list(settings.get("ai_targets") or ["person", "pet"])
+        self.ai_targets = normalize_ai_targets(settings.get("ai_targets"))
+        self.ai_custom_classes = str(settings.get("ai_custom_classes") or "").strip()
+        self.ai_dwell_sec = max(0, min(300, int(settings.get("ai_dwell_sec", 0) or 0)))
+        self.ai_tripwire_enabled = bool(settings.get("ai_tripwire_enabled", False))
+        self.ai_tripwire_line = normalize_tripwire_line(settings.get("ai_tripwire_line"))
         self.ai_confidence = float(settings.get("ai_confidence", 0.45))
         self.ai_filter_mode = str(settings.get("ai_filter_mode") or "tag_only")
         self.ai_overlay_enabled = bool(settings.get("ai_overlay_enabled", True))
+        self.image_presets = dict(settings.get("image_presets") or {})
+        self.image_auto_enabled = bool(settings.get("image_auto_enabled", False))
+        self.image_day_start = str(settings.get("image_day_start") or "07:00")
+        self.image_night_start = str(settings.get("image_night_start") or "19:00")
+        self._last_applied_preset = ""
+        self._tracker = ObjectTracker()
         self._ai_inflight = False
         self._last_ai_dispatch_ts = 0.0
         self._last_ai_hit_ts = 0.0
@@ -282,6 +313,76 @@ class CameraSession:
         if self.record_schedule_enabled and self.record_schedule_mode == "motion_only" and self.is_record_schedule_active():
             return True
         return self._has_debug_motion_viewer_locked()
+
+    def _has_active_mjpeg_viewer_locked(self) -> bool:
+        return any(
+            not ch.closed.is_set() and not ch.paused_bg and not ch.mute_frames
+            for ch in self._viewers.values()
+        )
+
+    def _needs_eco_scaler_locked(self) -> bool:
+        return self._running and any(
+            not ch.closed.is_set() and not ch.paused_bg and not ch.mute_frames and ch.eco
+            for ch in self._viewers.values()
+        )
+
+    def _start_eco_scaler_locked(self) -> None:
+        if self._eco_scaler is not None:
+            return
+
+        scaler_ref: list[EcoFrameScaler | None] = [None]
+
+        def on_eco_frame(frame: bytes) -> None:
+            with self._lock:
+                cur = scaler_ref[0]
+                if cur is None or self._eco_scaler is not cur:
+                    return
+                for ch in list(self._viewers.values()):
+                    if ch.eco:
+                        ch.push_frame(frame)
+
+        scaler = EcoFrameScaler(ffmpeg_bin=self.ffmpeg_bin, on_eco_frame=on_eco_frame)
+        scaler_ref[0] = scaler
+        try:
+            scaler.start()
+            self._eco_scaler = scaler
+        except OSError as exc:
+            log_debug_event("stream", f"eco scaler start failed device={self.device}: {exc}")
+            self._eco_scaler = None
+
+    def _stop_eco_scaler_locked(self) -> None:
+        scaler = self._eco_scaler
+        self._eco_scaler = None
+        if scaler is not None:
+            # Stop ffmpeg outside session lock so on_eco_frame cannot block or deadlock
+            threading.Thread(target=scaler.stop, daemon=True).start()
+
+    def set_viewer_preview_opts(
+        self,
+        viewer_id: str,
+        eco: bool | None = None,
+        mute_frames: bool | None = None,
+    ) -> None:
+        with self._lock:
+            ch = self._viewers.get(viewer_id)
+            if not ch:
+                return
+            ch.set_preview_opts(eco=eco, mute_frames=mute_frames)
+            if self._needs_eco_scaler_locked():
+                self._start_eco_scaler_locked()
+            elif self._eco_scaler is not None:
+                self._stop_eco_scaler_locked()
+
+    def set_viewer_visibility(self, viewer_id: str, hidden: bool) -> None:
+        with self._lock:
+            ch = self._viewers.get(viewer_id)
+            if not ch:
+                return
+            ch.set_paused_bg(hidden)
+            if self._needs_eco_scaler_locked():
+                self._start_eco_scaler_locked()
+            elif self._eco_scaler is not None:
+                self._stop_eco_scaler_locked()
 
     def set_viewer_debug(self, viewer_id: str, debug_motion: bool | None = None, debug_ai: bool | None = None) -> None:
         with self._lock:
@@ -327,6 +428,12 @@ class CameraSession:
         else:
             self.audio_manager.release_lease(self._audio_lease_id)
 
+    def _on_segment_saved(self, entry: dict[str, Any]) -> None:
+        if self.on_recording_saved:
+            threading.Thread(target=self.on_recording_saved, args=(entry,), daemon=True).start()
+        with self._lock:
+            self._broadcast_event_locked({"type": "record_saved", "data": entry})
+
     def _create_recorder_locked(self, trigger: str, use_prebuffer: bool = False) -> Mp4Recorder:
         loc = self.storage.get_active_record_dir()
         pre_frames = list(self._prebuffer) if use_prebuffer else None
@@ -336,6 +443,13 @@ class CameraSession:
             audio_ch = self.audio_manager.get_or_create_channel(pref=self.record_audio_device)
             if audio_ch is not None and pre_frames:
                 pre_audio = audio_ch.get_prebuffer(since_ts=pre_frames[0][0])
+        use_h264_copy = self.fmt == "h264" and self._h264_active
+        h264_pre = self._h264_prebuffer.snapshot_with_tail() if (use_h264_copy and use_prebuffer) else None
+        seg_sec = (
+            self.record_segment_sec
+            if (trigger == "schedule" and self.record_schedule_mode == "continuous" and self.record_segment_sec >= 60)
+            else 0
+        )
         return Mp4Recorder(
             ffmpeg_bin=self.ffmpeg_bin,
             device=self.device,
@@ -349,8 +463,35 @@ class CameraSession:
             audio_channel=audio_ch,
             width=self.width,
             height=self.height,
-            fps=int(round(self.current_fps)) if self.current_fps >= 1.0 else self.fps,
+            fps=int(round(self.current_fps)) if self.current_fps >= 5.0 else self.fps,
+            video_mode="h264_copy" if use_h264_copy else "mjpeg_encode",
+            h264_prebuffer=h264_pre,
+            segment_sec=seg_sec,
+            on_segment_saved=self._on_segment_saved if seg_sec > 0 else None,
         )
+
+    def sync_image_preset(self, now_dt: datetime | None = None, force: bool = False) -> str | None:
+        with self._lock:
+            if not self.image_auto_enabled or not self.image_presets:
+                return None
+            target_name = "day" if is_image_daytime(self.image_day_start, self.image_night_start, now_dt=now_dt) else "night"
+            preset_vals = self.image_presets.get(target_name)
+            if not preset_vals:
+                return None
+            if not force and self._last_applied_preset == target_name:
+                return None
+            dev = self.device
+        if not dev or not os.path.exists(dev):
+            return None
+        try:
+            res = apply_image_controls(dev, preset_vals)
+            with self._lock:
+                self._last_applied_preset = target_name
+            log_debug_event("image", f"auto preset={target_name} dev={dev} applied={list(res.get('applied', {}).keys())}")
+            return target_name
+        except Exception as exc:
+            log_debug_event("image", f"auto preset={target_name} dev={dev} failed: {exc}")
+            return None
 
     def sync_schedule_state(self) -> None:
         with self._lock:
@@ -394,10 +535,13 @@ class CameraSession:
         width: int | None = None,
         height: int | None = None,
         fps: int | None = None,
+        eco: bool = False,
+        mute_frames: bool = False,
     ) -> ViewerChannel:
         with self._lock:
             self._cancel_idle_timer()
             ch = ViewerChannel(viewer_id)
+            ch.set_preview_opts(eco=eco, mute_frames=mute_frames)
             has_active_session = self._running or bool(self._viewers) or (self._recorder is not None)
             if not has_active_session:
                 if fmt:
@@ -412,8 +556,10 @@ class CameraSession:
             self._viewers[viewer_id] = ch
             if not self._running:
                 self._start_pipeline_locked()
+            elif self._needs_eco_scaler_locked():
+                self._start_eco_scaler_locked()
 
-            if self.latest_frame and (time.time() - self.latest_frame_ts) < 2.0:
+            if not mute_frames and self.latest_frame and (time.time() - self.latest_frame_ts) < 2.0:
                 ch.push_frame(self.latest_frame)
             ch.push_event({"type": "state", "data": self.status_dict()})
             return ch
@@ -425,6 +571,8 @@ class CameraSession:
                 ch.close()
             if self._running and not self._needs_motion_sampler_locked() and self._motion_sampler is not None:
                 self._stop_motion_sampler_locked()
+            if self._eco_scaler is not None and not self._needs_eco_scaler_locked():
+                self._stop_eco_scaler_locked()
             if not self.should_run():
                 self._schedule_idle_stop(2.5)
 
@@ -479,11 +627,37 @@ class CameraSession:
                 invert=bool(eff.get("motion_roi_invert", False)),
             )
 
+            prev_tracker_key = (
+                self.ai_enabled,
+                tuple(self.ai_targets),
+                self.ai_custom_classes,
+                self.ai_dwell_sec,
+                self.ai_tripwire_enabled,
+                tuple(tuple(pt) for pt in self.ai_tripwire_line),
+            )
             self.ai_enabled = bool(eff.get("ai_enabled", False))
-            self.ai_targets = list(eff.get("ai_targets") or ["person", "pet"])
+            self.ai_targets = normalize_ai_targets(eff.get("ai_targets"))
+            self.ai_custom_classes = str(eff.get("ai_custom_classes") or "").strip()
+            self.ai_dwell_sec = max(0, min(300, int(eff.get("ai_dwell_sec", 0) or 0)))
+            self.ai_tripwire_enabled = bool(eff.get("ai_tripwire_enabled", False))
+            self.ai_tripwire_line = normalize_tripwire_line(eff.get("ai_tripwire_line"))
             self.ai_confidence = float(eff.get("ai_confidence", 0.45))
             self.ai_filter_mode = str(eff.get("ai_filter_mode") or "tag_only")
             self.ai_overlay_enabled = bool(eff.get("ai_overlay_enabled", True))
+            self.image_presets = dict(eff.get("image_presets") or {})
+            self.image_auto_enabled = bool(eff.get("image_auto_enabled", False))
+            self.image_day_start = str(eff.get("image_day_start") or "07:00")
+            self.image_night_start = str(eff.get("image_night_start") or "19:00")
+            new_tracker_key = (
+                self.ai_enabled,
+                tuple(self.ai_targets),
+                self.ai_custom_classes,
+                self.ai_dwell_sec,
+                self.ai_tripwire_enabled,
+                tuple(tuple(pt) for pt in self.ai_tripwire_line),
+            )
+            if new_tracker_key != prev_tracker_key:
+                self._tracker.reset()
 
             if not self._needs_motion_sampler_locked():
                 self._stop_motion_sampler_locked()
@@ -523,23 +697,32 @@ class CameraSession:
     def active_recording_filenames(self) -> set[str]:
         with self._lock:
             names = set(self._closing_recorders)
+            for crec in self._closing_rec_objs:
+                names.update(crec.active_filenames())
             if self._recorder is not None:
-                names.add(self._recorder.filename)
+                names.update(self._recorder.active_filenames())
             return names
 
     def _finalize_recorder_async(self, rec: Mp4Recorder, broadcast_saved: bool = True) -> None:
         finished: dict[str, Any] | None = None
+        deferred: list[dict[str, Any]] = []
         try:
-            finished = rec.stop()
+            finished = rec.stop(emit_callbacks=False)
+            deferred = rec.drain_deferred_segments()
         finally:
             with self._lock:
                 self._closing_recorders.discard(rec.filename)
+                if rec in self._closing_rec_objs:
+                    self._closing_rec_objs.remove(rec)
+        entries = list(deferred)
         if finished:
+            entries.append(finished)
+        for entry in entries:
             if self.on_recording_saved:
-                self.on_recording_saved(finished)
+                self.on_recording_saved(entry)
             if broadcast_saved:
                 with self._lock:
-                    self._broadcast_event_locked({"type": "record_saved", "data": finished})
+                    self._broadcast_event_locked({"type": "record_saved", "data": entry})
 
     def start_manual_recording(self) -> dict[str, Any]:
         old_rec: Mp4Recorder | None = None
@@ -553,6 +736,7 @@ class CameraSession:
                 old_rec = self._recorder
                 self._recorder = None
                 self._closing_recorders.add(old_rec.filename)
+                self._closing_rec_objs.append(old_rec)
             if not self._recorder:
                 self._recorder = self._create_recorder_locked("manual", use_prebuffer=False)
             state = self.status_dict()
@@ -573,6 +757,7 @@ class CameraSession:
                 filename = rec_to_close.filename
                 self._recorder = None
                 self._closing_recorders.add(filename)
+                self._closing_rec_objs.append(rec_to_close)
                 if trigger in ("motion", "ai", "schedule"):
                     self._auto_record_suppress_until = time.time() + max(8.0, float(self.motion_cooldown_sec))
             session_state = self.status_dict()
@@ -609,6 +794,7 @@ class CameraSession:
             return None
         self._recorder = None
         self._closing_recorders.add(rec.filename)
+        self._closing_rec_objs.append(rec)
         threading.Thread(
             target=self._finalize_recorder_async,
             args=(rec, True),
@@ -620,9 +806,17 @@ class CameraSession:
         rec = self._recorder
         self._recorder = None
         if rec:
-            finished = rec.stop()
-            if finished and self.on_recording_saved:
-                threading.Thread(target=self.on_recording_saved, args=(finished,), daemon=True).start()
+            finished = rec.stop(emit_callbacks=False)
+            deferred = rec.drain_deferred_segments()
+            entries = list(deferred)
+            if finished:
+                entries.append(finished)
+            if entries and self.on_recording_saved:
+                cb = self.on_recording_saved
+                def _emit_all() -> None:
+                    for item in entries:
+                        cb(item)
+                threading.Thread(target=_emit_all, daemon=True).start()
             return finished
         return None
 
@@ -650,7 +844,10 @@ class CameraSession:
         self.current_fps = 0.0
         self._prebuffer.clear()
         self._prebuffer_bytes = 0
+        self._h264_prebuffer.clear()
+        self._h264_active = False
         self._detector.reset()
+        self._tracker.reset()
 
         cmd = [
             self.ffmpeg_bin,
@@ -673,38 +870,80 @@ class CameraSession:
             ]
         )
 
+        h264_r_fd: int | None = None
+        h264_w_fd: int | None = None
         if self.fmt == "mjpeg":
             cmd.extend(["-an", "-c:v", "copy", "-f", "image2pipe", "pipe:1"])
+        elif self.fmt == "h264":
+            cmd.extend(["-map", "0:v:0", "-an", "-vcodec", "mjpeg", "-q:v", "4", "-f", "image2pipe", "pipe:1"])
+            try:
+                h264_r_fd, h264_w_fd = os.pipe()
+                cmd.extend(
+                    [
+                        "-map",
+                        "0:v:0",
+                        "-an",
+                        "-c:v",
+                        "copy",
+                        "-bsf:v",
+                        "dump_extra=freq=keyframe",
+                        "-f",
+                        "h264",
+                        f"pipe:{h264_w_fd}",
+                    ]
+                )
+            except OSError as exc:
+                log_debug_event("stream", f"h264 pipe unavailable device={self.device}: {exc}")
+                h264_r_fd = None
+                h264_w_fd = None
         else:
             cmd.extend(["-an", "-vcodec", "mjpeg", "-q:v", "4", "-f", "image2pipe", "pipe:1"])
 
         try:
-            proc = subprocess.Popen(
-                cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-            )
+            popen_kwargs: dict[str, Any] = {
+                "stdout": subprocess.PIPE,
+                "stderr": subprocess.PIPE,
+            }
+            if h264_w_fd is not None:
+                popen_kwargs["pass_fds"] = (h264_w_fd,)
+                popen_kwargs["close_fds"] = True
+            proc = subprocess.Popen(cmd, **popen_kwargs)
         except OSError as exc:
+            if h264_r_fd is not None:
+                os.close(h264_r_fd)
+            if h264_w_fd is not None:
+                os.close(h264_w_fd)
             self._running = False
             self.last_error = f"启动 ffmpeg 失败: {exc}"
             log_debug_event("stream", f"ffmpeg start failed device={self.device}: {exc}")
             self._broadcast_event_locked({"type": "error", "message": self.last_error})
             return
 
+        if h264_w_fd is not None:
+            os.close(h264_w_fd)
+
         self._proc = proc
         log_debug_event(
             "stream",
-            f"pipeline started device={self.device} pid={getattr(proc, 'pid', None)} {self.fmt} {self.width}x{self.height}@{self.fps}fps",
+            f"pipeline started device={self.device} pid={getattr(proc, 'pid', None)} {self.fmt} {self.width}x{self.height}@{self.fps}fps h264_pipe={h264_r_fd is not None}",
         )
         self._reader_thread = threading.Thread(target=self._read_mjpeg_loop, args=(proc, gen), daemon=True)
         self._reader_thread.start()
+        if h264_r_fd is not None:
+            self._h264_active = True
+            self._h264_thread = threading.Thread(target=self._read_h264_loop, args=(h264_r_fd, gen), daemon=True)
+            self._h264_thread.start()
         self._stderr_thread = threading.Thread(target=self._read_stderr_loop, args=(proc, gen), daemon=True)
         self._stderr_thread.start()
 
         if self._needs_motion_sampler_locked():
             self._start_motion_sampler_locked(gen)
+        if self._needs_eco_scaler_locked():
+            self._start_eco_scaler_locked()
         self._sync_audio_lease_locked()
         self._ensure_scheduled_recorder_locked(time.time())
+        if self.image_auto_enabled and self.image_presets:
+            threading.Thread(target=self.sync_image_preset, kwargs={"force": True}, daemon=True).start()
 
     def _start_motion_sampler_locked(self, gen: int) -> None:
         self._stop_motion_sampler_locked()
@@ -741,7 +980,9 @@ class CameraSession:
     def _stop_pipeline_locked(self, stop_manual_rec: bool = True) -> None:
         self._gen += 1
         self._running = False
+        self._h264_active = False
         self._stop_motion_sampler_locked()
+        self._stop_eco_scaler_locked()
         self._sync_audio_lease_locked()
         if self._recorder and (stop_manual_rec or self._recorder.trigger in ("motion", "ai", "manual", "schedule")):
             self._stop_recorder_locked()
@@ -760,9 +1001,35 @@ class CameraSession:
                     pass
         self.current_fps = 0.0
 
-    def _broadcast_frame_locked(self, frame: bytes) -> None:
+    def _broadcast_frame_locked(self, frame: bytes, fallback_eco: bool = False) -> None:
         for ch in list(self._viewers.values()):
-            ch.push_frame(frame)
+            if not ch.eco or fallback_eco:
+                ch.push_frame(frame)
+
+    def _read_h264_loop(self, r_fd: int, gen: int) -> None:
+        try:
+            while True:
+                chunk = os.read(r_fd, 65536)
+                if not chunk:
+                    break
+                now_mono = time.monotonic()
+                with self._lock:
+                    if gen != self._gen:
+                        break
+                    self._h264_prebuffer.feed(chunk, now_mono)
+                    rec = self._recorder
+                if rec is not None and rec.video_mode == "h264_copy":
+                    rec.push_h264(chunk, ts_mono=now_mono)
+        except OSError:
+            pass
+        finally:
+            try:
+                os.close(r_fd)
+            except OSError:
+                pass
+            with self._lock:
+                if gen == self._gen:
+                    self._h264_active = False
 
     def _broadcast_event_locked(self, event: dict[str, Any]) -> None:
         for ch in list(self._viewers.values()):
@@ -826,6 +1093,8 @@ class CameraSession:
                     self._running = False
                     self._proc = None
                     self._stop_motion_sampler_locked()
+                    self._stop_eco_scaler_locked()
+                    self._h264_active = False
                     self._sync_audio_lease_locked()
                     if self._recorder:
                         self._stop_recorder_async_locked()
@@ -835,6 +1104,8 @@ class CameraSession:
                     if self.should_run():
                         self._unexpected_disconnect = True
                         self._reconnect_attempts += 1
+                        if self._reconnect_attempts >= 3:
+                            self._offline_alert_pending = True
                         delay = min(30.0, 3.0 * (2 ** min(3, self._reconnect_attempts - 1)))
                         self._next_reconnect_ts = time.time() + delay
                     self._broadcast_event_locked({"type": "error", "message": self.last_error})
@@ -850,11 +1121,39 @@ class CameraSession:
                 return False
             if not os.path.exists(self.device):
                 self._reconnect_attempts += 1
+                if self._reconnect_attempts >= 3:
+                    self._offline_alert_pending = True
                 self._next_reconnect_ts = cur + min(30.0, 3.0 * (2 ** min(3, self._reconnect_attempts - 1)))
                 return False
             self._unexpected_disconnect = False
             self._start_pipeline_locked()
+            if not self._running:
+                self._unexpected_disconnect = True
+                self._reconnect_attempts += 1
+                if self._reconnect_attempts >= 3:
+                    self._offline_alert_pending = True
+                self._next_reconnect_ts = cur + min(30.0, 3.0 * (2 ** min(3, self._reconnect_attempts - 1)))
             return self._running
+
+    def consume_offline_alert(self) -> tuple[bool, int, str]:
+        with self._lock:
+            pending = bool(self._offline_alert_pending and not self._running and self.should_run())
+            attempts = self._reconnect_attempts
+            last_err = self.last_error
+            if not self.should_run():
+                self._offline_alert_pending = False
+                return False, attempts, last_err
+            if pending:
+                self._offline_alert_pending = False
+                self._offline_alerted = True
+            return pending, attempts, last_err
+
+    def consume_offline_recovered(self) -> bool:
+        with self._lock:
+            if self._offline_recovered_pending:
+                self._offline_recovered_pending = False
+                return True
+            return False
 
     def wait_for_frame(self, timeout: float = 4.0) -> bytes:
         deadline = time.time() + timeout
@@ -881,9 +1180,13 @@ class CameraSession:
                 return
             self.latest_frame = frame
             self.latest_frame_ts = now
+            if self._offline_alerted or self._reconnect_attempts >= 3:
+                self._offline_recovered_pending = True
             self._reconnect_attempts = 0
             self._next_reconnect_ts = 0.0
             self._unexpected_disconnect = False
+            self._offline_alert_pending = False
+            self._offline_alerted = False
             self.frame_count += 1
             self._fps_window_frames += 1
             elapsed = now - self._fps_window_start
@@ -893,7 +1196,9 @@ class CameraSession:
                 self._fps_window_frames = 0
                 self._broadcast_event_locked({"type": "state", "data": self.status_dict()})
 
-            if self._viewers or self._recorder or (now - self._last_prebuf_ts) >= 0.066:
+            # Drop idle armed prebuffer to 5fps when no active MJPEG viewer or recorder is running
+            has_active_mjpeg = self._has_active_mjpeg_viewer_locked()
+            if has_active_mjpeg or self._recorder or (now - self._last_prebuf_ts) >= 0.2:
                 self._append_prebuffer_locked(frame, now_mono)
                 self._last_prebuf_ts = now
 
@@ -907,8 +1212,13 @@ class CameraSession:
                 self._last_timer_check_ts = now
                 self._ensure_scheduled_recorder_locked(now)
 
+            eco_scaler = self._eco_scaler
+            if eco_scaler is not None and not eco_scaler.is_alive:
+                self._stop_eco_scaler_locked()
+                eco_scaler = None
             if self._viewers:
-                self._broadcast_frame_locked(frame)
+                fallback_eco = eco_scaler is None or (eco_scaler.frames_out == 0 and (now_mono - eco_scaler.started_at) >= 1.5)
+                self._broadcast_frame_locked(frame, fallback_eco=fallback_eco)
             sampler = self._motion_sampler
             debug_ai = self._has_debug_ai_viewer_locked()
             if (self.ai_enabled or debug_ai) and self.ai_manager.is_ready():
@@ -927,6 +1237,8 @@ class CameraSession:
                     ai_min_interval = 1.5
             self._frame_cond.notify_all()
 
+        if eco_scaler is not None:
+            eco_scaler.submit_frame(frame, now=now_mono)
         if sampler is not None:
             sampler.submit_frame(frame)
         if should_dispatch_ai:
@@ -998,10 +1310,11 @@ class CameraSession:
             self._last_ai_dispatch_ts = now
             conf = self.ai_confidence
             targets = list(self.ai_targets)
+            custom_classes = self.ai_custom_classes
 
         def worker_call() -> None:
             try:
-                res = self.ai_manager.detect(jpeg_bytes, conf=conf, targets=targets)
+                res = self.ai_manager.detect(jpeg_bytes, conf=conf, targets=targets, custom_classes=custom_classes)
                 self._on_ai_result(res, gen, source_frame=jpeg_bytes)
             finally:
                 with self._lock:
@@ -1017,7 +1330,6 @@ class CameraSession:
             if gen != self._gen or not self._running or (not self.ai_enabled and not debug_ai):
                 return
             raw_detections = res.get("detections") or []
-            raw_tags = res.get("tags") or []
             has_roi = self._detector.has_roi()
             annotated_detections: list[dict[str, Any]] = []
             active_detections: list[dict[str, Any]] = []
@@ -1025,24 +1337,49 @@ class CameraSession:
                 if not isinstance(det, dict):
                     continue
                 det_copy = dict(det)
-                if has_roi and not self._detector.bbox_in_roi(det_copy.get("bbox")):
+                bbox = det_copy.get("bbox")
+                valid_bbox = (
+                    isinstance(bbox, (list, tuple))
+                    and len(bbox) == 4
+                    and all(isinstance(v, (int, float)) for v in bbox)
+                )
+                if not valid_bbox:
+                    det_copy["_skip_track"] = True
+                elif has_roi and not self._detector.bbox_in_roi(bbox):
                     det_copy["outside_roi"] = True
                 else:
                     active_detections.append(det_copy)
                 annotated_detections.append(det_copy)
 
-            if has_roi:
-                tags: list[str] = []
-                for det in active_detections:
-                    t = det.get("tag")
-                    if t and t not in tags:
-                        tags.append(str(t))
-            else:
-                tags = list(raw_tags)
+            trip_line = self.ai_tripwire_line if self.ai_tripwire_enabled else None
+            track_res = self._tracker.update(
+                active_detections,
+                now=now,
+                dwell_sec=float(self.ai_dwell_sec),
+                tripwire_line=trip_line,
+            )
+            tracked_by_idx = track_res["detections"]
+            # Merge tracking metadata back into annotated_detections (preserving outside_roi/invalid entries)
+            in_idx = 0
+            merged_annotated: list[dict[str, Any]] = []
+            for d in annotated_detections:
+                if d.pop("_skip_track", False) or d.get("outside_roi"):
+                    merged_annotated.append(d)
+                elif in_idx < len(tracked_by_idx):
+                    merged_annotated.append(tracked_by_idx[in_idx])
+                    in_idx += 1
+                else:
+                    merged_annotated.append(d)
+
+            alert_dets = track_res["alert_detections"]
+            tags = list(track_res["alert_tags"])
+            tripwire_hits = int(track_res["tripwire_hits"])
 
             self._last_ai_result = {
-                "detections": annotated_detections,
+                "detections": merged_annotated,
                 "tags": tags,
+                "tripwire_line": trip_line or [],
+                "tripwire_hits": tripwire_hits,
                 "ms": res.get("ms", 0),
                 "ts": now,
                 "debug_only": not self.ai_enabled,
@@ -1050,20 +1387,37 @@ class CameraSession:
             if tags and self.ai_enabled:
                 self._last_ai_hit_ts = now
                 if self._recorder:
-                    self._recorder.add_ai_detections(tags, active_detections)
+                    self._recorder.add_ai_detections(tags, alert_dets)
                 elif not self.manual_recording and now >= self._auto_record_suppress_until and (self.ai_filter_mode == "filter_record" or not self.motion_enabled):
                     self._recorder = self._create_recorder_locked("ai", use_prebuffer=True)
-                    self._recorder.add_ai_detections(tags, active_detections)
+                    self._recorder.add_ai_detections(tags, alert_dets)
                     self._broadcast_event_locked({"type": "state", "data": self.status_dict()})
 
                 if self.notifier is not None:
-                    ev_kind = "ai_person" if "person" in tags else "ai_pet"
-                    names = " / ".join("人形" if t == "person" else "宠物" for t in tags)
-                    max_score = max((float(d.get("score", 0.0)) for d in active_detections), default=0.0)
+                    label_map = {"person": "人形", "pet": "宠物", "vehicle": "车辆", "package": "包裹/箱包", "custom": "自定义目标"}
+                    if "person" in tags:
+                        ev_kind = "ai_person"
+                    elif "vehicle" in tags:
+                        ev_kind = "ai_vehicle"
+                    elif "package" in tags:
+                        ev_kind = "ai_package"
+                    elif "pet" in tags:
+                        ev_kind = "ai_pet"
+                    else:
+                        ev_kind = "ai_custom"
+                    names = " / ".join(label_map.get(t, t) for t in tags)
+                    max_score = max((float(d.get("score", 0.0)) for d in alert_dets), default=0.0)
+                    max_dwell = max((float(d.get("dwell_sec", 0.0)) for d in alert_dets), default=0.0)
                     conf_text = f"（最高置信度 {int(round(max_score * 100))}%）" if max_score > 0 else ""
-                    ai_boxes = [d["bbox"] for d in active_detections if d.get("bbox")]
+                    extra_parts: list[str] = []
+                    if tripwire_hits > 0:
+                        extra_parts.append("触发越线")
+                    if self.ai_dwell_sec > 0 and max_dwell >= self.ai_dwell_sec:
+                        extra_parts.append(f"滞留 {max_dwell:.1f}s")
+                    extra_text = f" · {' / '.join(extra_parts)}" if extra_parts else ""
+                    ai_boxes = [d["bbox"] for d in alert_dets if d.get("bbox")]
                     snap = source_frame or self.latest_frame
-                    notify_evt = (snap, self.camera_name, ev_kind, f"识别目标: {names}{conf_text}", ai_boxes)
+                    notify_evt = (snap, self.camera_name, ev_kind, f"识别目标: {names}{conf_text}{extra_text}", ai_boxes)
 
             self._broadcast_event_locked({"type": "ai_detections", "data": self._last_ai_result})
 
@@ -1166,7 +1520,7 @@ class CameraSession:
                 self._stop_recorder_async_locked()
                 self._broadcast_event_locked({"type": "state", "data": self.status_dict()})
                 return
-            if (now - rec.start_ts) >= self.record_segment_sec:
+            if (not rec.is_segmented) and (now - rec.start_ts) >= self.record_segment_sec:
                 self._stop_recorder_async_locked()
                 self._recorder = self._create_recorder_locked("schedule", use_prebuffer=False)
                 self._broadcast_event_locked({"type": "state", "data": self.status_dict()})
@@ -1222,7 +1576,9 @@ class CameraSession:
                 "motion": self._last_motion_event,
                 "ai_enabled": self.ai_enabled,
                 "ai": self._last_ai_result,
-                "encoder": self.encoder_resolver().get("encoder", "libx264"),
+                "encoder": "h264_copy" if (self.fmt == "h264" and self._h264_active) else self.encoder_resolver().get("encoder", "libx264"),
+                "h264_passthrough": bool(self.fmt == "h264" and self._h264_active),
+                "eco_active": self._eco_scaler is not None,
                 "recording": self._recorder.status_dict() if self._recorder else None,
                 "last_error": self.last_error,
             }
@@ -1271,6 +1627,9 @@ class StreamManager:
         threading.Thread(target=self._schedule_watchdog_loop, daemon=True).start()
 
     def _schedule_watchdog_loop(self) -> None:
+        last_storage_check = 0.0
+        last_write_probe = 0.0
+        last_ro_failed = False
         while not self._stop_event.wait(5.0):
             try:
                 now = time.time()
@@ -1295,7 +1654,64 @@ class StreamManager:
 
                 for s in sessions:
                     s.sync_schedule_state()
+                    s.sync_image_preset()
                     s.try_reconnect(now)
+                    if s.consume_offline_recovered():
+                        self.notifier.clear_ops_state(s.camera_id or s.device, "ops_camera_offline")
+                    else:
+                        should_alert, attempts, err_text = s.consume_offline_alert()
+                        if should_alert:
+                            self.notifier.dispatch_ops_event(
+                                settings,
+                                key=s.camera_id or s.device,
+                                target_name=s.camera_name,
+                                event_kind="ops_camera_offline",
+                                detail=f"已连续重试 {attempts} 次仍无法连接（{err_text or '设备节点不存在或采集进程退出'}）",
+                                now=now,
+                            )
+
+                if (now - last_storage_check) >= 60.0:
+                    last_storage_check = now
+                    events = settings.get("notify_events") or []
+                    want_ro = bool(settings.get("notify_enabled")) and "ops_storage_readonly" in events
+                    want_low = bool(settings.get("notify_enabled")) and "ops_storage_low" in events
+                    if want_ro or want_low:
+                        do_write_probe = bool(
+                            want_ro and (last_write_probe == 0.0 or last_ro_failed or (now - last_write_probe) >= 600.0)
+                        )
+                        if do_write_probe:
+                            last_write_probe = now
+                        health = self.storage.check_storage_health(
+                            min_free_gb=float(settings.get("ops_alert_min_free_gb", 5.0) or 0.0),
+                            probe_write=do_write_probe,
+                        )
+                        key = f"storage:{health['path']}"
+                        if want_ro:
+                            if not health["writable"]:
+                                last_ro_failed = True
+                                self.notifier.dispatch_ops_event(
+                                    settings,
+                                    key=key,
+                                    target_name=health["label"],
+                                    event_kind="ops_storage_readonly",
+                                    detail=f"{health['write_error']}，路径：{health['path']}",
+                                    now=now,
+                                )
+                            else:
+                                last_ro_failed = False
+                                self.notifier.clear_ops_state(key, "ops_storage_readonly")
+                        if want_low:
+                            if health["low_space"]:
+                                self.notifier.dispatch_ops_event(
+                                    settings,
+                                    key=key,
+                                    target_name=health["label"],
+                                    event_kind="ops_storage_low",
+                                    detail=f"剩余空间 {health['free_gb']} GB，低于告警阈值 {health['min_free_gb']} GB（路径：{health['path']}）",
+                                    now=now,
+                                )
+                            else:
+                                self.notifier.clear_ops_state(key, "ops_storage_low")
 
                 for c in cams:
                     eff = get_effective_camera_settings(settings, str(c.get("id") or ""), c["device"])
@@ -1609,6 +2025,7 @@ class StreamManager:
             snap["bytes"],
             conf=float(settings.get("ai_confidence", 0.45)),
             targets=list(settings.get("ai_targets") or ["person", "pet"]),
+            custom_classes=str(settings.get("ai_custom_classes") or ""),
         )
         return res
 

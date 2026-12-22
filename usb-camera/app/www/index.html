@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta name="color-scheme" content="dark" />
   <title>USB 摄像头 - 飞牛 NAS 监控控制台</title>
-  <link rel="stylesheet" href="styles.css?v=2.5.1" />
+  <link rel="stylesheet" href="styles.css?v=2.5.2" />
 </head>
 <body>
   <div class="app-shell">
@@ -48,7 +48,7 @@
       </nav>
 
       <div class="rail-footer">
-        <span class="ver-chip" id="railVersion" role="button" tabindex="0" title="点击检查更新">v2.5.1</span>
+        <span class="ver-chip" id="railVersion" role="button" tabindex="0" title="点击检查更新">v2.5.2</span>
       </div>
     </aside>
 
@@ -71,7 +71,7 @@
         </div>
 
         <div class="ctx-right">
-          <span class="mobile-ver" id="mobileVerBadge" role="button" tabindex="0" title="点击检查更新">v2.5.1</span>
+          <span class="mobile-ver" id="mobileVerBadge" role="button" tabindex="0" title="点击检查更新">v2.5.2</span>
           <span class="runtime-pill is-idle" id="pillRuntime">待机 · 0% 占用</span>
           <button class="btn btn-ghost btn-sm" id="btnQuickLock" hidden title="立即锁定应用">锁定</button>
           <button class="btn btn-ghost btn-sm" id="btnDrawerToggle" title="展开/收起今日动态">
@@ -112,6 +112,7 @@
             <div class="cinema-viewport" id="liveViewport" hidden>
               <div class="stage-transform-wrap" id="stageTransformWrap">
                 <canvas id="liveCanvas"></canvas>
+                <video id="liveVideo" autoplay playsinline muted hidden></video>
                 <canvas id="overlayCanvas"></canvas>
                 <div class="shutter-flash" id="shutterFlash"></div>
               </div>
@@ -150,6 +151,15 @@
                   <label for="selFps">帧率 (FPS)</label>
                   <select id="selFps"></select>
                 </div>
+                <div class="pop-field">
+                  <label for="selPreviewMode">预览方式</label>
+                  <select id="selPreviewMode">
+                    <option value="mjpeg">标准 MJPEG（默认）</option>
+                    <option value="eco">省流 MJPEG（≤640px · 8fps）</option>
+                    <option value="mse">H.264 省流 (MSE)</option>
+                    <option value="webrtc">H.264 低延迟 (WebRTC)</option>
+                  </select>
+                </div>
                 <div class="pop-actions">
                   <button class="btn btn-primary btn-sm" id="btnApplyProfile">应用规格</button>
                 </div>
@@ -181,6 +191,46 @@
                   <button type="button" class="btn btn-ghost btn-sm" data-ptz="zoom_in">＋ 放大</button>
                 </div>
                 <div class="muted small ptz-vals" id="ptzLiveVals"></div>
+              </div>
+
+              <!-- Floating UVC Imaging Controls & Day/Night Presets -->
+              <div id="imageCtrlPanel" class="imgctrl-panel" hidden>
+                <div class="ptz-head">
+                  <span>成像调校与昼夜预设</span>
+                  <div class="inline-actions" style="gap: 4px;">
+                    <button type="button" class="icon-btn icon-btn-sm" id="btnImgCtrlRefresh" title="重新读取硬件参数" aria-label="刷新参数">↻</button>
+                    <button type="button" class="icon-btn icon-btn-sm" id="btnImgCtrlClose" title="收起" aria-label="收起成像调校">✕</button>
+                  </div>
+                </div>
+                <div class="imgctrl-preset-bar">
+                  <button type="button" class="btn btn-ghost btn-sm" data-img-preset="day">白天</button>
+                  <button type="button" class="btn btn-ghost btn-sm" data-img-preset="night">夜间</button>
+                  <button type="button" class="btn btn-ghost btn-sm" data-img-preset="backlight">逆光</button>
+                  <button type="button" class="btn btn-ghost btn-sm" id="btnImgCtrlReset" title="恢复硬件默认值">默认</button>
+                </div>
+                <div class="imgctrl-save-row">
+                  <select id="selImgPresetSave" class="select-compact" aria-label="保存目标预设">
+                    <option value="day">存为白天预设</option>
+                    <option value="night">存为夜间预设</option>
+                    <option value="backlight">存为逆光预设</option>
+                  </select>
+                  <button type="button" class="btn btn-secondary btn-sm" id="btnImgPresetSave">保存</button>
+                </div>
+                <div class="imgctrl-auto-box">
+                  <label class="dbg-row" style="margin:0;">
+                    <span class="small">昼夜自动切换预设</span>
+                    <input type="checkbox" id="chkImageAutoEnabled" />
+                  </label>
+                  <div class="imgctrl-auto-times" id="wrapImageAutoTimes" hidden>
+                    <input type="time" id="inpImageDayStart" value="07:00" aria-label="白天开始时间" />
+                    <span class="muted small">至</span>
+                    <input type="time" id="inpImageNightStart" value="19:00" aria-label="夜间开始时间" />
+                    <button type="button" class="btn btn-primary btn-sm" id="btnImageAutoSave">应用</button>
+                  </div>
+                </div>
+                <div id="imgCtrlList" class="imgctrl-list">
+                  <div class="muted small">打开面板后自动读取摄像头支持的成像参数</div>
+                </div>
               </div>
 
               <!-- Paused / Idle Standby Overlay -->
@@ -376,12 +426,39 @@
                   </svg>
                   <span class="dock-label">云台</span>
                 </button>
+                <button class="dock-btn" id="btnImageCtrlToggle" title="UVC 成像调校与昼夜预设">
+                  <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <line x1="4" y1="21" x2="4" y2="14" />
+                    <line x1="4" y1="10" x2="4" y2="3" />
+                    <line x1="12" y1="21" x2="12" y2="12" />
+                    <line x1="12" y1="8" x2="12" y2="3" />
+                    <line x1="20" y1="21" x2="20" y2="16" />
+                    <line x1="20" y1="12" x2="20" y2="3" />
+                    <line x1="1" y1="14" x2="7" y2="14" />
+                    <line x1="9" y1="8" x2="15" y2="8" />
+                    <line x1="17" y1="16" x2="23" y2="16" />
+                  </svg>
+                  <span class="dock-label">调校</span>
+                </button>
                 <button class="dock-btn" id="btnTogglePreview" title="进入待机释放采集进程">
                   <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                     <rect x="6" y="5" width="4" height="14" rx="1" />
                     <rect x="14" y="5" width="4" height="14" rx="1" />
                   </svg>
                   <span class="dock-label">待机</span>
+                </button>
+                <button class="dock-btn dock-audio" id="btnQuickAudio" title="未检测到 USB 麦克风" disabled>
+                  <svg class="audio-icon-off" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" />
+                    <line x1="23" y1="9" x2="17" y2="15" />
+                    <line x1="17" y1="9" x2="23" y2="15" />
+                  </svg>
+                  <svg class="audio-icon-on" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" />
+                    <path d="M15.54 8.46a5 5 0 0 1 0 7.07" />
+                    <path d="M19.07 4.93a10 10 0 0 1 0 14.14" />
+                  </svg>
+                  <span class="dock-label">声音</span>
                 </button>
               </div>
             </div>
@@ -472,6 +549,9 @@
               <button class="tag-pill" data-tag="schedule">定时录像 <span class="cnt" data-cnt="schedule">0</span></button>
               <button class="tag-pill" data-tag="ai_person">AI 人形 <span class="cnt" data-cnt="ai_person">0</span></button>
               <button class="tag-pill" data-tag="ai_pet">AI 宠物 <span class="cnt" data-cnt="ai_pet">0</span></button>
+              <button class="tag-pill" data-tag="ai_vehicle">AI 车辆 <span class="cnt" data-cnt="ai_vehicle">0</span></button>
+              <button class="tag-pill" data-tag="ai_package">AI 包裹 <span class="cnt" data-cnt="ai_package">0</span></button>
+              <button class="tag-pill" data-tag="ai_custom">AI 目标 <span class="cnt" data-cnt="ai_custom">0</span></button>
             </div>
           </div>
 
@@ -485,6 +565,7 @@
               <!-- Video Player Mode -->
               <div class="viewer-video-wrap" id="viewerVideoWrap" hidden>
                 <video id="playbackVideo" controls playsinline preload="metadata"></video>
+                <div class="viewer-video-error" id="viewerVideoError" role="alert" hidden></div>
               </div>
 
               <!-- Snapshot Image Mode -->
@@ -587,7 +668,7 @@
               <div class="panel-head">
                 <div>
                   <h2>存储与路径管理</h2>
-                  <p class="muted small">支持系统共享目录、授权目录及自定义绝对路径，并兼容抓拍与录像共用同一文件夹。</p>
+                  <p class="muted small">支持系统共享目录、授权目录及自定义绝对路径，并兼容抓拍与录像共用同一文件夹。切换目录不会搬迁或删除原文件，当前正在录制的片段不受影响；覆盖或清空已有自定义路径时，原文件将脱离时间轴与配额管理。</p>
                 </div>
               </div>
 
@@ -631,6 +712,7 @@
                     <div class="probe-msg" id="msgTestCapturePath"></div>
                   </div>
                 </div>
+                <div class="probe-msg" id="msgStorageSwitchHint" hidden></div>
               </div>
 
               <div class="setting-group">
@@ -638,7 +720,7 @@
                 <div class="setting-row">
                   <div class="setting-copy">
                     <div class="setting-title">启用自动循环覆盖</div>
-                    <div class="muted small">超出保留天数或容量上限时自动清理最旧片段（不影响正在录制的片段）。</div>
+                    <div class="muted small">开启后，每次录像完成时按下方规则自动清理最旧片段；仅清理 <code>.mp4</code> 录像，不删抓拍图片或正在录制的片段。</div>
                   </div>
                   <label class="switch">
                     <input type="checkbox" id="chkQuotaEnabled" />
@@ -662,11 +744,14 @@
                     <span id="quotaUsageLabel">当前录像占用: 0 GB (0 段)</span>
                     <span class="muted" id="quotaFreeLabel">所在分区剩余: - GB</span>
                   </div>
+                  <div class="row-between small muted" id="quotaForecastLabel">近 7 天日均: 暂无增量</div>
                   <div class="meter-bar">
                     <div class="meter-fill" id="quotaMeterFill" style="width: 0%"></div>
                   </div>
-                  <div class="row-end">
-                    <button class="btn btn-ghost btn-sm" id="btnPruneNow">立即执行配额清理</button>
+                  <div class="row-end quota-actions">
+                    <button class="btn btn-ghost btn-sm" id="btnPrune7d" type="button">清理 7 天前录像</button>
+                    <button class="btn btn-ghost btn-sm" id="btnPrune14d" type="button">清理 14 天前录像</button>
+                    <button class="btn btn-ghost btn-sm" id="btnPruneNow" type="button">按配额立即清理</button>
                   </div>
                 </div>
               </div>
@@ -773,9 +858,9 @@
                 </div>
               </div>
 
-              <div class="setting-group">
+              <div class="setting-group" id="groupRecordAudio">
                 <div class="group-label">录像同步收音 (ALSA)</div>
-                <div class="setting-row">
+                <div class="setting-row" id="rowRecordAudioToggle">
                   <div class="setting-copy">
                     <div class="setting-title">录像同步采集麦克风音频</div>
                     <div class="muted small">手动、移动侦测、AI 与定时录像自动合入 AAC 音轨，与应用内 RTSP 共用同一采集通道不冲突；无录制与布防时保持 0 占用。</div>
@@ -785,6 +870,8 @@
                     <span class="slider"></span>
                   </label>
                 </div>
+
+                <div class="muted small" id="hintRecordAudio" hidden></div>
 
                 <div class="field-block" id="wrapRecordAudioDevice" hidden>
                   <label for="selRecordAudioDevice">ALSA 音频输入设备</label>
@@ -1155,6 +1242,56 @@
                   <div class="check-pills">
                     <label class="inline-check"><input type="checkbox" id="chkAiTargetPerson" value="person" /> 人形 (Person)</label>
                     <label class="inline-check"><input type="checkbox" id="chkAiTargetPet" value="pet" /> 宠物 (猫 / 狗 / 鸟)</label>
+                    <label class="inline-check"><input type="checkbox" id="chkAiTargetVehicle" value="vehicle" /> 车辆 (汽车 / 摩托 / 自行车)</label>
+                    <label class="inline-check"><input type="checkbox" id="chkAiTargetPackage" value="package" /> 包裹/箱包 (背包 / 手提包 / 行李箱)</label>
+                    <label class="inline-check"><input type="checkbox" id="chkAiTargetCustom" value="custom" /> 自定义类别</label>
+                  </div>
+                </div>
+
+                <div class="field-block">
+                  <label for="inpAiCustomClasses">自定义类别 ID 映射（可选，用于自定义火焰 / 烟雾 / 快递等 ONNX 模型）</label>
+                  <input type="text" id="inpAiCustomClasses" placeholder="格式：ID:标签:名称，如 0:custom:火焰, 1:custom:烟雾（留空使用默认 COCO 映射）" />
+                  <div class="muted small">填写后会取代默认 COCO 类别映射，并自动兼容任意类别数量的 YOLO ONNX 输出。</div>
+                </div>
+
+                <div class="field-block">
+                  <div class="grid-2col">
+                    <div class="field-block">
+                      <label for="numAiDwellSec">滞留告警阈值 (秒，0 = 立即触发)</label>
+                      <input type="number" id="numAiDwellSec" min="0" max="300" step="1" value="0" />
+                    </div>
+                    <div class="setting-row" style="align-items: center;">
+                      <div class="setting-copy">
+                        <div class="setting-title">启用虚拟绊线（越线触发）</div>
+                        <div class="muted small">目标中心穿过绊线或达到滞留时长才触发告警。</div>
+                      </div>
+                      <label class="switch">
+                        <input type="checkbox" id="chkAiTripwireEnabled" />
+                        <span class="slider"></span>
+                      </label>
+                    </div>
+                  </div>
+                  <div id="wrapAiTripwire" hidden style="margin-top: 8px;">
+                    <div class="grid-2col">
+                      <div class="field-block">
+                        <label>起点坐标 (X1% / Y1%)</label>
+                        <div class="input-action-row">
+                          <input type="number" id="numTripwireX1" min="0" max="100" value="10" aria-label="绊线起点 X 百分比" />
+                          <input type="number" id="numTripwireY1" min="0" max="100" value="50" aria-label="绊线起点 Y 百分比" />
+                        </div>
+                      </div>
+                      <div class="field-block">
+                        <label>终点坐标 (X2% / Y2%)</label>
+                        <div class="input-action-row">
+                          <input type="number" id="numTripwireX2" min="0" max="100" value="90" aria-label="绊线终点 X 百分比" />
+                          <input type="number" id="numTripwireY2" min="0" max="100" value="50" aria-label="绊线终点 Y 百分比" />
+                        </div>
+                      </div>
+                    </div>
+                    <div class="inline-actions" style="margin-top: 6px; gap: 6px;">
+                      <button type="button" class="btn btn-ghost btn-sm" id="btnTripwireHoriz">水平中线</button>
+                      <button type="button" class="btn btn-ghost btn-sm" id="btnTripwireVert">垂直中线</button>
+                    </div>
                   </div>
                 </div>
 
@@ -1262,7 +1399,7 @@
                   </div>
                 </div>
 
-                <div class="setting-row setting-row-sep">
+                <div class="setting-row setting-row-sep" id="rowRtspAudioToggle">
                   <div class="setting-copy">
                     <div class="setting-title">RTSP 同步采集麦克风音频 (ALSA)</div>
                     <div class="muted small">仅当摄像头或主机接有可用麦克风时开启；通过应用内统一音频通道复用，与本地录像同时开启不冲突。</div>
@@ -1272,6 +1409,8 @@
                     <span class="slider"></span>
                   </label>
                 </div>
+
+                <div class="muted small" id="hintRtspAudio" hidden></div>
 
                 <div class="field-block" id="wrapRtspAudioDevice" hidden>
                   <label for="selRtspAudioDevice">ALSA 音频输入设备</label>
@@ -1338,7 +1477,23 @@
                     <div class="check-pills">
                       <label class="inline-check"><input type="checkbox" id="chkNotifyPerson" /> AI 检测到人形</label>
                       <label class="inline-check"><input type="checkbox" id="chkNotifyPet" /> AI 检测到宠物</label>
+                      <label class="inline-check"><input type="checkbox" id="chkNotifyVehicle" /> AI 检测到车辆</label>
+                      <label class="inline-check"><input type="checkbox" id="chkNotifyPackage" /> AI 检测到包裹</label>
+                      <label class="inline-check"><input type="checkbox" id="chkNotifyCustom" /> AI 自定义目标</label>
                       <label class="inline-check"><input type="checkbox" id="chkNotifyMotion" /> 触发移动侦测</label>
+                    </div>
+                  </div>
+
+                  <div class="field-block">
+                    <label class="field-caption">系统运维告警（可选，独立于侦测冷却）</label>
+                    <div class="check-pills">
+                      <label class="inline-check"><input type="checkbox" id="chkNotifyOpsOffline" /> 摄像头掉线且重连失败</label>
+                      <label class="inline-check"><input type="checkbox" id="chkNotifyOpsStorageLow" /> 存储空间低于阈值</label>
+                      <label class="inline-check"><input type="checkbox" id="chkNotifyOpsReadonly" /> 磁盘只读/不可写</label>
+                    </div>
+                    <div class="field-block" id="wrapOpsMinFreeGb" hidden style="margin-top: 8px; max-width: 240px;">
+                      <label for="numOpsMinFreeGb">低空间告警阈值 (GB, 0 = 关闭)</label>
+                      <input type="number" id="numOpsMinFreeGb" min="0" max="10000" step="0.5" value="5" />
                     </div>
                   </div>
 
@@ -1821,7 +1976,7 @@
               </div>
 
               <div class="about-grid">
-                <div class="about-kv"><span>当前版本</span><strong id="aboutVersion">v2.5.1</strong></div>
+                <div class="about-kv"><span>当前版本</span><strong id="aboutVersion">v2.5.2</strong></div>
                 <div class="about-kv"><span>FFmpeg 引擎</span><strong id="aboutFfmpeg">-</strong></div>
                 <div class="about-kv"><span>当前视频编码器</span><strong id="aboutEncoder">-</strong></div>
                 <div class="about-kv"><span>当前访问账号</span><strong id="aboutUser">-</strong></div>
@@ -1922,6 +2077,7 @@
     <p class="muted" id="dlgConfirmMessage">确定要永久删除该文件吗？此操作不可恢复。</p>
     <div class="dlg-actions">
       <button class="btn btn-ghost" id="btnDlgCancel">取消</button>
+      <button class="btn btn-secondary" id="btnDlgExtra" type="button" hidden></button>
       <button class="btn btn-danger" id="btnDlgConfirm">确认删除</button>
     </div>
   </dialog>
@@ -2009,6 +2165,6 @@
   </div>
 
   <div class="toast-container" id="toastContainer"></div>
-  <script type="module" src="app.js?v=2.5.1"></script>
+  <script type="module" src="app.js?v=2.5.2"></script>
 </body>
 </html>

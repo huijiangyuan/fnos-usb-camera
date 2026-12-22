@@ -11,6 +11,7 @@ import http.client
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import threading
@@ -490,10 +491,18 @@ class TestOptimizationLogic(unittest.TestCase):
                 loc=loc,
                 storage=st,
                 encoder_cfg={"encoder": "h264_vaapi", "device": "/dev/dri/renderD128"},
+                fps=30,
             )
             cmd_vaapi = popen_mock.call_args[0][0]
             self.assertEqual(rec_vaapi.encoder, "h264_vaapi")
             self.assertIn("-vaapi_device", cmd_vaapi)
+            self.assertIn("-bf", cmd_vaapi)
+            self.assertIn("-level", cmd_vaapi)
+            self.assertEqual(cmd_vaapi[cmd_vaapi.index("-level") + 1], "51")
+            self.assertIn("-fps_mode", cmd_vaapi)
+            self.assertEqual(cmd_vaapi[cmd_vaapi.index("-fps_mode") + 1], "cfr")
+            self.assertEqual(cmd_vaapi[cmd_vaapi.index("-r") + 1], "30")
+            self.assertNotIn("passthrough", cmd_vaapi)
             rec_vaapi.stop()
 
             rec_qsv = recorder.Mp4Recorder(
@@ -824,7 +833,7 @@ class TestRecordingAndMultiClient(unittest.TestCase):
             fake_meta = {"filename": rec.filename, "trigger": "ai", "duration": 4.2}
             saved_done = threading.Event()
 
-            def fake_stop():
+            def fake_stop(**_kwargs):
                 saved_done.set()
                 return fake_meta
 
@@ -878,7 +887,7 @@ class TestRecordingAndMultiClient(unittest.TestCase):
             entered_stop = threading.Event()
             allow_finish = threading.Event()
 
-            def blocking_stop():
+            def blocking_stop(**_kwargs):
                 entered_stop.set()
                 allow_finish.wait(timeout=2.0)
                 return None
@@ -1446,7 +1455,7 @@ class TestV23Upgrades(unittest.TestCase):
         # Outside window stops active schedule recorder asynchronously
         stop_done = threading.Event()
 
-        def _fake_stop():
+        def _fake_stop(**_kwargs):
             stop_done.set()
             return None
 
@@ -3442,6 +3451,25 @@ class TestPrebufferAndUnifiedAudio(unittest.TestCase):
         # Nonexistent or inaccessible devices must be rejected (M3)
         self.assertEqual(audio_manager.resolve_alsa_capture_device("hw:2,1", discovered=fake_devs), "")
         self.assertEqual(audio_manager.resolve_alsa_capture_device("hw:0,0", discovered=fake_devs), "")
+        # USB capture devices must take priority over onboard analog ports in auto mode
+        mixed_devs = [
+            {"id": "hw:0,0", "accessible": True, "is_usb": False},
+            {"id": "hw:2,0", "accessible": True, "is_usb": True},
+        ]
+        self.assertEqual(audio_manager.resolve_alsa_capture_device("auto", discovered=mixed_devs), "hw:2,0")
+        mgr = audio_manager.AudioManager(ffmpeg_bin="/usr/bin/ffmpeg")
+        with mock.patch("audio_manager.discover_alsa_capture_devices", return_value=mixed_devs):
+            st_mixed = mgr.get_status({})
+            self.assertTrue(st_mixed["has_capture_device"])
+            self.assertTrue(st_mixed["has_usb_capture_device"])
+        with mock.patch("audio_manager.discover_alsa_capture_devices", return_value=[{"id": "hw:0,0", "accessible": True, "is_usb": False}]):
+            st_onboard = mgr.get_status({})
+            self.assertTrue(st_onboard["has_capture_device"])
+            self.assertFalse(st_onboard["has_usb_capture_device"])
+        with mock.patch("audio_manager.discover_alsa_capture_devices", return_value=[]):
+            st_empty = mgr.get_status({})
+            self.assertFalse(st_empty["has_capture_device"])
+            self.assertFalse(st_empty["has_usb_capture_device"])
 
     def test_record_audio_settings_global_and_per_camera_profile(self) -> None:
         tmp = tempfile.TemporaryDirectory()
@@ -4136,6 +4164,1522 @@ class TestPrebufferAndUnifiedAudio(unittest.TestCase):
         _ = resp_bad.read()
         conn.close()
         self.assertEqual(resp_bad.status, 403)
+
+
+class TestP0Optimizations(unittest.TestCase):
+    def test_h264_prebuffer_gop_alignment_and_sps_pps_prepend(self) -> None:
+        buf = recorder.H264Prebuffer(max_bytes=512 * 1024, max_sec=4.0)
+        sps = b"\x00\x00\x00\x01\x67\x42\x00\x1e"
+        pps = b"\x00\x00\x00\x01\x68\xce\x3c\x80"
+        idr = b"\x00\x00\x00\x01\x65\x88\x84\x00" + b"\xaa" * 32
+        p_frame = b"\x00\x00\x00\x01\x41\x9a\x00\x01" + b"\xbb" * 32
+        end_marker = b"\x00\x00\x00\x01\x09\xf0"
+
+        # Leading P-frame before first SPS/IDR must be ignored from GOP prebuffer
+        buf.feed(p_frame + sps + pps + idr + p_frame, ts_mono=1.0)
+        self.assertTrue(buf.has_keyframe())
+        snap1 = buf.snapshot()
+        self.assertTrue(snap1[0][1].startswith(sps))
+
+        # Second GOP starting with bare IDR (no SPS/PPS) must have cached SPS+PPS prepended
+        buf.feed(idr + p_frame + end_marker, ts_mono=6.0)
+        snap2 = buf.snapshot()
+        # First GOP (ts=1.0) exceeds max_sec=4.0 relative to ts=6.0 so must be evicted at GOP boundary
+        self.assertTrue(all(ts >= 6.0 for ts, _ in snap2))
+        self.assertTrue(snap2[0][1].startswith(sps + pps + idr))
+
+    def test_mp4_recorder_h264_copy_and_segment_commands(self) -> None:
+        seg_csv = Path("/tmp/test_seg.csv")
+        seg_pat = "/tmp/SCH_20261221_143920_video0_%05d.mp4"
+        cmd_copy, env_copy = recorder.Mp4Recorder.build_command(
+            "/usr/bin/ffmpeg",
+            "h264_copy",
+            "",
+            Path("/tmp/out.mp4"),
+            has_audio=False,
+            fps=25,
+            video_mode="h264_copy",
+            segment_sec=600,
+            segment_list_path=seg_csv,
+            segment_pattern=seg_pat,
+        )
+        self.assertIsNone(env_copy)
+        self.assertIn("h264", cmd_copy)
+        self.assertIn("copy", cmd_copy)
+        self.assertIn("-an", cmd_copy)
+        self.assertIn("segment", cmd_copy)
+        self.assertIn("600", cmd_copy)
+        self.assertIn("movflags=+frag_keyframe+empty_moov+default_base_moof", cmd_copy)
+        self.assertIn(str(seg_csv), cmd_copy)
+        self.assertIn(seg_pat, cmd_copy)
+
+        cmd_copy_aud, _ = recorder.Mp4Recorder.build_command(
+            "/usr/bin/ffmpeg",
+            "h264_copy",
+            "",
+            Path("/tmp/out.mp4"),
+            has_audio=True,
+            fps=30,
+            video_mode="h264_copy",
+            audio_fd=7,
+        )
+        self.assertIn("pipe:7", cmd_copy_aud)
+        self.assertIn("1:a:0", cmd_copy_aud)
+        self.assertIn("aac", cmd_copy_aud)
+
+    def test_mp4_recorder_segment_poll_registers_completed_and_skips_preexisting(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        st = storage.StorageManager(etc_dir=tmp.name, data_var=tmp.name, share_paths="", accessible_paths="")
+        loc = st.get_active_record_dir()
+        old_file = Path(loc.path) / "SCH_20260101_000000_video0.mp4"
+        old_file.write_bytes(b"old")
+
+        reported: list[dict] = []
+
+        class FakeProc:
+            def __init__(self) -> None:
+                self.pid = 999
+                self.returncode = 0
+                self.stdin = io.BytesIO()
+                self.stderr = io.BytesIO()
+
+            def poll(self) -> int:
+                return 0
+
+            def wait(self, timeout: float | None = None) -> int:
+                return 0
+
+            def terminate(self) -> None:
+                pass
+
+            def kill(self) -> None:
+                pass
+
+        with mock.patch("recorder.subprocess.Popen", return_value=FakeProc()):
+            rec = recorder.Mp4Recorder(
+                ffmpeg_bin="/usr/bin/ffmpeg",
+                device="/dev/video0",
+                camera_name="Cam",
+                trigger="schedule",
+                loc=loc,
+                storage=st,
+                segment_sec=300,
+                on_segment_saved=lambda e: reported.append(e),
+            )
+            seg1 = Path(loc.path) / "SCH_20261221_120000_video0.mp4"
+            seg2 = Path(loc.path) / "SCH_20261221_120500_video0.mp4"
+            seg1.write_bytes(b"mp4-seg1-data")
+            seg2.write_bytes(b"mp4-seg2-data")
+            assert rec._segment_list_path is not None
+            rec._segment_list_path.write_text(
+                f"{seg1.name},0.0,300.0\n{seg2.name},300.0,450.5\n",
+                encoding="utf-8",
+            )
+            last_entry = rec.stop()
+            csv_path = rec._segment_list_path
+
+        self.assertIsNotNone(last_entry)
+        self.assertEqual(last_entry["filename"], seg2.name)
+        self.assertEqual([e["filename"] for e in reported], [seg1.name])
+        self.assertFalse(csv_path.exists())
+        listed = st.reconcile_and_list_recordings()["items"]
+        names = {it["filename"] for it in listed}
+        self.assertIn(seg1.name, names)
+        self.assertIn(seg2.name, names)
+
+    def test_eco_frame_scaler_command_and_throttling(self) -> None:
+        scaler = recorder.EcoFrameScaler("/usr/bin/ffmpeg", on_eco_frame=lambda _b: None, max_width=640, quality=10, sample_interval=0.125)
+        cmd = scaler.build_command()
+        self.assertIn("scale='min(640,iw)':-2", cmd)
+        self.assertIn("10", cmd)
+        self.assertTrue(scaler.submit_frame(b"\xff\xd8a\xff\xd9", now=10.0))
+        self.assertFalse(scaler.submit_frame(b"\xff\xd8b\xff\xd9", now=10.05))
+        self.assertTrue(scaler.submit_frame(b"\xff\xd8c\xff\xd9", now=10.15))
+
+    def test_viewer_channel_mute_frames_and_idle_armed_prebuffer_5fps(self) -> None:
+        ch = stream_manager.ViewerChannel("v1")
+        ch.set_preview_opts(mute_frames=True)
+        ch.push_frame(b"\xff\xd8x\xff\xd9")
+        ch.push_event({"type": "motion", "data": {"triggered": True}})
+        frame, evs, _seq = ch.wait_next(timeout=0.2, last_frame_seq=0)
+        self.assertIsNone(frame)
+        self.assertEqual(len(evs), 1)
+        self.assertEqual(evs[0]["type"], "motion")
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        st = storage.StorageManager(etc_dir=tmp.name, data_var=tmp.name, share_paths="", accessible_paths="")
+        sess = stream_manager.CameraSession(
+            device="/dev/video0",
+            camera_name="Cam",
+            ffmpeg_bin="/usr/bin/ffmpeg",
+            storage=st,
+            encoder_resolver=lambda: {"encoder": "libx264", "device": ""},
+            ai_manager=mock.MagicMock(is_ready=lambda: False),
+        )
+        sess._running = True
+        sess._gen = 1
+        fake_t = 100.0
+        with mock.patch("stream_manager.time.time", side_effect=lambda: fake_t):
+            # Armed with no active viewer -> sampled at 5fps (0.2s interval)
+            for i in range(10):
+                fake_t = 100.0 + i * 0.05  # 20fps input
+                sess._on_frame(b"\xff\xd8frame\xff\xd9", gen=1)
+            self.assertLessEqual(len(sess._prebuffer), 3)
+
+            # With active MJPEG viewer -> full frame rate appended
+            sess._viewers["active"] = stream_manager.ViewerChannel("active")
+            before = len(sess._prebuffer)
+            for i in range(10, 15):
+                fake_t = 100.0 + i * 0.05
+                sess._on_frame(b"\xff\xd8frame\xff\xd9", gen=1)
+            self.assertEqual(len(sess._prebuffer) - before, 5)
+
+    def test_camera_session_continuous_schedule_uses_native_segment_without_restart(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        st = storage.StorageManager(etc_dir=tmp.name, data_var=tmp.name, share_paths="", accessible_paths="")
+        sess = stream_manager.CameraSession(
+            device="/dev/video0",
+            camera_name="Cam",
+            ffmpeg_bin="/usr/bin/ffmpeg",
+            storage=st,
+            encoder_resolver=lambda: {"encoder": "libx264", "device": ""},
+            ai_manager=mock.MagicMock(is_ready=lambda: False),
+        )
+        sess.record_schedule_enabled = True
+        sess.record_schedule_mode = "continuous"
+        sess.record_segment_sec = 300
+        fake_rec = mock.MagicMock()
+        fake_rec.trigger = "schedule"
+        fake_rec.is_segmented = True
+        fake_rec.start_ts = 100.0
+        sess._recorder = fake_rec
+        with (
+            mock.patch.object(sess, "is_record_schedule_active", return_value=True),
+            mock.patch.object(sess, "_stop_recorder_async_locked") as stop_mock,
+        ):
+            sess._check_motion_clip_timers_locked(now=900.0)
+        stop_mock.assert_not_called()
+
+    def test_rtsp_local_proxy_endpoints_security_and_forwarding(self) -> None:
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        received: dict[str, Any] = {}
+
+        class FakeGo2RtcHandler(BaseHTTPRequestHandler):
+            def log_message(self, _fmt, *_args) -> None:
+                pass
+
+            def do_GET(self) -> None:
+                received["get_path"] = self.path
+                received["get_auth"] = self.headers.get("Authorization")
+                self.send_response(200)
+                self.send_header("Content-Type", "video/mp4")
+                self.end_headers()
+                self.wfile.write(b"fake-fmp4-stream")
+
+            def do_POST(self) -> None:
+                ln = int(self.headers.get("Content-Length") or "0")
+                received["post_path"] = self.path
+                received["post_auth"] = self.headers.get("Authorization")
+                received["offer"] = self.rfile.read(ln).decode("utf-8")
+                ans = b"v=0\r\na=answer-ok\r\n"
+                self.send_response(200)
+                self.send_header("Content-Type", "application/sdp")
+                self.send_header("Content-Length", str(len(ans)))
+                self.end_headers()
+                self.wfile.write(ans)
+
+        go2rtc_srv = HTTPServer(("127.0.0.1", 0), FakeGo2RtcHandler)
+        go2rtc_port = go2rtc_srv.server_address[1]
+        threading.Thread(target=go2rtc_srv.serve_forever, daemon=True).start()
+        self.addCleanup(go2rtc_srv.server_close)
+        self.addCleanup(go2rtc_srv.shutdown)
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        p = Path(tmp.name)
+        st = storage.StorageManager(etc_dir=str(p), data_var=str(p), share_paths="", accessible_paths="")
+        st.update_settings(
+            {
+                "rtsp_enabled": True,
+                "rtsp_api_port": go2rtc_port,
+                "rtsp_auth_enabled": True,
+                "rtsp_username": "camuser",
+                "rtsp_password": "secret",
+            }
+        )
+        cams = [{"device": "/dev/video0", "name": "TestCam", "id": "cam0", "formats": []}]
+        with mock.patch("stream_manager.scan_cameras", return_value={"cameras": cams, "count": 1, "errors": [], "fingerprint": "x"}):
+            streams = stream_manager.StreamManager(storage=st, ffmpeg_bin="/usr/bin/ffmpeg", socket_path="")
+        self.addCleanup(streams.shutdown)
+        ctx = srv_main.AppContext(
+            storage=st,
+            streams=streams,
+            auth=auth_manager.AuthManager(data_var=p),
+            agent=agent_manager.AgentManager(data_var=p),
+            www_dir=Path(__file__).resolve().parent.parent / "usb-camera" / "app" / "www",
+            gateway_prefix="/app/usb-camera",
+        )
+        srv = srv_main.ThreadingHTTPServer(("127.0.0.1", 0), srv_main.CameraHTTPHandler, ctx)
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+
+        with mock.patch.object(streams.rtsp_manager, "get_local_proxy_info", return_value=(False, go2rtc_port)):
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            conn.request("GET", "/app/usb-camera/api/rtsp/mse?device=/dev/video0")
+            resp = conn.getresponse()
+            _ = resp.read()
+            conn.close()
+            self.assertEqual(resp.status, 503)
+
+        with mock.patch.object(streams.rtsp_manager, "get_local_proxy_info", return_value=(True, go2rtc_port)):
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            conn.request("GET", "/app/usb-camera/api/rtsp/mse?device=/dev/video0")
+            resp = conn.getresponse()
+            body = resp.read()
+            conn.close()
+            self.assertEqual(resp.status, 200)
+            self.assertEqual(body, b"fake-fmp4-stream")
+            self.assertEqual(received["get_path"], "/api/stream.mp4?src=usbcam0")
+            self.assertTrue((received["get_auth"] or "").startswith("Basic "))
+
+            # Unknown device must be rejected (prevents arbitrary src SSRF)
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            conn.request("GET", "/app/usb-camera/api/rtsp/mse?device=other_stream")
+            resp_404 = conn.getresponse()
+            _ = resp_404.read()
+            conn.close()
+            self.assertEqual(resp_404.status, 404)
+
+            offer_json = json.dumps({"sdp": "v=0\r\na=offer\r\n"}).encode("utf-8")
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            conn.request(
+                "POST",
+                "/app/usb-camera/api/rtsp/webrtc?device=/dev/video0",
+                body=offer_json,
+                headers={"Content-Type": "application/json"},
+            )
+            resp_rtc = conn.getresponse()
+            rtc_data = json.loads(resp_rtc.read().decode("utf-8"))
+            conn.close()
+            self.assertEqual(resp_rtc.status, 200)
+            self.assertTrue(rtc_data["ok"])
+            self.assertIn("a=answer-ok", rtc_data["sdp"])
+            self.assertEqual(received["post_path"], "/api/webrtc?src=usbcam0")
+
+    def test_h264_copy_and_segment_end_to_end_with_ffmpeg(self) -> None:
+        import shutil
+
+        ffmpeg_bin = shutil.which("ffmpeg")
+        if not ffmpeg_bin:
+            self.skipTest("ffmpeg not available in local environment")
+        raw_h264 = subprocess.check_output(
+            [
+                ffmpeg_bin,
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=size=160x120:rate=10",
+                "-t",
+                "2",
+                "-c:v",
+                "libx264",
+                "-g",
+                "10",
+                "-bf",
+                "0",
+                "-pix_fmt",
+                "yuv420p",
+                "-f",
+                "h264",
+                "pipe:1",
+            ],
+            timeout=15,
+        )
+        self.assertGreater(len(raw_h264), 100)
+        prebuf = recorder.H264Prebuffer()
+        prebuf.feed(raw_h264, ts_mono=time.monotonic())
+        self.assertTrue(prebuf.has_keyframe())
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        st = storage.StorageManager(etc_dir=tmp.name, data_var=tmp.name, share_paths="", accessible_paths="")
+        loc = st.get_active_record_dir()
+        rec = recorder.Mp4Recorder(
+            ffmpeg_bin=ffmpeg_bin,
+            device="/dev/video0",
+            camera_name="TestH264",
+            trigger="schedule",
+            loc=loc,
+            storage=st,
+            h264_prebuffer=prebuf.snapshot(),
+            width=160,
+            height=120,
+            fps=10,
+            video_mode="h264_copy",
+            segment_sec=60,
+        )
+        rec.push_h264(raw_h264)
+        entry = rec.stop()
+        self.assertIsNotNone(entry)
+        self.assertEqual(entry["encoder"], "h264_copy")
+        self.assertGreater(entry["size_bytes"], 500)
+        self.assertTrue((Path(loc.path) / entry["filename"]).exists())
+
+
+class TestP1OpsAlertsAndForecast(unittest.TestCase):
+    def test_ops_alert_events_normalization_and_edge_dedup(self) -> None:
+        ev_list = notifier.normalize_notify_events(
+            ["ai_person", "ops_camera_offline", "ops_storage_low", "ops_storage_readonly", "unknown"]
+        )
+        self.assertEqual(
+            ev_list,
+            ["ai_person", "ops_camera_offline", "ops_storage_low", "ops_storage_readonly"],
+        )
+
+        n = notifier.AlertNotifier()
+        self.addCleanup(n.shutdown)
+        st = {
+            "notify_enabled": True,
+            "notify_events": ["ops_camera_offline", "ops_storage_low"],
+            "notify_wecom_enabled": True,
+            "notify_wecom_webhook": "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=test",
+            "notify_cooldown_sec": 60,
+        }
+        with mock.patch.object(n, "_submit_delivery") as submit_mock:
+            self.assertTrue(
+                n.dispatch_ops_event(st, "cam0", "客厅", "ops_camera_offline", "重试 3 次失败", now=1000.0)
+            )
+            self.assertEqual(submit_mock.call_count, 1)
+            kw = submit_mock.call_args.kwargs
+            self.assertIsNone(kw["jpeg_bytes"])
+            self.assertIsNone(kw["video_collector"])
+
+            self.assertFalse(
+                n.dispatch_ops_event(st, "cam0", "客厅", "ops_camera_offline", "重试 4 次失败", now=1200.0)
+            )
+            self.assertTrue(
+                n.dispatch_ops_event(st, "storage:/rec", "录像盘", "ops_storage_low", "剩余 2GB", now=1205.0)
+            )
+            self.assertEqual(submit_mock.call_count, 2)
+
+            self.assertFalse(
+                n.dispatch_ops_event(st, "storage:/rec", "录像盘", "ops_storage_readonly", "EROFS", now=1210.0)
+            )
+
+            n.clear_ops_state("cam0", "ops_camera_offline")
+            self.assertTrue(
+                n.dispatch_ops_event(st, "cam0", "客厅", "ops_camera_offline", "再次掉线", now=1220.0)
+            )
+            self.assertEqual(submit_mock.call_count, 3)
+
+            self.assertTrue(
+                n.dispatch_ops_event(st, "cam0", "客厅", "ops_camera_offline", "仍离线", now=3100.0)
+            )
+            self.assertEqual(submit_mock.call_count, 4)
+
+    def test_quota_stats_forecast_and_storage_health(self) -> None:
+        import errno
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        st = storage.StorageManager(etc_dir=tmp.name, data_var=tmp.name, share_paths="", accessible_paths="")
+        loc = st.get_active_record_dir()
+
+        qs0 = st.get_quota_stats(now=1_700_000_000.0)
+        self.assertEqual(qs0["avg_daily_gb"], 0.0)
+        self.assertIsNone(qs0["estimated_days_left"])
+        self.assertTrue(qs0["record_writable"])
+
+        now_ts = 1_700_000_000.0
+        one_gb = 1024**3
+        old_entry = {
+            "id": f"{loc.id}:SCH_old.mp4",
+            "kind": "video",
+            "dir_id": loc.id,
+            "dir_label": loc.label,
+            "filename": "SCH_old.mp4",
+            "device": "/dev/video0",
+            "camera_name": "Cam",
+            "trigger": "schedule",
+            "tags": ["schedule"],
+            "date": "2023-11-01",
+            "start_ts": now_ts - 10 * 86400,
+            "end_ts": now_ts - 10 * 86400 + 60,
+            "duration": 60,
+            "size_bytes": 10 * one_gb,
+            "has_thumb": False,
+        }
+        r1 = {**old_entry, "id": f"{loc.id}:SCH_r1.mp4", "filename": "SCH_r1.mp4", "date": "2023-11-12", "start_ts": now_ts - 2 * 86400, "end_ts": now_ts - 2 * 86400 + 60, "size_bytes": 2 * one_gb}
+        r2 = {**old_entry, "id": f"{loc.id}:SCH_r2.mp4", "filename": "SCH_r2.mp4", "date": "2023-11-14", "start_ts": now_ts - 3600, "end_ts": now_ts - 3540, "size_bytes": 2 * one_gb}
+        st.add_recording_entry(old_entry)
+        st.add_recording_entry(r1)
+        st.add_recording_entry(r2)
+        with (
+            mock.patch.object(st, "_reconcile_videos_locked", return_value=[old_entry, r1, r2]),
+            mock.patch("storage.shutil.disk_usage", return_value=mock.Mock(free=20 * one_gb)),
+        ):
+            st._index_dirty = True
+            qs = st.get_quota_stats(now=now_ts)
+        self.assertEqual(qs["recent_7d_gb"], 4.0)
+        self.assertEqual(qs["avg_daily_gb"], 2.0)
+        self.assertEqual(qs["estimated_days_left"], 10.0)
+
+        with mock.patch("storage.shutil.disk_usage", return_value=mock.Mock(free=3 * one_gb)):
+            health_low = st.check_storage_health(min_free_gb=5.0, probe_write=True)
+        self.assertTrue(health_low["writable"])
+        self.assertTrue(health_low["low_space"])
+        self.assertEqual(health_low["free_gb"], 3.0)
+
+        custom_rec = Path(tmp.name) / "custom_rec"
+        custom_rec.mkdir()
+        st.update_settings({"record_dir_id": "custom:records", "custom_record_path": str(custom_rec)})
+        real_open = open
+
+        def fake_open(path, *args, **kwargs):
+            if ".ops_probe_" in str(path):
+                raise OSError(errno.EROFS, "Read-only file system")
+            return real_open(path, *args, **kwargs)
+
+        with mock.patch("builtins.open", side_effect=fake_open):
+            health_ro = st.check_storage_health(min_free_gb=5.0, probe_write=True)
+        self.assertFalse(health_ro["writable"])
+        self.assertIn("EROFS", health_ro["write_error"])
+        self.assertEqual(health_ro["path"], str(custom_rec))
+
+    def test_camera_session_offline_alert_after_repeated_reconnect_failures(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        st = storage.StorageManager(etc_dir=tmp.name, data_var=tmp.name, share_paths="", accessible_paths="")
+        sess = stream_manager.CameraSession(
+            device="/dev/video99_missing",
+            camera_name="OfflineCam",
+            ffmpeg_bin="/usr/bin/ffmpeg",
+            storage=st,
+            encoder_resolver=lambda: {"encoder": "libx264", "device": ""},
+            ai_manager=mock.MagicMock(is_ready=lambda: False),
+        )
+        sess.motion_enabled = True
+        sess.motion_background_armed = True
+        sess._unexpected_disconnect = True
+        sess._reconnect_attempts = 0
+        sess._next_reconnect_ts = 0.0
+
+        with mock.patch("stream_manager.os.path.exists", return_value=False):
+            sess.try_reconnect(now=100.0)
+            self.assertFalse(sess.consume_offline_alert()[0])
+            sess.try_reconnect(now=200.0)
+            self.assertFalse(sess.consume_offline_alert()[0])
+            sess.try_reconnect(now=300.0)
+            pending, attempts, _err = sess.consume_offline_alert()
+            self.assertTrue(pending)
+            self.assertEqual(attempts, 3)
+            self.assertFalse(sess.consume_offline_alert()[0])
+
+        sess._running = True
+        sess._gen = 1
+        sess._on_frame(b"\xff\xd8ok\xff\xd9", gen=1)
+        self.assertEqual(sess._reconnect_attempts, 0)
+        self.assertFalse(sess._offline_alert_pending)
+
+
+class TestP1AiClassesAndTracker(unittest.TestCase):
+    def test_ai_targets_custom_classes_and_tripwire_normalization(self) -> None:
+        self.assertEqual(
+            ai_detector.normalize_ai_targets(["person", "vehicle", "package", "custom", "invalid", "vehicle"]),
+            ["person", "vehicle", "package", "custom"],
+        )
+        self.assertEqual(ai_detector.normalize_ai_targets([]), ["person"])
+
+        cmap = ai_detector.parse_custom_classes("0:fire:火焰, 1:烟雾\n2:BAD-TAG!:快递\n-1:bad:skip\n1000:bad:skip")
+        self.assertEqual(cmap["0"], ["fire", "火焰"])
+        self.assertEqual(cmap["1"], ["custom", "烟雾"])
+        self.assertEqual(cmap["2"], ["custom", "快递"])
+        self.assertNotIn("-1", cmap)
+        self.assertNotIn("1000", cmap)
+
+        self.assertEqual(ai_detector.normalize_tripwire_line([[-0.2, 0.5], [1.4, 0.5]]), [[0.0, 0.5], [1.0, 0.5]])
+        self.assertEqual(ai_detector.normalize_tripwire_line([[0.5, 0.5], [0.5, 0.5]]), [])
+        self.assertEqual(ai_detector.normalize_tripwire_line([[0.1, 0.2]]), [])
+
+    def test_object_tracker_dwell_time_and_tripwire_crossing(self) -> None:
+        tr = ai_detector.ObjectTracker(iou_thresh=0.25, expire_sec=3.0)
+        det0 = {"tag": "person", "label": "人形", "score": 0.9, "bbox": [0.4, 0.1, 0.6, 0.5]}
+
+        # No rules -> immediate alert
+        r0 = tr.update([det0], now=10.0, dwell_sec=0.0, tripwire_line=None)
+        self.assertEqual(r0["alert_tags"], ["person"])
+
+        # Dwell time rule: requires >= 3s continuous presence
+        tr.reset()
+        r1 = tr.update([det0], now=10.0, dwell_sec=3.0)
+        self.assertEqual(r1["alert_tags"], [])
+        self.assertEqual(r1["detections"][0]["dwell_sec"], 0.0)
+        r2 = tr.update([det0], now=12.0, dwell_sec=3.0)
+        self.assertEqual(r2["alert_tags"], [])
+        self.assertEqual(r2["detections"][0]["dwell_sec"], 2.0)
+        r3 = tr.update([det0], now=13.2, dwell_sec=3.0)
+        self.assertEqual(r3["alert_tags"], ["person"])
+        self.assertTrue(r3["detections"][0]["alert_qualified"])
+        self.assertEqual(r3["detections"][0]["track_id"], r1["detections"][0]["track_id"])
+
+        # Tripwire crossing: overlapping bbox moving across horizontal line y=0.5 triggers once
+        tr.reset()
+        line = [[0.0, 0.5], [1.0, 0.5]]
+        t1 = tr.update([{"tag": "vehicle", "label": "汽车", "score": 0.85, "bbox": [0.2, 0.2, 0.5, 0.7]}], now=20.0, tripwire_line=line)
+        self.assertEqual(t1["alert_tags"], [])
+        t2 = tr.update([{"tag": "vehicle", "label": "汽车", "score": 0.88, "bbox": [0.2, 0.35, 0.5, 0.85]}], now=21.0, tripwire_line=line)
+        self.assertEqual(t2["alert_tags"], ["vehicle"])
+        self.assertEqual(t2["tripwire_hits"], 1)
+        self.assertTrue(t2["detections"][0]["crossed_line"])
+        # Subsequent frame on same side must not re-trigger tripwire
+        t3 = tr.update([{"tag": "vehicle", "label": "汽车", "score": 0.88, "bbox": [0.2, 0.4, 0.5, 0.9]}], now=22.0, tripwire_line=line)
+        self.assertEqual(t3["alert_tags"], [])
+
+        # Stale track expires after expire_sec
+        tr.update([], now=30.0)
+        self.assertEqual(len(tr._tracks), 0)
+
+    def test_ai_manager_detect_sends_custom_map_in_bin_header(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        mgr = ai_detector.AiManager(data_var=Path(tmp.name))
+        captured = bytearray()
+
+        class FakeProc:
+            def __init__(self) -> None:
+                self.stdin = io.BytesIO()
+                self.stdout = io.BytesIO(b'{"ok": true, "detections": [], "tags": [], "ms": 1.0}\n')
+
+            def poll(self) -> None:
+                return None
+
+        fake_proc = FakeProc()
+        with mock.patch.object(mgr, "_ensure_worker_locked", return_value=fake_proc):
+            orig_write = fake_proc.stdin.write
+
+            def cap_write(data: bytes) -> int:
+                captured.extend(data)
+                return orig_write(data)
+
+            fake_proc.stdin.write = cap_write  # type: ignore[method-assign]
+            mgr.detect(b"\xff\xd8abc\xff\xd9", conf=0.5, targets=["custom"], custom_classes="0:fire:火焰")
+
+        header = bytes(captured).split(b"\n", 1)[0].decode("ascii")
+        parts = header.split(" ")
+        self.assertEqual(len(parts), 5)
+        self.assertEqual(parts[0], "BIN")
+        decoded = json.loads(base64.b64decode(parts[4]).decode("utf-8"))
+        self.assertEqual(decoded["0"], ["fire", "火焰"])
+
+    def test_notifier_and_stream_session_extended_ai_tags_and_rules(self) -> None:
+        self.assertEqual(
+            notifier.normalize_notify_events(["ai_vehicle", "ai_package", "ai_custom"]),
+            ["ai_vehicle", "ai_package", "ai_custom"],
+        )
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        st = storage.StorageManager(etc_dir=tmp.name, data_var=tmp.name, share_paths="", accessible_paths="")
+        mock_notif = mock.MagicMock()
+        sess = stream_manager.CameraSession(
+            device="/dev/video0",
+            camera_name="GateCam",
+            ffmpeg_bin="/usr/bin/ffmpeg",
+            storage=st,
+            encoder_resolver=lambda: {"encoder": "libx264", "device": ""},
+            ai_manager=mock.MagicMock(is_ready=lambda: True),
+            notifier=mock_notif,
+        )
+        sess._running = True
+        sess._gen = 1
+        sess.ai_enabled = True
+        sess.ai_dwell_sec = 0
+        sess.ai_tripwire_enabled = True
+        sess.ai_tripwire_line = [[0.0, 0.5], [1.0, 0.5]]
+
+        fake_rec = mock.MagicMock()
+        with mock.patch.object(sess, "_create_recorder_locked", return_value=fake_rec) as rec_mock:
+            # First frame above line -> no alert dispatch or recording yet
+            res1 = {"detections": [{"tag": "vehicle", "label": "汽车", "score": 0.91, "bbox": [0.2, 0.2, 0.5, 0.7]}], "tags": ["vehicle"], "ms": 10}
+            sess._on_ai_result(res1, gen=1, source_frame=b"\xff\xd8a\xff\xd9")
+            mock_notif.dispatch_event.assert_not_called()
+            rec_mock.assert_not_called()
+
+            # Second frame crosses line -> dispatches ai_vehicle with tripwire note and starts recorder
+            res2 = {"detections": [{"tag": "vehicle", "label": "汽车", "score": 0.92, "bbox": [0.2, 0.35, 0.5, 0.85]}], "tags": ["vehicle"], "ms": 10}
+            sess._on_ai_result(res2, gen=1, source_frame=b"\xff\xd8b\xff\xd9")
+            rec_mock.assert_called_once()
+            fake_rec.add_ai_detections.assert_called_once()
+        mock_notif.dispatch_event.assert_called_once()
+        kw = mock_notif.dispatch_event.call_args.kwargs
+        self.assertEqual(kw["event_kind"], "ai_vehicle")
+        self.assertIn("触发越线", kw["detail"])
+
+
+class TestP1ImageControlsAndPresets(unittest.TestCase):
+    def test_image_controls_dependency_order_clamp_and_partial_error(self) -> None:
+        fake_caps = {
+            "supported": True,
+            "controls": [
+                {"key": "focus_absolute", "cid": v4l2_probe.V4L2_CID_FOCUS_ABSOLUTE, "label": "手动焦距", "kind": "int", "min": 0, "max": 255, "step": 1, "default": 50, "value": 50},
+                {"key": "focus_auto", "cid": v4l2_probe.V4L2_CID_FOCUS_AUTO, "label": "自动对焦", "kind": "bool", "min": 0, "max": 1, "step": 1, "default": 1, "value": 1},
+                {"key": "brightness", "cid": v4l2_probe.V4L2_CID_BRIGHTNESS, "label": "亮度", "kind": "int", "min": 0, "max": 100, "step": 1, "default": 50, "value": 50},
+                {"key": "gain", "cid": v4l2_probe.V4L2_CID_GAIN, "label": "增益", "kind": "int", "min": 0, "max": 10, "step": 1, "default": 2, "value": 2},
+            ],
+        }
+        writes: list[tuple[int, int]] = []
+
+        def fake_set(_fd: int, cid: int, val: int) -> None:
+            if cid == v4l2_probe.V4L2_CID_GAIN:
+                raise OSError(13, "Permission denied")
+            writes.append((cid, val))
+
+        with (
+            mock.patch("v4l2_probe.os.path.exists", return_value=True),
+            mock.patch("v4l2_probe.os.open", return_value=99),
+            mock.patch("v4l2_probe.os.close"),
+            mock.patch("v4l2_probe.probe_image_controls", return_value=fake_caps),
+            mock.patch("v4l2_probe._set_ctrl", side_effect=fake_set),
+        ):
+            # Pass focus_absolute BEFORE focus_auto intentionally to assert auto switch writes first
+            res = v4l2_probe.apply_image_controls(
+                "/dev/video0",
+                {"focus_absolute": 999, "focus_auto": 0, "brightness": -5, "gain": 8, "unknown_key": 1},
+            )
+        self.assertEqual([c for c, _v in writes], [v4l2_probe.V4L2_CID_BRIGHTNESS, v4l2_probe.V4L2_CID_FOCUS_AUTO, v4l2_probe.V4L2_CID_FOCUS_ABSOLUTE])
+        self.assertEqual(res["applied"]["focus_auto"], 0)
+        self.assertEqual(res["applied"]["focus_absolute"], 255)
+        self.assertEqual(res["applied"]["brightness"], 0)
+        self.assertIn("gain", res["errors"])
+        self.assertNotIn("unknown_key", res["applied"])
+
+    def test_image_presets_normalization_and_daytime_window(self) -> None:
+        presets = storage.normalize_image_presets(
+            {
+                "day": {"brightness": 60, "focus_auto": 1, "bad_key": 9},
+                "night": {"brightness": 35, "focus_auto": 0, "focus_absolute": 20},
+                "unknown": {"brightness": 10},
+            }
+        )
+        self.assertEqual(presets["day"], {"brightness": 60, "focus_auto": 1})
+        self.assertEqual(presets["night"], {"brightness": 35, "focus_auto": 0, "focus_absolute": 20})
+        self.assertNotIn("unknown", presets)
+
+        self.assertTrue(storage.is_image_daytime("07:00", "19:00", now_dt=dt.datetime(2026, 12, 21, 12, 0)))
+        self.assertFalse(storage.is_image_daytime("07:00", "19:00", now_dt=dt.datetime(2026, 12, 21, 22, 0)))
+        # Wrap-around window (e.g. night-shift)
+        self.assertTrue(storage.is_image_daytime("20:00", "06:00", now_dt=dt.datetime(2026, 12, 21, 23, 0)))
+        self.assertFalse(storage.is_image_daytime("20:00", "06:00", now_dt=dt.datetime(2026, 12, 21, 12, 0)))
+
+    def test_camera_session_auto_image_preset_switches_once_per_period(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        st = storage.StorageManager(etc_dir=tmp.name, data_var=tmp.name, share_paths="", accessible_paths="")
+        sess = stream_manager.CameraSession(
+            device="/dev/video0",
+            camera_name="Cam",
+            ffmpeg_bin="/usr/bin/ffmpeg",
+            storage=st,
+            encoder_resolver=lambda: {"encoder": "libx264", "device": ""},
+            ai_manager=mock.MagicMock(is_ready=lambda: False),
+        )
+        sess.image_auto_enabled = True
+        sess.image_day_start = "07:00"
+        sess.image_night_start = "19:00"
+        sess.image_presets = {"day": {"focus_auto": 1}, "night": {"focus_auto": 0, "focus_absolute": 30}}
+
+        with (
+            mock.patch("stream_manager.os.path.exists", return_value=True),
+            mock.patch("stream_manager.apply_image_controls", return_value={"applied": {"focus_auto": 1}}) as apply_mock,
+        ):
+            self.assertEqual(sess.sync_image_preset(now_dt=dt.datetime(2026, 12, 21, 10, 0)), "day")
+            self.assertIsNone(sess.sync_image_preset(now_dt=dt.datetime(2026, 12, 21, 11, 0)))
+            self.assertEqual(apply_mock.call_count, 1)
+            self.assertEqual(sess.sync_image_preset(now_dt=dt.datetime(2026, 12, 21, 21, 0)), "night")
+            self.assertEqual(apply_mock.call_count, 2)
+            self.assertEqual(apply_mock.call_args_list[1][0][1], {"focus_auto": 0, "focus_absolute": 30})
+
+    def test_camera_controls_http_endpoints(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        p = Path(tmp.name)
+        st = storage.StorageManager(etc_dir=str(p), data_var=str(p), share_paths="", accessible_paths="")
+        cams = [{"device": "/dev/video0", "name": "TestCam", "id": "cam0", "formats": []}]
+        with mock.patch("stream_manager.scan_cameras", return_value={"cameras": cams, "count": 1, "errors": [], "fingerprint": "x"}):
+            streams = stream_manager.StreamManager(storage=st, ffmpeg_bin="/usr/bin/ffmpeg", socket_path="")
+        self.addCleanup(streams.shutdown)
+        ctx = srv_main.AppContext(
+            storage=st,
+            streams=streams,
+            auth=auth_manager.AuthManager(data_var=p),
+            agent=agent_manager.AgentManager(data_var=p),
+            www_dir=Path(__file__).resolve().parent.parent / "usb-camera" / "app" / "www",
+            gateway_prefix="/app/usb-camera",
+        )
+        srv = srv_main.ThreadingHTTPServer(("127.0.0.1", 0), srv_main.CameraHTTPHandler, ctx)
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+
+        fake_ctrls = {"supported": True, "controls": [{"key": "brightness", "label": "亮度", "kind": "int", "min": 0, "max": 100, "step": 1, "default": 50, "value": 55}]}
+        with (
+            mock.patch.object(srv_main, "get_image_controls", return_value=fake_ctrls),
+            mock.patch.object(srv_main, "apply_image_controls", return_value={**fake_ctrls, "applied": {"brightness": 40}, "errors": {}}) as apply_mock,
+            mock.patch.object(streams.feishu_bot, "sync"),
+        ):
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            conn.request("GET", "/app/usb-camera/api/camera/controls?device=/dev/video0")
+            r_get = conn.getresponse()
+            d_get = json.loads(r_get.read().decode("utf-8"))
+            conn.close()
+            self.assertEqual(r_get.status, 200)
+            self.assertTrue(d_get["supported"])
+
+            payload = json.dumps({"device": "/dev/video0", "action": "save_preset", "preset": "night", "values": {"brightness": 40}}).encode("utf-8")
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            conn.request("POST", "/app/usb-camera/api/camera/controls", body=payload, headers={"Content-Type": "application/json"})
+            r_post = conn.getresponse()
+            d_post = json.loads(r_post.read().decode("utf-8"))
+            conn.close()
+            self.assertEqual(r_post.status, 200)
+            self.assertEqual(d_post["image_presets"]["night"], {"brightness": 40})
+            apply_mock.assert_called_once()
+
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            conn.request("GET", "/app/usb-camera/api/camera/controls?device=/dev/video99")
+            r_bad = conn.getresponse()
+            _ = r_bad.read()
+            conn.close()
+            self.assertEqual(r_bad.status, 400)
+
+
+class TestAuditRegressions(unittest.TestCase):
+    def test_segmented_stop_deferred_callbacks_no_deadlock(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        p = Path(tmp.name)
+        st = storage.StorageManager(etc_dir=str(p), data_var=str(p), share_paths="", accessible_paths="")
+        loc = st.get_active_record_dir()
+        mgr_lock = threading.RLock()
+        saved_events: list[str] = []
+        done_evt = threading.Event()
+
+        def on_saved(entry: dict[str, Any]) -> None:
+            with mgr_lock:
+                saved_events.append(entry["filename"])
+                if len(saved_events) >= 2:
+                    done_evt.set()
+
+        sess = stream_manager.CameraSession(
+            device="/dev/video1",
+            camera_name="SegCam",
+            ffmpeg_bin="/usr/bin/ffmpeg",
+            storage=st,
+            encoder_resolver=lambda: {"encoder": "libx264", "device": ""},
+            ai_manager=mock.MagicMock(is_ready=lambda: False),
+            on_recording_saved=on_saved,
+        )
+        fake_proc = mock.MagicMock()
+        fake_proc.poll.return_value = 0
+        fake_proc.wait.return_value = 0
+        fake_proc.returncode = 0
+        fake_proc.stdin = io.BytesIO()
+        fake_proc.stderr = io.BytesIO()
+        with mock.patch.object(recorder.Mp4Recorder, "_spawn_ffmpeg", return_value=fake_proc):
+            rec = recorder.Mp4Recorder(
+                ffmpeg_bin="/usr/bin/ffmpeg",
+                device="/dev/video1",
+                camera_name="SegCam",
+                trigger="schedule",
+                loc=loc,
+                storage=st,
+                video_mode="h264_copy",
+                segment_sec=60,
+                on_segment_saved=sess._on_segment_saved,
+            )
+        rec.start_ts = dt.datetime(2026, 12, 21, 10, 0, 0).timestamp()
+        rec._segment_stem = ""
+        seg1 = Path(loc.path) / "SCH_20261221_100000_video1.mp4"
+        seg2 = Path(loc.path) / "SCH_20261221_100100_video1.mp4"
+        seg1.write_bytes(b"mp4-seg-1")
+        seg2.write_bytes(b"mp4-seg-2")
+        os.utime(seg1, (rec.start_ts + 60, rec.start_ts + 60))
+        os.utime(seg2, (rec.start_ts + 120, rec.start_ts + 120))
+        sess._recorder = rec
+
+        # Hold mgr_lock while stopping under sess._lock — must NOT deadlock
+        with mgr_lock:
+            with sess._lock:
+                sess._stop_recorder_locked()
+        self.assertTrue(done_evt.wait(timeout=3.0), f"callbacks missed: {saved_events}")
+        self.assertEqual(sorted(saved_events), ["SCH_20261221_100000_video1.mp4", "SCH_20261221_100100_video1.mp4"])
+
+    def test_segmented_active_filenames_and_regex_isolation(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        p = Path(tmp.name)
+        st = storage.StorageManager(etc_dir=str(p), data_var=str(p), share_paths="", accessible_paths="")
+        loc = st.get_active_record_dir()
+        base_ts = dt.datetime(2026, 12, 21, 10, 0, 0).timestamp()
+        fake_proc = mock.MagicMock()
+        fake_proc.poll.return_value = 0
+        fake_proc.wait.return_value = 0
+        fake_proc.returncode = 0
+        fake_proc.stdin = io.BytesIO()
+        fake_proc.stderr = io.BytesIO()
+        with mock.patch.object(recorder.Mp4Recorder, "_spawn_ffmpeg", return_value=fake_proc):
+            rec = recorder.Mp4Recorder(
+                ffmpeg_bin="/usr/bin/ffmpeg",
+                device="/dev/video1",
+                camera_name="Cam1",
+                trigger="schedule",
+                loc=loc,
+                storage=st,
+                video_mode="h264_copy",
+                segment_sec=60,
+            )
+        rec.start_ts = base_ts
+        seg1 = Path(loc.path) / "SCH_20261221_100005_video1.mp4"
+        seg2 = Path(loc.path) / "SCH_20261221_100105_video1.mp4"
+        other = Path(loc.path) / "SCH_20261221_100050_video10.mp4"
+        older = Path(loc.path) / "SCH_20261221_090000_video1.mp4"
+        rec._segment_stem = ""
+        for f, mtime in ((seg1, base_ts + 65), (seg2, base_ts + 125), (other, base_ts + 80), (older, base_ts - 1800)):
+            f.write_bytes(b"x" * 2048)
+            os.utime(f, (mtime, mtime))
+
+        active = rec.active_filenames()
+        self.assertIn(seg1.name, active)
+        self.assertIn(seg2.name, active)
+        self.assertNotIn(other.name, active)
+        self.assertNotIn(older.name, active)
+
+        entries = rec._poll_segments(include_all=True, emit_callbacks=False)
+        by_name = {e["filename"]: e for e in entries}
+        self.assertIn(seg1.name, by_name)
+        self.assertIn(seg2.name, by_name)
+        self.assertNotIn(other.name, by_name)
+        self.assertNotIn(older.name, by_name)
+        # Parsed start_ts from filename rather than session start_ts
+        self.assertAlmostEqual(by_name[seg2.name]["start_ts"], base_ts + 65.0, delta=1.0)
+        self.assertAlmostEqual(by_name[seg2.name]["duration"], 60.0, delta=1.0)
+
+        # Quota cleanup must keep active segments untouched
+        st.add_recording_entry(by_name[seg2.name])
+        st.update_settings({"quota_enabled": True, "quota_max_days": 0, "quota_max_gb": 0})
+        st.enforce_quota(active_filenames=active, force=True)
+        self.assertTrue(seg2.exists())
+
+    def test_eco_frame_scaler_crash_triggers_fallback_and_lock_free_stop(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        st = storage.StorageManager(etc_dir=tmp.name, data_var=tmp.name, share_paths="", accessible_paths="")
+        sess = stream_manager.CameraSession(
+            device="/dev/video0",
+            camera_name="EcoCam",
+            ffmpeg_bin="/usr/bin/ffmpeg",
+            storage=st,
+            encoder_resolver=lambda: {"encoder": "libx264", "device": ""},
+            ai_manager=mock.MagicMock(is_ready=lambda: False),
+        )
+        ch = sess.add_viewer("v1", eco=True)
+        sess._running = True
+        sess._gen = 1
+        fake_scaler = mock.MagicMock()
+        fake_scaler.is_alive = False
+        fake_scaler.frames_out = 5
+        fake_scaler.started_at = time.monotonic() - 10.0
+        sess._eco_scaler = fake_scaler
+
+        sess._on_frame(b"\xff\xd8FULL\xff\xd9", gen=1)
+        self.assertIsNone(sess._eco_scaler)
+        item = ch.frames.get(timeout=0.5)
+        self.assertEqual(item, b"\xff\xd8FULL\xff\xd9")
+
+        # Verify EcoFrameScaler.is_alive turns False after reader exits
+        sc = recorder.EcoFrameScaler(ffmpeg_bin="/usr/bin/ffmpeg", on_eco_frame=lambda _f: None)
+        sc._proc = mock.MagicMock()
+        sc._proc.poll.return_value = 0
+        sc._proc.stdout = io.BytesIO(b"")
+        sc._reader_loop()
+        self.assertFalse(sc.is_alive)
+
+    def test_ops_camera_offline_not_cleared_by_popen_only_real_frame(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        st = storage.StorageManager(etc_dir=tmp.name, data_var=tmp.name, share_paths="", accessible_paths="")
+        sess = stream_manager.CameraSession(
+            device="/dev/video0",
+            camera_name="FlakyCam",
+            ffmpeg_bin="/usr/bin/ffmpeg",
+            storage=st,
+            encoder_resolver=lambda: {"encoder": "libx264", "device": ""},
+            ai_manager=mock.MagicMock(is_ready=lambda: False),
+        )
+        sess.motion_enabled = True
+        sess.motion_background_armed = True
+        sess._running = True
+        sess._gen = 1
+        sess._reconnect_attempts = 2
+        fake_proc = mock.MagicMock()
+        fake_proc.stdout = io.BytesIO(b"")
+        fake_proc.poll.return_value = 1
+        sess._read_mjpeg_loop(fake_proc, gen=1)
+        alert, attempts, _err = sess.consume_offline_alert()
+        self.assertTrue(alert)
+        self.assertEqual(attempts, 3)
+
+        # Simulated Popen restart without a frame does not set recovered flag
+        sess._next_reconnect_ts = 0.0
+        with (
+            mock.patch("stream_manager.os.path.exists", return_value=True),
+            mock.patch.object(sess, "_start_pipeline_locked", side_effect=lambda: setattr(sess, "_running", True)),
+        ):
+            self.assertTrue(sess.try_reconnect(now=time.time()))
+        self.assertFalse(sess.consume_offline_recovered())
+
+        # Real frame clears offline state and emits recovery once
+        sess._on_frame(b"\xff\xd8OK\xff\xd9", gen=sess._gen)
+        self.assertTrue(sess.consume_offline_recovered())
+        self.assertFalse(sess.consume_offline_recovered())
+
+    def test_h264_prebuffer_snapshot_with_tail_preserves_incomplete_nal(self) -> None:
+        pb = recorder.H264Prebuffer()
+        pb.feed(b"\x00\x00\x00\x01\x25tail_only", ts_mono=1.0)
+        self.assertEqual(pb.snapshot_with_tail(), [])
+
+        sps = b"\x00\x00\x00\x01\x67\x42\x00\x1f"
+        pps = b"\x00\x00\x00\x01\x68\xce\x38\x80"
+        idr = b"\x00\x00\x00\x01\x65\x88\x84"
+        tail = b"\x00\x00\x00\x01\x41\x9a\x22"
+        pb.clear()
+        pb.feed(sps + pps + idr + tail, ts_mono=2.0)
+        snap = pb.snapshot_with_tail()
+        joined = b"".join(chunk for _ts, chunk in snap)
+        self.assertTrue(joined.endswith(tail))
+        self.assertIn(sps, joined)
+
+    def test_ai_worker_bin_drains_bytes_on_malformed_custom_map(self) -> None:
+        import importlib.util
+        import types
+
+        fake_ort = types.ModuleType("onnxruntime")
+        fake_ort.SessionOptions = mock.MagicMock
+        fake_inp = types.SimpleNamespace(name="input")
+        fake_sess = mock.MagicMock()
+        fake_sess.get_inputs.return_value = [fake_inp]
+        fake_ort.InferenceSession = mock.MagicMock(return_value=fake_sess)
+        fake_np = types.ModuleType("numpy")
+        fake_pil = types.ModuleType("PIL")
+        fake_pil_img = types.ModuleType("PIL.Image")
+        fake_pil.Image = fake_pil_img
+        seen_payloads: list[bytes] = []
+
+        worker_path = Path(__file__).resolve().parent.parent / "usb-camera" / "app" / "server" / "ai_worker.py"
+        spec = importlib.util.spec_from_file_location("ai_worker_test_mod", worker_path)
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        with mock.patch.dict(sys.modules, {"onnxruntime": fake_ort, "numpy": fake_np, "PIL": fake_pil, "PIL.Image": fake_pil_img}):
+            spec.loader.exec_module(mod)
+
+        bad_payload = b"BADJPG1234"
+        good_payload = b"GOODJPG5678"
+        raw_in = (
+            f"BIN {len(bad_payload)} 0.45 person !!!not_base64!!!\n".encode("ascii")
+            + bad_payload
+            + f"BIN {len(good_payload)} 0.45 person\n".encode("ascii")
+            + good_payload
+            + b'{"cmd":"quit"}\n'
+        )
+        fake_stdin = types.SimpleNamespace(buffer=io.BytesIO(raw_in))
+        out_buf = io.BytesIO()
+        fake_stdout = types.SimpleNamespace(buffer=out_buf)
+
+        def fake_run(_sess, _inp, jpeg_bytes, _conf, _targets, custom_map=None):
+            seen_payloads.append(jpeg_bytes)
+            return {"ok": True, "detections": [], "tags": [], "ms": 1}
+
+        with (
+            mock.patch.object(mod, "run_detect", side_effect=fake_run),
+            mock.patch.object(mod.sys, "argv", ["ai_worker.py", "--model", "dummy.onnx"]),
+            mock.patch.object(mod.sys, "stdin", fake_stdin),
+            mock.patch.object(mod.sys, "stdout", fake_stdout),
+        ):
+            mod.main()
+
+        lines = [json.loads(line) for line in out_buf.getvalue().decode("utf-8").splitlines() if line.strip()]
+        self.assertEqual(lines[0], {"ready": True})
+        self.assertFalse(lines[1]["ok"])
+        self.assertTrue(lines[2]["ok"])
+        self.assertEqual(seen_payloads, [good_payload])
+
+    def test_go2rtc_proxy_http_exception_returns_502_and_mse_nosniff(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        p = Path(tmp.name)
+        st = storage.StorageManager(etc_dir=str(p), data_var=str(p), share_paths="", accessible_paths="")
+        with mock.patch("stream_manager.scan_cameras", return_value={"cameras": [], "count": 0, "errors": [], "fingerprint": ""}):
+            streams = stream_manager.StreamManager(storage=st, ffmpeg_bin="/usr/bin/ffmpeg", socket_path="")
+        self.addCleanup(streams.shutdown)
+        ctx = srv_main.AppContext(
+            storage=st,
+            streams=streams,
+            auth=auth_manager.AuthManager(data_var=p),
+            agent=agent_manager.AgentManager(data_var=p),
+            www_dir=p,
+            gateway_prefix="/app/usb-camera",
+        )
+        srv = srv_main.ThreadingHTTPServer(("127.0.0.1", 0), srv_main.CameraHTTPHandler, ctx)
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+
+        bad_conn = mock.MagicMock()
+        bad_conn.getresponse.side_effect = http.client.BadStatusLine("broken")
+        ok_resp = mock.MagicMock()
+        ok_resp.status = 200
+        ok_resp.getheader.return_value = "video/mp4"
+        ok_resp.read.side_effect = [b"ftypmp42", b""]
+        ok_conn = mock.MagicMock()
+        ok_conn.getresponse.return_value = ok_resp
+
+        real_http_conn = http.client.HTTPConnection
+
+        def _fake_conn_factory(host, p_num=None, *args, **kwargs):
+            if p_num == 1984:
+                return current_mock[0]
+            return real_http_conn(host, p_num, *args, **kwargs)
+
+        current_mock = [bad_conn]
+        with mock.patch.object(
+            srv_main.CameraHTTPHandler,
+            "_resolve_go2rtc_proxy_target",
+            return_value=(1984, "cam0", {}),
+        ):
+            with mock.patch.object(srv_main.http.client, "HTTPConnection", side_effect=_fake_conn_factory):
+                c1 = real_http_conn("127.0.0.1", port, timeout=5)
+                c1.request("GET", "/app/usb-camera/api/rtsp/mse?device=/dev/video0")
+                r1 = c1.getresponse()
+                b1 = r1.read()
+                c1.close()
+                self.assertEqual(r1.status, 502)
+                self.assertIn(b"go2rtc", b1)
+
+                c2 = real_http_conn("127.0.0.1", port, timeout=5)
+                c2.request("POST", "/app/usb-camera/api/rtsp/webrtc?device=/dev/video0", body=b"v=0\r\n", headers={"Content-Type": "application/sdp"})
+                r2 = c2.getresponse()
+                _ = r2.read()
+                c2.close()
+                self.assertEqual(r2.status, 502)
+
+                current_mock[0] = ok_conn
+                c3 = real_http_conn("127.0.0.1", port, timeout=5)
+                c3.request("GET", "/app/usb-camera/api/rtsp/mse?device=/dev/video0")
+                r3 = c3.getresponse()
+                data3 = r3.read()
+                nosniff = r3.getheader("X-Content-Type-Options")
+                c3.close()
+                self.assertEqual(r3.status, 200)
+                self.assertEqual(data3, b"ftypmp42")
+                self.assertEqual(nosniff, "nosniff")
+
+    def test_ai_detector_storage_and_v4l2_edge_guards(self) -> None:
+        self.assertEqual(ai_detector.parse_custom_classes("5:fire:A:B"), {"5": ["fire", "A:B"]})
+        self.assertEqual(ai_detector.normalize_tripwire_line([[float("nan"), 0.1], [0.9, 0.1]]), [])
+        self.assertEqual(ai_detector.normalize_tripwire_line([[float("inf"), 0.1], [0.9, 0.1]]), [])
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        st = storage.StorageManager(etc_dir=tmp.name, data_var=tmp.name, share_paths="", accessible_paths="")
+        st.update_settings({"ops_alert_min_free_gb": float("nan")})
+        self.assertEqual(st.get_settings()["ops_alert_min_free_gb"], 5.0)
+        st.update_settings({"ops_alert_min_free_gb": float("inf")})
+        self.assertEqual(st.get_settings()["ops_alert_min_free_gb"], 5.0)
+
+        fake_caps = {
+            "supported": True,
+            "controls": [
+                {"key": "exposure_auto", "cid": v4l2_probe.V4L2_CID_EXPOSURE_AUTO, "label": "曝光", "kind": "menu", "min": 1, "max": 3, "step": 1, "default": 3, "value": 1},
+                {"key": "exposure_absolute", "cid": v4l2_probe.V4L2_CID_EXPOSURE_ABSOLUTE, "label": "曝光值", "kind": "int", "min": 1, "max": 100, "step": 1, "default": 50, "value": 20},
+                {"key": "auto_white_balance", "cid": v4l2_probe.V4L2_CID_AUTO_WHITE_BALANCE, "label": "白平衡", "kind": "bool", "min": 0, "max": 1, "step": 1, "default": 1, "value": 0},
+                {"key": "white_balance_temperature", "cid": v4l2_probe.V4L2_CID_WHITE_BALANCE_TEMPERATURE, "label": "色温", "kind": "int", "min": 2800, "max": 6500, "step": 1, "default": 4600, "value": 3200},
+                {"key": "focus_auto", "cid": v4l2_probe.V4L2_CID_FOCUS_AUTO, "label": "自动对焦", "kind": "bool", "min": 0, "max": 1, "step": 1, "default": 1, "value": 0},
+                {"key": "focus_absolute", "cid": v4l2_probe.V4L2_CID_FOCUS_ABSOLUTE, "label": "焦距", "kind": "int", "min": 0, "max": 255, "step": 1, "default": 40, "value": 10},
+            ],
+        }
+        writes: list[int] = []
+        with (
+            mock.patch("v4l2_probe.os.path.exists", return_value=True),
+            mock.patch("v4l2_probe.os.open", return_value=99),
+            mock.patch("v4l2_probe.os.close"),
+            mock.patch("v4l2_probe.probe_image_controls", return_value=fake_caps),
+            mock.patch("v4l2_probe._set_ctrl", side_effect=lambda _fd, cid, _val: writes.append(cid)),
+        ):
+            res = v4l2_probe.apply_image_controls("/dev/video0", reset_defaults=True)
+        self.assertEqual(
+            writes,
+            [v4l2_probe.V4L2_CID_EXPOSURE_AUTO, v4l2_probe.V4L2_CID_AUTO_WHITE_BALANCE, v4l2_probe.V4L2_CID_FOCUS_AUTO],
+        )
+        self.assertEqual(res["errors"], {})
+
+    def test_indexed_segment_prevents_overwrite_with_real_ffmpeg(self) -> None:
+        import shutil
+        ff = shutil.which("ffmpeg")
+        if not ff:
+            self.skipTest("ffmpeg not available")
+        ffprobe = ff.replace("ffmpeg", "ffprobe")
+        h264_raw = subprocess.run(
+            [
+                ff, "-hide_banner", "-loglevel", "error", "-f", "lavfi",
+                "-i", "testsrc=size=320x240:rate=15", "-t", "3.0",
+                "-c:v", "libx264", "-preset", "ultrafast", "-g", "15",
+                "-bsf:v", "dump_extra=freq=keyframe", "-f", "h264", "pipe:1",
+            ],
+            capture_output=True, check=True,
+        ).stdout
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        st = storage.StorageManager(etc_dir=tmp.name, data_var=tmp.name, share_paths="", accessible_paths="")
+        loc = st.get_active_record_dir()
+        rec = recorder.Mp4Recorder(
+            ffmpeg_bin=ff, device="/dev/video1", camera_name="TestSeg", trigger="schedule",
+            loc=loc, storage=st, video_mode="h264_copy", segment_sec=1, fps=15,
+        )
+        for off in range(0, len(h264_raw), 16384):
+            rec.push_h264(h264_raw[off : off + 16384], ts_mono=time.monotonic())
+        last = rec.stop(emit_callbacks=False)
+        deferred = rec.drain_deferred_segments()
+        files = sorted(p.name for p in Path(loc.path).glob("*.mp4"))
+        self.assertEqual(len(files), 3, f"expected 3 distinct segments, got {files}")
+        self.assertIsNotNone(last)
+        self.assertEqual(len(deferred) + 1, 3)
+        for fn in files:
+            self.assertIsNotNone(storage.VIDEO_META_RE.match(fn))
+            fpath = Path(loc.path) / fn
+            meta = st._infer_recording_meta(loc, fpath, fpath.stat())
+            self.assertEqual(meta["device"], "/dev/video1")
+            pr = subprocess.run(
+                [ffprobe, "-v", "error", "-show_entries", "format=duration", "-of", "default=nw=1:nk=1", str(fpath)],
+                capture_output=True, text=True, check=True,
+            )
+            self.assertGreater(float(pr.stdout.strip()), 0.5)
+
+    def test_video_meta_non_greedy_quota_tiebreak_and_reconnect_retry(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        p = Path(tmp.name)
+        st = storage.StorageManager(etc_dir=str(p), data_var=str(p), share_paths="", accessible_paths="")
+        loc = st.get_active_record_dir()
+        base_ts = dt.datetime(2026, 12, 21, 10, 0, 0).timestamp()
+        seg0 = Path(loc.path) / "SCH_20261221_100000_video1_00000.mp4"
+        seg5 = Path(loc.path) / "SCH_20261221_100000_video1_00005.mp4"
+        rec_dup = Path(loc.path) / "REC_20261221_100000_video1_1.mp4"
+        cap_dup = Path(loc.path) / "CAP_20261221_100000_video1_1.jpg"
+        for f, mtime in ((seg0, base_ts + 300), (seg5, base_ts + 3600), (rec_dup, base_ts + 20), (cap_dup, base_ts + 5)):
+            f.write_bytes(b"data" * 256)
+            os.utime(f, (mtime, mtime))
+
+        m0 = st._infer_recording_meta(loc, seg0, seg0.stat())
+        m5 = st._infer_recording_meta(loc, seg5, seg5.stat())
+        mr = st._infer_recording_meta(loc, rec_dup, rec_dup.stat())
+        mc = st._infer_capture_meta(loc, cap_dup, cap_dup.stat())
+        self.assertEqual(m0["device"], "/dev/video1")
+        self.assertEqual(m5["device"], "/dev/video1")
+        self.assertEqual(mr["device"], "/dev/video1")
+        self.assertEqual(mc["device"], "/dev/video1")
+        # Continuation segment _00005 does not inflate duration to 3600s
+        self.assertLessEqual(m5["duration"], 305.0)
+        self.assertGreater(m5["start_ts"], m0["start_ts"])
+
+        # Quota stats refreshes free_gb when record_dir changes even immediately after reconcile
+        alt_dir = p / "alt_records"
+        alt_dir.mkdir(parents=True, exist_ok=True)
+        calls: list[str] = []
+        real_du = storage.shutil.disk_usage
+        def spy_du(path):
+            calls.append(str(path))
+            return real_du(path)
+        with mock.patch.object(storage.shutil, "disk_usage", side_effect=spy_du):
+            st.get_quota_stats()
+            calls.clear()
+            st.update_settings({"record_dir_id": "custom:records", "custom_record_path": str(alt_dir)})
+            st.get_quota_stats()
+        self.assertTrue(any(str(alt_dir) in c for c in calls), f"expected disk_usage refresh on alt_dir, got {calls}")
+
+        # _segment_stem isolates same-session indexed segments
+        fake_proc = mock.MagicMock()
+        fake_proc.poll.return_value = 0
+        fake_proc.wait.return_value = 0
+        fake_proc.returncode = 0
+        fake_proc.stdin = io.BytesIO()
+        fake_proc.stderr = io.BytesIO()
+        with mock.patch.object(recorder.Mp4Recorder, "_spawn_ffmpeg", return_value=fake_proc):
+            rec = recorder.Mp4Recorder(
+                ffmpeg_bin="/usr/bin/ffmpeg", device="/dev/video1", camera_name="Cam1",
+                trigger="schedule", loc=loc, storage=st, video_mode="h264_copy", segment_sec=60,
+            )
+        rec.start_ts = base_ts
+        rec._segment_stem = "SCH_20261221_100000_video1"
+        rec._preexisting_files = set()
+        other_stem = Path(loc.path) / "SCH_20261221_100001_video1_00000.mp4"
+        other_stem.write_bytes(b"z" * 1024)
+        os.utime(other_stem, (base_ts + 30, base_ts + 30))
+        polled = {e["filename"]: e for e in rec._poll_segments(include_all=True, emit_callbacks=False)}
+        self.assertIn(seg0.name, polled)
+        self.assertIn(seg5.name, polled)
+        self.assertNotIn(other_stem.name, polled)
+        # Fallback chained end_ts prevents seg5 from sharing session start_ts
+        self.assertAlmostEqual(polled[seg5.name]["start_ts"], base_ts + 300.0, delta=1.0)
+
+        # try_reconnect keeps retrying when _start_pipeline_locked fails even if device node exists
+        sess = stream_manager.CameraSession(
+            device="/dev/video0", camera_name="RetryCam", ffmpeg_bin="/usr/bin/ffmpeg",
+            storage=st, encoder_resolver=lambda: {"encoder": "libx264", "device": ""},
+            ai_manager=mock.MagicMock(is_ready=lambda: False),
+        )
+        sess.motion_enabled = True
+        sess.motion_background_armed = True
+        sess._unexpected_disconnect = True
+        sess._next_reconnect_ts = 0.0
+        with (
+            mock.patch("stream_manager.os.path.exists", return_value=True),
+            mock.patch.object(sess, "_start_pipeline_locked", return_value=None),
+        ):
+            self.assertFalse(sess.try_reconnect(now=100.0))
+            self.assertTrue(sess._unexpected_disconnect)
+            self.assertEqual(sess._reconnect_attempts, 1)
+            self.assertFalse(sess.try_reconnect(now=200.0))
+            self.assertFalse(sess.try_reconnect(now=300.0))
+        alert, attempts, _ = sess.consume_offline_alert()
+        self.assertTrue(alert)
+        self.assertEqual(attempts, 3)
+
+        # reset_defaults writes dependent absolute control when paired auto default is manual (exposure_auto=1)
+        manual_caps = {
+            "supported": True,
+            "controls": [
+                {"key": "exposure_auto", "cid": v4l2_probe.V4L2_CID_EXPOSURE_AUTO, "label": "曝光", "kind": "menu", "min": 1, "max": 3, "step": 1, "default": 1, "value": 3},
+                {"key": "exposure_absolute", "cid": v4l2_probe.V4L2_CID_EXPOSURE_ABSOLUTE, "label": "曝光值", "kind": "int", "min": 1, "max": 100, "step": 1, "default": 50, "value": 10},
+            ],
+        }
+        writes: list[tuple[int, int]] = []
+        with (
+            mock.patch("v4l2_probe.os.path.exists", return_value=True),
+            mock.patch("v4l2_probe.os.open", return_value=99),
+            mock.patch("v4l2_probe.os.close"),
+            mock.patch("v4l2_probe.probe_image_controls", return_value=manual_caps),
+            mock.patch("v4l2_probe._set_ctrl", side_effect=lambda _fd, cid, val: writes.append((cid, val))),
+        ):
+            v4l2_probe.apply_image_controls("/dev/video0", reset_defaults=True)
+        self.assertEqual(
+            writes,
+            [(v4l2_probe.V4L2_CID_EXPOSURE_AUTO, 1), (v4l2_probe.V4L2_CID_EXPOSURE_ABSOLUTE, 50)],
+        )
+
+    def test_probe_image_controls_filters_degenerate_and_readonly(self) -> None:
+        import types
+
+        def fake_query(_fd: int, cid: int):
+            if cid == v4l2_probe.V4L2_CID_BRIGHTNESS:
+                return types.SimpleNamespace(minimum=0, maximum=0, step=6, default_value=2, flags=0x1000)
+            if cid == v4l2_probe.V4L2_CID_SATURATION:
+                return types.SimpleNamespace(minimum=0, maximum=0, step=0, default_value=0, flags=0x1000)
+            if cid == v4l2_probe.V4L2_CID_CONTRAST:
+                return types.SimpleNamespace(minimum=0, maximum=100, step=1, default_value=50, flags=v4l2_probe.V4L2_CTRL_FLAG_READ_ONLY)
+            if cid == v4l2_probe.V4L2_CID_AUTO_WHITE_BALANCE:
+                return types.SimpleNamespace(minimum=0, maximum=1, step=1, default_value=0, flags=0)
+            return None
+
+        with (
+            mock.patch("v4l2_probe._query_ctrl", side_effect=fake_query),
+            mock.patch("v4l2_probe._get_ctrl", return_value=0),
+        ):
+            res = v4l2_probe.probe_image_controls(99)
+        self.assertTrue(res["supported"])
+        self.assertEqual([c["key"] for c in res["controls"]], ["auto_white_balance"])
+
+    def test_inspect_storage_path_and_http_route(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        p = Path(tmp.name)
+        target = p / "old_cam"
+        target.mkdir()
+        (target / "REC_20261221_100000_video0.mp4").write_bytes(b"v" * 1024)
+        (target / "REC_20261221_100100_video0.mp4").write_bytes(b"")  # 0-byte ignored
+        (target / "REC_20261221_100000_video0.jpg").write_bytes(b"t" * 100)  # video thumb ignored
+        (target / ".hidden.jpg").write_bytes(b"h" * 50)  # dotfile ignored
+        (target / "CAP_20261221_100200_video0.jpg").write_bytes(b"c" * 256)
+
+        info = storage.inspect_storage_path(str(target))
+        self.assertTrue(info["ok"])
+        self.assertTrue(info["exists"])
+        self.assertEqual(info["video_count"], 1)
+        self.assertEqual(info["capture_count"], 1)
+        self.assertEqual(info["total_bytes"], 1280)
+
+        missing = storage.inspect_storage_path(str(p / "not_created_yet"))
+        self.assertTrue(missing["ok"])
+        self.assertFalse(missing["exists"])
+        self.assertEqual(missing["video_count"], 0)
+        self.assertEqual(missing["capture_count"], 0)
+        self.assertFalse((p / "not_created_yet").exists())  # strictly read-only
+
+        bad = storage.inspect_storage_path("/etc")
+        self.assertFalse(bad["ok"])
+
+        st = storage.StorageManager(etc_dir=str(p), data_var=str(p), share_paths="", accessible_paths="")
+        with mock.patch("stream_manager.scan_cameras", return_value={"cameras": [], "count": 0, "errors": [], "fingerprint": ""}):
+            streams = stream_manager.StreamManager(storage=st, ffmpeg_bin="/usr/bin/ffmpeg", socket_path="")
+        self.addCleanup(streams.shutdown)
+        ctx = srv_main.AppContext(
+            storage=st,
+            streams=streams,
+            auth=auth_manager.AuthManager(data_var=p),
+            agent=agent_manager.AgentManager(data_var=p),
+            www_dir=p,
+            gateway_prefix="/app/usb-camera",
+        )
+        srv = srv_main.ThreadingHTTPServer(("127.0.0.1", 0), srv_main.CameraHTTPHandler, ctx)
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+
+        c1 = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        c1.request("POST", "/app/usb-camera/api/storage/inspect-path", body=json.dumps({"path": str(target)}), headers={"Content-Type": "application/json"})
+        r1 = c1.getresponse()
+        d1 = json.loads(r1.read().decode("utf-8"))
+        c1.close()
+        self.assertEqual(r1.status, 200)
+        self.assertEqual(d1["video_count"], 1)
+        self.assertEqual(d1["capture_count"], 1)
+
+        c2 = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        c2.request("POST", "/app/usb-camera/api/storage/inspect-path", body=json.dumps({"path": "/etc"}), headers={"Content-Type": "application/json"})
+        r2 = c2.getresponse()
+        _ = r2.read()
+        c2.close()
+        self.assertEqual(r2.status, 400)
+
+    def test_storage_prune_dry_run_and_days_override(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        p = Path(tmp.name)
+        st = storage.StorageManager(etc_dir=str(p), data_var=str(p), share_paths="", accessible_paths="")
+        loc = st.get_active_record_dir()
+        now = time.time()
+        old_dt = dt.datetime.fromtimestamp(now - 10 * 86400)
+        new_dt = dt.datetime.fromtimestamp(now - 1 * 86400)
+        old_file = Path(loc.path) / f"REC_{old_dt.strftime('%Y%m%d_%H%M%S')}_video0.mp4"
+        new_file = Path(loc.path) / f"REC_{new_dt.strftime('%Y%m%d_%H%M%S')}_video0.mp4"
+        old_file.write_bytes(b"a" * 2048)
+        new_file.write_bytes(b"b" * 1024)
+
+        with mock.patch("stream_manager.scan_cameras", return_value={"cameras": [], "count": 0, "errors": [], "fingerprint": ""}):
+            streams = stream_manager.StreamManager(storage=st, ffmpeg_bin="/usr/bin/ffmpeg", socket_path="")
+        self.addCleanup(streams.shutdown)
+        ctx = srv_main.AppContext(
+            storage=st,
+            streams=streams,
+            auth=auth_manager.AuthManager(data_var=p),
+            agent=agent_manager.AgentManager(data_var=p),
+            www_dir=p,
+            gateway_prefix="/app/usb-camera",
+        )
+        srv = srv_main.ThreadingHTTPServer(("127.0.0.1", 0), srv_main.CameraHTTPHandler, ctx)
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+
+        def post_prune(payload):
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            conn.request("POST", "/app/usb-camera/api/storage/prune", body=json.dumps(payload), headers={"Content-Type": "application/json"})
+            resp = conn.getresponse()
+            data = json.loads(resp.read().decode("utf-8"))
+            conn.close()
+            return resp.status, data
+
+        # Dry run 7d reports 1 match without deleting
+        st_code, dry = post_prune({"max_days": 7, "dry_run": True})
+        self.assertEqual(st_code, 200)
+        self.assertTrue(dry["dry_run"])
+        self.assertEqual(dry["deleted_count"], 1)
+        self.assertEqual(dry["freed_bytes"], 2048)
+        self.assertEqual(dry["remaining_count"], 1)
+        self.assertTrue(old_file.exists())
+
+        # Invalid max_days rejected
+        bad_code, _ = post_prune({"max_days": -1})
+        self.assertEqual(bad_code, 400)
+        for bad_payload in (
+            {"max_days": True},
+            {"max_days": 1.9},
+            {"max_days": float("nan")},
+            {"max_days": 1e400},
+            {"max_gb": True},
+            {"max_gb": 10**400},
+        ):
+            raw_b = json.dumps(bad_payload).encode("utf-8")
+            c_bad = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            c_bad.request("POST", "/app/usb-camera/api/storage/prune", body=raw_b, headers={"Content-Type": "application/json"})
+            r_bad = c_bad.getresponse()
+            _ = r_bad.read()
+            c_bad.close()
+            self.assertEqual(r_bad.status, 400, f"expected 400 for {bad_payload}")
+
+        # Malformed JSON must return 400 rather than falling back to {} and pruning
+        c_mal = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        c_mal.request("POST", "/app/usb-camera/api/storage/prune", body=b"{broken", headers={"Content-Type": "application/json"})
+        r_mal = c_mal.getresponse()
+        _ = r_mal.read()
+        c_mal.close()
+        self.assertEqual(r_mal.status, 400)
+        self.assertTrue(old_file.exists())
+
+        # Concurrent delete race returns False instead of raising FileNotFoundError
+        self.assertFalse(st.delete_recording_entry(loc.id, "missing_race_file.mp4"))
+
+        # Auth-protected storage endpoints return 401 when PIN lock is enabled
+        st.update_settings(
+            {"auth_enabled": True, "auth_password_hash": auth_manager.hash_password("123456"), "auth_version": 1},
+            allow_auth_keys=True,
+        )
+        for protected_path in ("/app/usb-camera/api/storage/inspect-path", "/app/usb-camera/api/storage/prune"):
+            ca = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            ca.request("POST", protected_path, body=b"{}", headers={"Content-Type": "application/json"})
+            ra = ca.getresponse()
+            _ = ra.read()
+            ca.close()
+            self.assertEqual(ra.status, 401)
+        st.update_settings({"auth_enabled": False}, allow_auth_keys=True)
+
+        # Real 7d prune deletes only the 10-day-old file, keeps 1-day-old file
+        st_code2, real = post_prune({"max_days": 7, "max_gb": 0, "dry_run": False})
+        self.assertEqual(st_code2, 200)
+        self.assertEqual(real["deleted_count"], 1)
+        self.assertEqual(real["remaining_count"], 1)
+        self.assertFalse(old_file.exists())
+        self.assertTrue(new_file.exists())
+
+        # dry_run=True does not prune orphan thumbnails
+        orphan_th = Path(loc.path) / ".thumbs" / "orphan_test.jpg"
+        orphan_th.parent.mkdir(parents=True, exist_ok=True)
+        orphan_th.write_bytes(b"thumb")
+        old_mtime = time.time() - 120.0
+        os.utime(orphan_th, (old_mtime, old_mtime))
+        st.enforce_quota(force=True, override_max_days=7, override_max_gb=0, dry_run=True)
+        self.assertTrue(orphan_th.exists())
 
 
 if __name__ == "__main__":

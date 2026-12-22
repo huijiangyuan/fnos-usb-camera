@@ -38,6 +38,39 @@ V4L2_CID_ZOOM_CONTINUOUS = 0x009A090F
 V4L2_CID_PAN_SPEED = 0x009A0920
 V4L2_CID_TILT_SPEED = 0x009A0921
 
+# Standard UVC imaging control IDs (Linux videodev2.h)
+V4L2_CID_BRIGHTNESS = 0x00980900
+V4L2_CID_CONTRAST = 0x00980901
+V4L2_CID_SATURATION = 0x00980902
+V4L2_CID_AUTO_WHITE_BALANCE = 0x0098090C
+V4L2_CID_GAIN = 0x00980913
+V4L2_CID_POWER_LINE_FREQUENCY = 0x00980918
+V4L2_CID_WHITE_BALANCE_TEMPERATURE = 0x0098091A
+V4L2_CID_SHARPNESS = 0x0098091B
+V4L2_CID_BACKLIGHT_COMPENSATION = 0x0098091C
+V4L2_CID_EXPOSURE_AUTO = 0x009A0901
+V4L2_CID_EXPOSURE_ABSOLUTE = 0x009A0902
+V4L2_CID_FOCUS_ABSOLUTE = 0x009A090A
+V4L2_CID_FOCUS_AUTO = 0x009A090C
+
+# Mode switches appear before dependent absolute controls so firmware accepts writes
+IMAGE_CONTROL_SPECS: tuple[tuple[str, int, str, str, list[tuple[int, str]] | None], ...] = (
+    ("exposure_auto", V4L2_CID_EXPOSURE_AUTO, "曝光模式", "menu", [(1, "手动"), (3, "自动")]),
+    ("exposure_absolute", V4L2_CID_EXPOSURE_ABSOLUTE, "曝光值", "int", None),
+    ("gain", V4L2_CID_GAIN, "增益", "int", None),
+    ("brightness", V4L2_CID_BRIGHTNESS, "亮度", "int", None),
+    ("contrast", V4L2_CID_CONTRAST, "对比度", "int", None),
+    ("saturation", V4L2_CID_SATURATION, "饱和度", "int", None),
+    ("sharpness", V4L2_CID_SHARPNESS, "锐度", "int", None),
+    ("backlight_compensation", V4L2_CID_BACKLIGHT_COMPENSATION, "背光补偿", "int", None),
+    ("auto_white_balance", V4L2_CID_AUTO_WHITE_BALANCE, "自动白平衡", "bool", None),
+    ("white_balance_temperature", V4L2_CID_WHITE_BALANCE_TEMPERATURE, "色温 (K)", "int", None),
+    ("power_line_frequency", V4L2_CID_POWER_LINE_FREQUENCY, "抗闪烁频率", "menu", [(0, "关闭"), (1, "50Hz"), (2, "60Hz")]),
+    ("focus_auto", V4L2_CID_FOCUS_AUTO, "自动对焦", "bool", None),
+    ("focus_absolute", V4L2_CID_FOCUS_ABSOLUTE, "手动焦距", "int", None),
+)
+IMAGE_CONTROL_KEYS = frozenset(spec[0] for spec in IMAGE_CONTROL_SPECS)
+
 V4L2_BUF_TYPE_VIDEO_CAPTURE = 1
 V4L2_CAP_VIDEO_CAPTURE = 0x00000001
 V4L2_CAP_DEVICE_CAPS = 0x80000000
@@ -411,6 +444,114 @@ def control_ptz(
         os.close(fd)
 
 
+def probe_image_controls(fd: int) -> dict[str, Any]:
+    """Probe supported UVC imaging controls (exposure, gain, brightness, WB, anti-flicker, focus)."""
+    controls: list[dict[str, Any]] = []
+    for key, cid, label, kind, raw_opts in IMAGE_CONTROL_SPECS:
+        q = _query_ctrl(fd, cid)
+        if q is None or (q.flags & (V4L2_CTRL_FLAG_DISABLED | V4L2_CTRL_FLAG_READ_ONLY)):
+            continue
+        mn = int(q.minimum)
+        mx = int(q.maximum)
+        if mn >= mx:
+            continue
+        step = max(1, int(q.step))
+        val = None if (q.flags & V4L2_CTRL_FLAG_WRITE_ONLY) else _get_ctrl(fd, cid)
+        item: dict[str, Any] = {
+            "key": key,
+            "cid": int(cid),
+            "label": label,
+            "kind": kind,
+            "min": mn,
+            "max": mx,
+            "step": step,
+            "default": int(q.default_value),
+            "value": val,
+        }
+        if raw_opts:
+            item["options"] = [{"value": v, "label": lbl} for v, lbl in raw_opts if mn <= v <= mx]
+        controls.append(item)
+    return {"supported": bool(controls), "controls": controls}
+
+
+def get_image_controls(device_path: str) -> dict[str, Any]:
+    """Read supported UVC imaging controls and current live values from a /dev/videoX device."""
+    if not device_path or not os.path.exists(device_path):
+        raise ValueError(f"摄像头设备不存在: {device_path}")
+    try:
+        fd = os.open(device_path, os.O_RDWR | os.O_NONBLOCK)
+    except OSError:
+        try:
+            fd = os.open(device_path, os.O_RDONLY | os.O_NONBLOCK)
+        except OSError as exc:
+            raise RuntimeError(f"无法打开摄像头控制句柄: {exc}") from exc
+    try:
+        return probe_image_controls(fd)
+    finally:
+        os.close(fd)
+
+
+def apply_image_controls(
+    device_path: str,
+    values: dict[str, Any] | None = None,
+    reset_defaults: bool = False,
+) -> dict[str, Any]:
+    """Apply UVC imaging controls safely in dependency order (auto flags before absolute values)."""
+    if not device_path or not os.path.exists(device_path):
+        raise ValueError(f"摄像头设备不存在: {device_path}")
+    try:
+        fd = os.open(device_path, os.O_RDWR | os.O_NONBLOCK)
+    except OSError as exc:
+        raise RuntimeError(f"无法打开设备进行成像调校: {exc}") from exc
+
+    applied: dict[str, int] = {}
+    errors: dict[str, str] = {}
+    req_vals = values if isinstance(values, dict) else {}
+    try:
+        cur_caps = probe_image_controls(fd)
+        by_key = {c["key"]: c for c in cur_caps["controls"]}
+        dep_auto_modes = {
+            "exposure_absolute": ("exposure_auto", lambda v: v != 1),
+            "white_balance_temperature": ("auto_white_balance", lambda v: v != 0),
+            "focus_absolute": ("focus_auto", lambda v: v != 0),
+        }
+        effective_mode_vals: dict[str, int] = {}
+        # Follow IMAGE_CONTROL_SPECS ordering so auto switches apply before dependent absolute sliders
+        for key, _cid, _label, _kind, _opts in IMAGE_CONTROL_SPECS:
+            ctrl = by_key.get(key)
+            if ctrl is None:
+                continue
+            if reset_defaults:
+                dep = dep_auto_modes.get(key)
+                if dep is not None:
+                    mode_key, is_auto = dep
+                    if mode_key in effective_mode_vals and is_auto(effective_mode_vals[mode_key]):
+                        continue
+                target = int(ctrl["default"])
+            else:
+                if key not in req_vals or req_vals[key] is None:
+                    continue
+                try:
+                    target = int(round(float(req_vals[key])))
+                except (TypeError, ValueError):
+                    errors[key] = "参数必须为数值"
+                    continue
+            target = max(int(ctrl["min"]), min(int(ctrl["max"]), target))
+            try:
+                _set_ctrl(fd, int(ctrl["cid"]), target)
+                applied[key] = target
+                if key in ("exposure_auto", "auto_white_balance", "focus_auto"):
+                    effective_mode_vals[key] = target
+            except OSError as exc:
+                errors[key] = exc.strerror or str(exc)
+        refreshed = probe_image_controls(fd)
+        refreshed["applied"] = applied
+        refreshed["errors"] = errors
+        return refreshed
+    finally:
+        os.close(fd)
+
+
 def fourcc_to_str(code: int) -> str:
     return "".join(chr((code >> (8 * i)) & 0xFF) for i in range(4)).strip("\x00 ")
 
@@ -748,6 +889,18 @@ def _build_node_snapshot(video_nodes: list[str], by_id: dict[str, str], by_path:
     )
 
 
+def _is_usb_alsa_card(card_num: int) -> bool:
+    """Return True if /sys/class/sound/cardN/device resolves through a USB bus path."""
+    dev_link = Path(f"/sys/class/sound/card{card_num}/device")
+    try:
+        if dev_link.exists():
+            resolved = os.path.realpath(str(dev_link)).lower()
+            return "/usb" in resolved
+    except OSError:
+        pass
+    return False
+
+
 def discover_alsa_capture_devices() -> list[dict[str, Any]]:
     """Discover ALSA capture devices from /proc/asound/pcm without spawning external tools."""
     devices: list[dict[str, Any]] = []
@@ -780,6 +933,7 @@ def discover_alsa_capture_devices() -> list[dict[str, Any]]:
             accessible = snd_node.exists() and os.access(snd_node, os.R_OK)
             hw_id = f"hw:{card_num},{dev_num}"
             card_label = card_names.get(card_num, f"Card {card_num}")
+            is_usb = _is_usb_alsa_card(card_num) or ("usb" in card_label.lower())
             devices.append(
                 {
                     "id": hw_id,
@@ -787,6 +941,7 @@ def discover_alsa_capture_devices() -> list[dict[str, Any]]:
                     "device": dev_num,
                     "label": f"{card_label} · {pcm_name} ({hw_id})",
                     "accessible": accessible,
+                    "is_usb": is_usb,
                 }
             )
     except OSError:

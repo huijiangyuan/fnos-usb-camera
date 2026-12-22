@@ -8,6 +8,7 @@ import base64
 import io
 import json
 import os
+import re
 import sys
 import time
 from typing import Any
@@ -18,10 +19,48 @@ from PIL import Image
 
 COCO_TARGET_MAP = {
     0: ("person", "人形"),
+    1: ("vehicle", "自行车"),
+    2: ("vehicle", "汽车"),
+    3: ("vehicle", "摩托车"),
+    5: ("vehicle", "公交车"),
+    7: ("vehicle", "卡车"),
     14: ("pet", "鸟"),
     15: ("pet", "猫"),
     16: ("pet", "狗"),
+    24: ("package", "背包"),
+    26: ("package", "手提包"),
+    28: ("package", "行李箱"),
 }
+_SAFE_TAG_RE = re.compile(r"^[a-z0-9_]{1,24}$")
+
+
+def parse_custom_class_map(raw_map: Any) -> dict[int, tuple[str, str]]:
+    """Validate optional custom class mapping dict/JSON into ``{class_id: (tag, label)}``."""
+    if not raw_map:
+        return {}
+    items: list[tuple[Any, Any]] = []
+    if isinstance(raw_map, dict):
+        items = list(raw_map.items())
+    elif isinstance(raw_map, list):
+        for entry in raw_map:
+            if isinstance(entry, dict) and "id" in entry:
+                items.append((entry["id"], [entry.get("tag") or "custom", entry.get("label") or ""]))
+    parsed: dict[int, tuple[str, str]] = {}
+    for k, v in items[:64]:
+        try:
+            cid = int(k)
+        except (TypeError, ValueError):
+            continue
+        if cid < 0 or cid >= 1000:
+            continue
+        if isinstance(v, (list, tuple)) and len(v) >= 2:
+            raw_tag, raw_label = str(v[0] or "custom").strip().lower(), str(v[1] or "").strip()[:20]
+        else:
+            raw_tag, raw_label = "custom", str(v or "").strip()[:20]
+        tag = raw_tag if _SAFE_TAG_RE.match(raw_tag) else "custom"
+        label = raw_label or f"目标{cid}"
+        parsed[cid] = (tag, label)
+    return parsed
 
 
 def letterbox_rgb(img: Image.Image, target_size: int = 640) -> tuple[np.ndarray, float, float, float]:
@@ -74,6 +113,7 @@ def run_detect(
     jpeg_bytes: bytes,
     conf_thresh: float,
     targets: set[str],
+    custom_map: dict[int, tuple[str, str]] | None = None,
 ) -> dict[str, Any]:
     t0 = time.monotonic()
     img = Image.open(io.BytesIO(jpeg_bytes))
@@ -89,14 +129,23 @@ def run_detect(
     pred = np.squeeze(raw_out)
     if pred.ndim != 2:
         return {"ok": True, "detections": [], "tags": [], "ms": 0}
-    if pred.shape[0] in (84, 85) and pred.shape[1] > pred.shape[0]:
-        pred = pred.T  # (8400, 84)
+    if pred.shape[0] < pred.shape[1] and pred.shape[0] >= 5 and pred.shape[0] <= 256:
+        pred = pred.T  # (N, 4 + num_classes)
 
-    target_cids = [cid for cid, (tag, _lbl) in COCO_TARGET_MAP.items() if tag in targets]
+    num_classes = int(pred.shape[1]) - 4
+    if num_classes <= 0:
+        return {"ok": True, "detections": [], "tags": [], "ms": 0}
+
+    active_map = custom_map if custom_map else COCO_TARGET_MAP
+    target_cids = [
+        cid
+        for cid, (tag, _lbl) in active_map.items()
+        if 0 <= cid < num_classes and (tag in targets or (custom_map and "custom" in targets))
+    ]
     if not target_cids:
         return {"ok": True, "detections": [], "tags": [], "ms": 0}
 
-    cls_scores = pred[:, 4 : 4 + 80]
+    cls_scores = pred[:, 4 : 4 + num_classes]
     sub_scores = cls_scores[:, target_cids]
     best_rel_idx = np.argmax(sub_scores, axis=1)
     best_scores = sub_scores[np.arange(len(sub_scores)), best_rel_idx]
@@ -121,10 +170,10 @@ def run_detect(
     tags_seen: list[str] = []
     for idx in keep[:15]:
         cid = int(f_cids[idx])
-        tag, label = COCO_TARGET_MAP[cid]
+        tag, label = active_map[cid]
         score = round(float(f_scores[idx]), 3)
         bx = [round(float(v), 4) for v in boxes[idx]]
-        detections.append({"tag": tag, "label": label, "score": score, "bbox": bx})
+        detections.append({"tag": tag, "label": label, "class_id": cid, "score": score, "bbox": bx})
         if tag not in tags_seen:
             tags_seen.append(tag)
 
@@ -157,17 +206,24 @@ def main() -> None:
         if not raw:
             continue
         if raw.startswith("BIN "):
-            parts = raw.split(" ", 3)
+            parts = raw.split(" ", 4)
             try:
                 byte_len = int(parts[1])
-                conf = float(parts[2]) if len(parts) > 2 else 0.45
-                targets_str = parts[3] if len(parts) > 3 else "person,pet"
-                targets = {t.strip() for t in targets_str.split(",") if t.strip()} or {"person", "pet"}
+                if byte_len < 0 or byte_len > 32 * 1024 * 1024:
+                    raise ValueError(f"invalid frame length: {byte_len}")
+                # Drain frame payload first so malformed metadata never desynchronizes the pipe
                 jpeg_bytes = stdin_buf.read(byte_len)
                 if len(jpeg_bytes) != byte_len:
                     res = {"ok": False, "error": "incomplete frame payload", "detections": [], "tags": []}
                 else:
-                    res = run_detect(session, input_name, jpeg_bytes, conf, targets)
+                    conf = float(parts[2]) if len(parts) > 2 else 0.45
+                    targets_str = parts[3] if len(parts) > 3 else "person,pet"
+                    targets = {t.strip() for t in targets_str.split(",") if t.strip()} or {"person", "pet"}
+                    custom_map: dict[int, tuple[str, str]] = {}
+                    if len(parts) > 4 and parts[4]:
+                        decoded = base64.b64decode(parts[4]).decode("utf-8", errors="ignore")
+                        custom_map = parse_custom_class_map(json.loads(decoded))
+                    res = run_detect(session, input_name, jpeg_bytes, conf, targets, custom_map=custom_map or None)
             except Exception as exc:
                 res = {"ok": False, "error": str(exc), "detections": [], "tags": []}
             stdout_buf.write((json.dumps(res, ensure_ascii=False) + "\n").encode("utf-8"))
@@ -188,7 +244,8 @@ def main() -> None:
             jpeg_bytes = base64.b64decode(req["jpeg_b64"])
             conf = float(req.get("conf", 0.45))
             targets = set(req.get("targets") or ["person", "pet"])
-            res = run_detect(session, input_name, jpeg_bytes, conf, targets)
+            custom_map = parse_custom_class_map(req.get("custom_map"))
+            res = run_detect(session, input_name, jpeg_bytes, conf, targets, custom_map=custom_map or None)
         except Exception as exc:
             res = {"ok": False, "error": str(exc), "detections": [], "tags": []}
 

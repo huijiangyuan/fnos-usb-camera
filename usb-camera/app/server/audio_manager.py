@@ -60,7 +60,11 @@ def resolve_alsa_capture_device(
         if canon in readable_ids:
             return norm
         return ""
-    return str(readable[0]["id"]) if readable else ""
+    if not readable:
+        return ""
+    usb_readable = [d for d in readable if d.get("is_usb")]
+    picked = usb_readable[0] if usb_readable else readable[0]
+    return str(picked["id"])
 
 
 class AudioSubscriber:
@@ -546,6 +550,9 @@ class AudioManager:
 
     def get_status(self, settings: dict[str, Any] | None = None) -> dict[str, Any]:
         alsa_devices = discover_alsa_capture_devices()
+        readable = [d for d in alsa_devices if d.get("accessible")]
+        has_capture = bool(readable)
+        has_usb_capture = any(bool(d.get("is_usb")) for d in readable)
         with self._lock:
             active_channels = [ch.status_dict() for ch in self._channels.values()]
         last_err = next((c["last_error"] for c in active_channels if c.get("last_error")), "")
@@ -554,6 +561,8 @@ class AudioManager:
             "sample_rate": AUDIO_SAMPLE_RATE,
             "channels": AUDIO_CHANNELS,
             "alsa_devices": alsa_devices,
+            "has_capture_device": has_capture,
+            "has_usb_capture_device": has_usb_capture,
             "resolved_record_device": resolve_alsa_capture_device(
                 str(st.get("record_audio_device") or "auto"),
                 discovered=alsa_devices,

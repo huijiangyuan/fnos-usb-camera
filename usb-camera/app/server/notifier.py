@@ -27,7 +27,20 @@ from diag_logger import log_debug_event
 MAX_WECOM_IMAGE_BYTES = 2 * 1024 * 1024
 MAX_WECOM_VIDEO_BYTES = 18 * 1024 * 1024
 HHMM_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
-VALID_NOTIFY_EVENTS = ("ai_person", "ai_pet", "motion")
+AI_NOTIFY_EVENTS = (
+    "ai_person",
+    "ai_pet",
+    "ai_vehicle",
+    "ai_package",
+    "ai_custom",
+)
+VALID_NOTIFY_EVENTS = (
+    *AI_NOTIFY_EVENTS,
+    "motion",
+    "ops_camera_offline",
+    "ops_storage_low",
+    "ops_storage_readonly",
+)
 VALID_CHANNEL_MODES = ("all", "first_success")
 DEFAULT_MERGE_WINDOW_SEC = 5
 MAX_MERGE_WINDOW_SEC = 15
@@ -36,7 +49,13 @@ MERGE_WINDOW_SEC = float(DEFAULT_MERGE_WINDOW_SEC)
 EVENT_LABELS = {
     "ai_person": "AI 检测到人形",
     "ai_pet": "AI 检测到宠物",
+    "ai_vehicle": "AI 检测到车辆",
+    "ai_package": "AI 检测到包裹/箱包",
+    "ai_custom": "AI 检测到自定义目标",
     "motion": "触发移动侦测",
+    "ops_camera_offline": "摄像头掉线重连失败",
+    "ops_storage_low": "存储空间低于阈值",
+    "ops_storage_readonly": "磁盘只读或不可写",
     "schedule": "定时录像",
     "test": "推送通道测试",
 }
@@ -560,6 +579,7 @@ class AlertNotifier:
         self._lock = threading.Lock()
         self._last_sent: dict[str, tuple[float, str]] = {}
         self._last_ai_sent: dict[str, float] = {}
+        self._ops_state: dict[tuple[str, str], float] = {}
         self._pending_merge: dict[str, dict[str, Any]] = {}
         self._retention_days = max(1, min(3650, int(retention_days or 7)))
         self._history: collections.deque[dict[str, Any]] = collections.deque(maxlen=self.MAX_HISTORY_ENTRIES)
@@ -703,7 +723,7 @@ class AlertNotifier:
 
         cur_ts = time.time() if now is None else float(now)
         cooldown = max(10, int(settings.get("notify_cooldown_sec", 60)))
-        is_ai = event_kind in ("ai_person", "ai_pet")
+        is_ai = event_kind in AI_NOTIFY_EVENTS
 
         with self._lock:
             last = self._last_sent.get(device)
@@ -732,23 +752,36 @@ class AlertNotifier:
         title_map = {
             "ai_person": "监控告警 · AI 检测到人形",
             "ai_pet": "监控告警 · AI 检测到宠物",
+            "ai_vehicle": "监控告警 · AI 检测到车辆",
+            "ai_package": "监控告警 · AI 检测到包裹/箱包",
+            "ai_custom": "监控告警 · AI 检测到自定义目标",
             "motion": "监控告警 · 触发移动侦测",
+            "ops_camera_offline": "运维告警 · 摄像头掉线且重连失败",
+            "ops_storage_low": "运维告警 · 存储空间低于阈值",
+            "ops_storage_readonly": "运维告警 · 存储目录只读或不可写",
             "test": "监控测试 · 主动推送测试",
         }
         template_map = {
             "ai_person": "red",
             "ai_pet": "orange",
+            "ai_vehicle": "orange",
+            "ai_package": "orange",
+            "ai_custom": "orange",
             "motion": "yellow",
+            "ops_camera_offline": "red",
+            "ops_storage_low": "orange",
+            "ops_storage_readonly": "red",
             "test": "blue",
         }
         dev_short = device or "默认设备"
         base_title = title_map.get(event_kind, "USB 摄像头监控告警")
         ev_label = EVENT_LABELS.get(event_kind, event_kind)
-        if merged_motion and event_kind in ("ai_person", "ai_pet"):
+        if merged_motion and event_kind in AI_NOTIFY_EVENTS:
             base_title = f"{base_title}（含移动侦测）"
             ev_label = f"{ev_label} + {EVENT_LABELS['motion']}"
+        target_label = "目标对象" if event_kind.startswith("ops_") else "摄像头"
         lines = [
-            f"- 摄像头：{camera_name or 'USB 摄像头'} ({dev_short})",
+            f"- {target_label}：{camera_name or 'USB 摄像头'} ({dev_short})",
             f"- 事件类型：{ev_label}",
             f"- 详情：{detail or '-'}",
             f"- 触发时间：{now_str}",
@@ -805,7 +838,7 @@ class AlertNotifier:
             snap = raw_snap
             if snap and any(ch in ("feishu_app", "wecom") for ch in active_channels):
                 if draw_boxes and box_list:
-                    color = "0x10B981" if event_kind == "ai_person" else ("0xF59E0B" if event_kind == "ai_pet" else "0xEF4444")
+                    color = "0x10B981" if event_kind == "ai_person" else ("0x38BDF8" if event_kind == "ai_vehicle" else ("0xF59E0B" if event_kind in AI_NOTIFY_EVENTS else "0xEF4444"))
                     snap = annotate_jpeg_boxes(ffmpeg_bin, snap, box_list, color=color)
                 elif len(snap) > MAX_WECOM_IMAGE_BYTES:
                     snap = compress_jpeg_for_wecom(ffmpeg_bin, snap, MAX_WECOM_IMAGE_BYTES)
@@ -937,7 +970,7 @@ class AlertNotifier:
             send_ts = ev_ts + win
             settings = item["settings"]
             cooldown = max(10, int(settings.get("notify_cooldown_sec", 60)))
-            is_ai = ev_kind in ("ai_person", "ai_pet")
+            is_ai = ev_kind in AI_NOTIFY_EVENTS
             last = self._last_sent.get(device)
             if last and (send_ts - last[0]) < cooldown:
                 if not (last[1] == "motion" and is_ai and (send_ts - self._last_ai_sent.get(device, 0.0)) >= cooldown):
@@ -999,7 +1032,7 @@ class AlertNotifier:
 
         cur_ts = time.time() if now is None else float(now)
         cooldown = max(10, int(settings.get("notify_cooldown_sec", 60)))
-        is_ai = event_kind in ("ai_person", "ai_pet")
+        is_ai = event_kind in AI_NOTIFY_EVENTS
         if merge_window_sec is None:
             win = float(normalize_merge_window_sec(settings.get("notify_merge_window_sec"), DEFAULT_MERGE_WINDOW_SEC))
         else:
@@ -1050,7 +1083,7 @@ class AlertNotifier:
                 if last and (cur_ts - last[0]) < cooldown:
                     return False
 
-                ai_subscribed = any(e in allowed_events for e in ("ai_person", "ai_pet"))
+                ai_subscribed = any(e in allowed_events for e in AI_NOTIFY_EVENTS)
                 if counterpart_active is None:
                     ai_armed = bool(settings.get("ai_enabled", False))
                 else:
@@ -1093,6 +1126,57 @@ class AlertNotifier:
                 }
 
         self._submit_delivery(**immediate_args)
+        return True
+
+    def clear_ops_state(self, key: str, event_kind: str) -> None:
+        """Clear active fault dedup marker once health check recovers."""
+        with self._lock:
+            self._ops_state.pop((str(key or ""), str(event_kind or "")), None)
+
+    def dispatch_ops_event(
+        self,
+        settings: dict[str, Any],
+        key: str,
+        target_name: str,
+        event_kind: str,
+        detail: str,
+        now: float | None = None,
+        now_dt: _dt.datetime | None = None,
+        repeat_interval_sec: float = 1800.0,
+    ) -> bool:
+        """Push an operational health alert (offline / low disk / readonly) with edge-triggered dedup."""
+        if not event_kind.startswith("ops_"):
+            return False
+        if not bool(settings.get("notify_enabled", False)):
+            return False
+        if not self._has_active_channel(settings):
+            return False
+        allowed_events = normalize_notify_events(settings.get("notify_events"))
+        if event_kind not in allowed_events:
+            return False
+        if is_in_quiet_hours(settings, now_dt=now_dt):
+            return False
+
+        cur_ts = time.time() if now is None else float(now)
+        cooldown = max(600.0, float(repeat_interval_sec or 1800.0), float(settings.get("notify_cooldown_sec", 60) or 60))
+        dedup_key = (str(key or ""), event_kind)
+        with self._lock:
+            last_ts = self._ops_state.get(dedup_key)
+            if last_ts is not None and (cur_ts - last_ts) < cooldown:
+                return False
+            self._ops_state[dedup_key] = cur_ts
+
+        self._submit_delivery(
+            settings=settings,
+            device=str(key or ""),
+            camera_name=target_name,
+            event_kind=event_kind,
+            detail=detail,
+            jpeg_bytes=None,
+            boxes=None,
+            video_collector=None,
+            merged_motion=False,
+        )
         return True
 
     def send_test(

@@ -15,6 +15,9 @@ import {
   disconnectWs,
   exitMobileLandscapeFs,
   loadStatus,
+  resumeH264PreviewIfNeeded,
+  stopH264Preview,
+  stopLiveAudio,
   syncPreviewSensitivityUi,
   updateLiveDockFromSettings,
   updateRuntimePill,
@@ -33,6 +36,12 @@ export function switchTab(tab) {
     pane.hidden = pane.id !== `view-${tab}`;
   });
 
+  if (tab !== "live") {
+    stopLiveAudio();
+    stopH264Preview(false);
+  } else {
+    resumeH264PreviewIfNeeded();
+  }
   if (tab === "timeline") {
     loadTimeline();
   } else if (tab === "settings") {
@@ -146,7 +155,7 @@ export function populateAlsaAudioSelect(selectEl, alsaDevices, selectedValue) {
       if (!devId) return;
       const opt = document.createElement("option");
       opt.value = devId;
-      const suffix = ad.accessible === false ? "（无权限）" : "";
+      const suffix = ad.accessible === false ? "（无权限）" : (ad.is_usb === false ? "（板载模拟口）" : "");
       opt.textContent = `${ad.label || devId}${suffix}`;
       selectEl.appendChild(opt);
     });
@@ -158,6 +167,36 @@ export function populateAlsaAudioSelect(selectEl, alsaDevices, selectedValue) {
     selectEl.appendChild(extra);
   }
   selectEl.value = Array.from(selectEl.options).some((o) => o.value === curVal) ? curVal : "auto";
+}
+
+export function syncAudioSettingRow(rowEl, wrapEl, hintEl, alsaDevices, enabled) {
+  const list = Array.isArray(alsaDevices) ? alsaDevices : [];
+  const readable = list.filter((d) => d && d.accessible !== false);
+  const hasAny = readable.length > 0;
+  const hasUsb = readable.some((d) => Boolean(d.is_usb));
+  if (!hasAny && !enabled) {
+    if (rowEl) rowEl.hidden = true;
+    if (wrapEl) wrapEl.hidden = true;
+    if (hintEl) {
+      hintEl.hidden = false;
+      hintEl.textContent = "未检测到可用的麦克风或音频采集设备，接入后自动显示开关。";
+    }
+    return;
+  }
+  if (rowEl) rowEl.hidden = false;
+  if (wrapEl) wrapEl.hidden = !enabled;
+  if (hintEl) {
+    if (!hasAny) {
+      hintEl.hidden = false;
+      hintEl.textContent = "当前未检测到可用采集设备，建议关闭此开关。";
+    } else if (!hasUsb) {
+      hintEl.hidden = false;
+      hintEl.textContent = "未检测到 USB 麦克风，仅发现主板模拟输入口（未插 3.5mm 麦时录制为静音）。";
+    } else {
+      hintEl.hidden = true;
+      hintEl.textContent = "";
+    }
+  }
 }
 
 export function renderRecordingScopedFields(data) {
@@ -182,9 +221,15 @@ export function renderRecordingScopedFields(data) {
   });
   if ($("selRecSegmentSec")) $("selRecSegmentSec").value = String(eff.record_segment_sec ?? 300);
   if ($("chkRecordAudioEnabled")) $("chkRecordAudioEnabled").checked = Boolean(eff.record_audio_enabled);
-  if ($("wrapRecordAudioDevice")) $("wrapRecordAudioDevice").hidden = !eff.record_audio_enabled;
   const alsaList = data.audio?.alsa_devices || data.rtsp?.alsa_devices || [];
   populateAlsaAudioSelect($("selRecordAudioDevice"), alsaList, eff.record_audio_device || "auto");
+  syncAudioSettingRow(
+    $("rowRecordAudioToggle"),
+    $("wrapRecordAudioDevice"),
+    $("hintRecordAudio"),
+    alsaList,
+    Boolean(eff.record_audio_enabled)
+  );
   updateRecScheduleHint(data.record_schedule_active);
 }
 
@@ -224,6 +269,137 @@ export function renderMotionScopedFields(data) {
   renderRoiCanvas();
 }
 
+export function formatQuotaRuleSummary(days, gb) {
+  const parts = [];
+  if (days > 0) parts.push(`>${days}天`);
+  if (gb > 0) parts.push(`>${gb}GB`);
+  return parts.join(" / ");
+}
+
+export function updateQuotaActionLabels() {
+  const btn = $("btnPruneNow");
+  if (!btn) return;
+  const days = Math.max(0, Math.floor(Number($("numQuotaDays")?.value || 0)));
+  const gb = Math.max(0, Number($("numQuotaGb")?.value || 0));
+  const summary = formatQuotaRuleSummary(days, gb);
+  if (!summary) {
+    btn.textContent = "按配额立即清理（未设上限）";
+    btn.disabled = true;
+    btn.title = "保留天数和容量上限均为 0，请先设置至少一项规则";
+  } else {
+    btn.textContent = `按配额立即清理（${summary}）`;
+    btn.disabled = false;
+    btn.title = `立即保存规则并删除符合 ${summary} 的最旧 .mp4 录像（不删抓拍）`;
+  }
+}
+
+export function normStoragePath(v) {
+  const raw = String(v || "").trim();
+  if (!raw) return "";
+  const parts = raw.replace(/\/+/g, "/").split("/");
+  const out = [];
+  for (const part of parts) {
+    if (part === "." || part === "") continue;
+    out.push(part);
+  }
+  return raw.startsWith("/") ? `/${out.join("/")}` : out.join("/");
+}
+
+export function findDroppedCustomPaths(savedSettings, nextRecCustom, nextCapCustom) {
+  const savedRecCustom = String(savedSettings?.custom_record_path || "").trim();
+  const savedCapCustom = String(savedSettings?.custom_capture_path || "").trim();
+  const nextRecNorm = normStoragePath(nextRecCustom);
+  const nextAllSet = new Set([nextRecNorm, normStoragePath(nextCapCustom)].filter(Boolean));
+  const dropped = new Map();
+  const add = (rawPath, kind) => {
+    const np = normStoragePath(rawPath);
+    if (!np) return;
+    const prev = dropped.get(np) || { path: String(rawPath).trim(), losesVideos: false, losesCaptures: false };
+    if (kind === "video") prev.losesVideos = true;
+    if (kind === "capture") prev.losesCaptures = true;
+    dropped.set(np, prev);
+  };
+  const savedRecNorm = normStoragePath(savedRecCustom);
+  // _reconcile_videos_locked() scans only records locations, so moving out of custom_record_path drops video visibility even if kept in custom_capture_path
+  if (savedRecNorm && savedRecNorm !== nextRecNorm) {
+    add(savedRecCustom, "video");
+  }
+  if (savedRecNorm && !nextAllSet.has(savedRecNorm)) {
+    add(savedRecCustom, "capture");
+  }
+  const savedCapNorm = normStoragePath(savedCapCustom);
+  if (savedCapNorm && !nextAllSet.has(savedCapNorm)) {
+    add(savedCapCustom, "capture");
+  }
+  return Array.from(dropped.values());
+}
+
+export function renderQuotaStats(qs, maxGbOverride = null) {
+  const data = qs || {};
+  if ($("quotaUsageLabel")) $("quotaUsageLabel").textContent = `当前录像占用: ${data.total_gb ?? 0} GB (${data.clip_count ?? 0} 段)`;
+  if ($("quotaFreeLabel")) $("quotaFreeLabel").textContent = `所在分区剩余: ${data.free_gb ?? "-"} GB`;
+  const forecastEl = $("quotaForecastLabel");
+  if (forecastEl) {
+    if (data.record_writable === false) {
+      forecastEl.textContent = "⚠ 当前录像目录不可写或为只读状态，请检查授权或挂载。";
+      forecastEl.style.color = "#fca5a5";
+    } else if (Number(data.avg_daily_gb || 0) > 0) {
+      const daysTxt = data.estimated_days_left >= 365 ? "超过 1 年" : `约 ${data.estimated_days_left} 天`;
+      forecastEl.textContent = `近 7 天日均增长: ${data.avg_daily_gb} GB/天 · 预计剩余可录: ${daysTxt}`;
+      forecastEl.style.color = "";
+    } else {
+      forecastEl.textContent = "近 7 天日均增长: 暂无新增录像";
+      forecastEl.style.color = "";
+    }
+  }
+  const maxGb = maxGbOverride !== null ? Number(maxGbOverride || 0) : Number($("numQuotaGb")?.value ?? state.statusPayload?.settings?.quota_max_gb ?? 0);
+  const pct = maxGb > 0 ? Math.min(100, Math.round(((data.total_gb || 0) / maxGb) * 100)) : 0;
+  if ($("quotaMeterFill")) $("quotaMeterFill").style.width = `${pct}%`;
+}
+
+export function updateStorageSwitchHint() {
+  const el = $("msgStorageSwitchHint");
+  if (!el) return;
+  const saved = state.statusPayload?.settings || {};
+  const normDir = (v) => (v === "custom" ? "custom:records" : String(v || ""));
+  const normCapDir = (v) => (v === "custom" ? "custom:captures" : String(v || ""));
+
+  const curSame = Boolean($("chkSameStorageDir")?.checked);
+  const curRecId = normDir($("selRecordDir")?.value);
+  const curCapId = normCapDir($("selCaptureDir")?.value);
+  const curRecCustom = String($("inpCustomRecordPath")?.value || "").trim();
+  const curCapCustom = String($("inpCustomCapturePath")?.value || "").trim();
+
+  const savedRecId = normDir(saved.record_dir_id || state.statusPayload?.storage?.active_record_dir?.id || "");
+  const savedCapId = normCapDir(saved.capture_dir_id || state.statusPayload?.storage?.active_capture_dir?.id || "");
+  const savedRecCustom = String(saved.custom_record_path || "").trim();
+  const savedCapCustom = String(saved.custom_capture_path || "").trim();
+
+  const changed =
+    curSame !== Boolean(saved.same_storage_dir) ||
+    curRecId !== savedRecId ||
+    (!curSame && curCapId !== savedCapId) ||
+    normStoragePath(curRecCustom) !== normStoragePath(savedRecCustom) ||
+    normStoragePath(curCapCustom) !== normStoragePath(savedCapCustom);
+
+  if (!changed) {
+    el.hidden = true;
+    el.textContent = "";
+    el.className = "probe-msg";
+    return;
+  }
+
+  const dropped = findDroppedCustomPaths(saved, curRecCustom, curCapCustom);
+  el.hidden = false;
+  if (dropped.length > 0) {
+    el.className = "probe-msg warn";
+    el.textContent = `待保存：新文件将写入新目录，旧文件不会自动搬迁或删除；原自定义路径（${dropped.map((d) => d.path).join("、")}）保存后相关文件将脱离时间轴管理，点保存时会统计并提示确认。`;
+  } else {
+    el.className = "probe-msg ok";
+    el.textContent = "待保存：新录像/抓拍将写入新目录，正在录制的片段不受影响；原目录旧文件保留原位，仍可在时间轴查看与删除（配额清理仅针对录像）。";
+  }
+}
+
 export function renderAllSettings(data) {
   const st = data.settings || {};
 
@@ -236,17 +412,14 @@ export function renderAllSettings(data) {
   $("inpCustomCapturePath").value = st.custom_capture_path || "";
   $("boxCustomRecord").hidden = $("selRecordDir").value !== "custom";
   $("boxCustomCapture").hidden = $("selCaptureDir").value !== "custom";
+  updateStorageSwitchHint();
 
   $("chkQuotaEnabled").checked = Boolean(st.quota_enabled);
-  if ($("wrapQuotaFields")) $("wrapQuotaFields").hidden = !st.quota_enabled;
+  if ($("wrapQuotaFields")) $("wrapQuotaFields").hidden = false;
   $("numQuotaDays").value = st.quota_max_days ?? 14;
   $("numQuotaGb").value = st.quota_max_gb ?? 10;
-  const qs = data.quota_stats || {};
-  $("quotaUsageLabel").textContent = `当前录像占用: ${qs.total_gb ?? 0} GB (${qs.clip_count ?? 0} 段)`;
-  $("quotaFreeLabel").textContent = `所在分区剩余: ${qs.free_gb ?? "-"} GB`;
-  const maxGb = Number(st.quota_max_gb || 0);
-  const pct = maxGb > 0 ? Math.min(100, Math.round(((qs.total_gb || 0) / maxGb) * 100)) : 0;
-  $("quotaMeterFill").style.width = `${pct}%`;
+  updateQuotaActionLabels();
+  renderQuotaStats(data.quota_stats || {}, st.quota_max_gb ?? 10);
 
   // 1.5 Scheduled Recording
   renderRecordingScopedFields(data);
@@ -271,6 +444,21 @@ export function renderAllSettings(data) {
   const targets = st.ai_targets || ["person", "pet"];
   $("chkAiTargetPerson").checked = targets.includes("person");
   $("chkAiTargetPet").checked = targets.includes("pet");
+  if ($("chkAiTargetVehicle")) $("chkAiTargetVehicle").checked = targets.includes("vehicle");
+  if ($("chkAiTargetPackage")) $("chkAiTargetPackage").checked = targets.includes("package");
+  if ($("chkAiTargetCustom")) $("chkAiTargetCustom").checked = targets.includes("custom");
+  if ($("inpAiCustomClasses")) $("inpAiCustomClasses").value = st.ai_custom_classes || "";
+  if ($("numAiDwellSec")) $("numAiDwellSec").value = st.ai_dwell_sec ?? 0;
+  const twOn = Boolean(st.ai_tripwire_enabled);
+  if ($("chkAiTripwireEnabled")) $("chkAiTripwireEnabled").checked = twOn;
+  if ($("wrapAiTripwire")) $("wrapAiTripwire").hidden = !twOn;
+  const twLine = Array.isArray(st.ai_tripwire_line) && st.ai_tripwire_line.length === 2
+    ? st.ai_tripwire_line
+    : [[0.1, 0.5], [0.9, 0.5]];
+  if ($("numTripwireX1")) $("numTripwireX1").value = Math.round((twLine[0][0] ?? 0.1) * 100);
+  if ($("numTripwireY1")) $("numTripwireY1").value = Math.round((twLine[0][1] ?? 0.5) * 100);
+  if ($("numTripwireX2")) $("numTripwireX2").value = Math.round((twLine[1][0] ?? 0.9) * 100);
+  if ($("numTripwireY2")) $("numTripwireY2").value = Math.round((twLine[1][1] ?? 0.5) * 100);
   $("rngAiConfidence").value = st.ai_confidence ?? 0.45;
   $("valAiConfidence").textContent = String(st.ai_confidence ?? 0.45);
   const aiMode = st.ai_filter_mode || "tag_only";
@@ -289,8 +477,14 @@ export function renderAllSettings(data) {
   if ($("numRtspWebrtcPort")) $("numRtspWebrtcPort").value = st.rtsp_webrtc_port ?? 8555;
   if ($("inpRtspWebrtcCandidates")) $("inpRtspWebrtcCandidates").value = st.rtsp_webrtc_candidates || "";
   if ($("chkRtspAudioEnabled")) $("chkRtspAudioEnabled").checked = Boolean(st.rtsp_audio_enabled);
-  if ($("wrapRtspAudioDevice")) $("wrapRtspAudioDevice").hidden = !st.rtsp_audio_enabled;
   if ($("selRtspAudioDevice")) $("selRtspAudioDevice").value = st.rtsp_audio_device || "auto";
+  syncAudioSettingRow(
+    $("rowRtspAudioToggle"),
+    $("wrapRtspAudioDevice"),
+    $("hintRtspAudio"),
+    data.audio?.alsa_devices || data.rtsp?.alsa_devices || [],
+    Boolean(st.rtsp_audio_enabled)
+  );
   $("inpRtspDownloadUrl").value = st.rtsp_download_url || "";
   $("inpRtspPrefix").value = st.rtsp_path_prefix || "usbcam";
   $("chkRtspAuth").checked = Boolean(st.rtsp_auth_enabled);
@@ -305,7 +499,16 @@ export function renderAllSettings(data) {
   const nEvents = Array.isArray(st.notify_events) ? st.notify_events : ["ai_person", "ai_pet", "motion"];
   $("chkNotifyPerson").checked = nEvents.includes("ai_person");
   $("chkNotifyPet").checked = nEvents.includes("ai_pet");
+  if ($("chkNotifyVehicle")) $("chkNotifyVehicle").checked = nEvents.includes("ai_vehicle");
+  if ($("chkNotifyPackage")) $("chkNotifyPackage").checked = nEvents.includes("ai_package");
+  if ($("chkNotifyCustom")) $("chkNotifyCustom").checked = nEvents.includes("ai_custom");
   $("chkNotifyMotion").checked = nEvents.includes("motion");
+  const opsLowOn = nEvents.includes("ops_storage_low");
+  if ($("chkNotifyOpsOffline")) $("chkNotifyOpsOffline").checked = nEvents.includes("ops_camera_offline");
+  if ($("chkNotifyOpsStorageLow")) $("chkNotifyOpsStorageLow").checked = opsLowOn;
+  if ($("chkNotifyOpsReadonly")) $("chkNotifyOpsReadonly").checked = nEvents.includes("ops_storage_readonly");
+  if ($("wrapOpsMinFreeGb")) $("wrapOpsMinFreeGb").hidden = !opsLowOn;
+  if ($("numOpsMinFreeGb")) $("numOpsMinFreeGb").value = st.ops_alert_min_free_gb ?? 5;
   if ($("selNotifyChannelMode")) {
     $("selNotifyChannelMode").value = st.notify_channel_mode === "first_success" ? "first_success" : "all";
   }
@@ -722,6 +925,13 @@ export function renderRtspStatus(rtsp) {
       ? (audioSel.value || state.statusPayload?.settings?.rtsp_audio_device || "auto")
       : (state.statusPayload?.settings?.rtsp_audio_device || audioSel.value || "auto");
     populateAlsaAudioSelect(audioSel, rtsp.alsa_devices, curVal);
+    syncAudioSettingRow(
+      $("rowRtspAudioToggle"),
+      $("wrapRtspAudioDevice"),
+      $("hintRtspAudio"),
+      rtsp.alsa_devices,
+      Boolean($("chkRtspAudioEnabled")?.checked)
+    );
   }
   list.innerHTML = "";
   const streams = rtsp.streams || [];

@@ -41,7 +41,10 @@ export function safeReadToken() {
 
 export function safeSaveToken(tok, persist = true) {
   state.authToken = tok || "";
-  if (!tok) state.mediaTicket = "";
+  if (!tok) {
+    state.mediaTicket = "";
+    state.mediaTicketTs = 0;
+  }
   try {
     if (tok && persist) localStorage.setItem("usbcam_auth_token", tok);
     else localStorage.removeItem("usbcam_auth_token");
@@ -51,6 +54,7 @@ export function safeSaveToken(tok, persist = true) {
 export async function refreshMediaTicket() {
   if (!state.authEnabled || !state.authUnlocked) {
     state.mediaTicket = "";
+    state.mediaTicketTs = 0;
     return "";
   }
   try {
@@ -64,10 +68,36 @@ export async function refreshMediaTicket() {
     const data = await res.json().catch(() => ({}));
     if (res.ok && data.ok && data.ticket) {
       state.mediaTicket = String(data.ticket);
+      state.mediaTicketTs = Date.now();
       return state.mediaTicket;
     }
   } catch (_e) {}
   return state.mediaTicket || "";
+}
+
+export async function ensureFreshMediaTicket(maxAgeMs = 15000) {
+  if (!state.authEnabled || !state.authUnlocked) return "";
+  if (state.mediaTicket && Date.now() - (state.mediaTicketTs || 0) < maxAgeMs) {
+    return state.mediaTicket;
+  }
+  return refreshMediaTicket();
+}
+
+export function safeReadPreviewMode() {
+  try {
+    const val = localStorage.getItem("usbcam_preview_mode") || "mjpeg";
+    return ["mjpeg", "eco", "mse", "webrtc"].includes(val) ? val : "mjpeg";
+  } catch (_e) {
+    return "mjpeg";
+  }
+}
+
+export function safeSavePreviewMode(mode) {
+  const clean = ["mjpeg", "eco", "mse", "webrtc"].includes(mode) ? mode : "mjpeg";
+  state.previewMode = clean;
+  try {
+    localStorage.setItem("usbcam_preview_mode", clean);
+  } catch (_e) {}
 }
 
 export const todayDateStr = () => {
@@ -117,8 +147,17 @@ export const state = {
   unlockBusy: false,
   authToken: safeReadToken(),
   mediaTicket: "",
+  mediaTicketTs: 0,
   ticketRefreshTimer: null,
   pollTimersStarted: false,
+  liveAudioOn: false,
+  liveAudioAbort: null,
+  liveAudioCtx: null,
+  liveAudioNextTime: 0,
+  previewMode: safeReadPreviewMode(),
+  webrtcPc: null,
+  h264PreviewToken: 0,
+  h264WatchdogTimer: null,
   aiDetections: [],
   lastAiMeta: null,
   lastAiOverlayTs: 0,
@@ -141,7 +180,7 @@ export const state = {
   tlHasMore: false,
   tlLimit: 60,
   tlLoadingMore: false,
-  tlCounts: { all: 0, snapshot: 0, manual: 0, motion: 0, schedule: 0, ai_person: 0, ai_pet: 0 },
+  tlCounts: { all: 0, snapshot: 0, manual: 0, motion: 0, schedule: 0, ai_person: 0, ai_pet: 0, ai_vehicle: 0, ai_package: 0, ai_custom: 0 },
   recProfileScope: "",
   motionProfileScope: "",
   tlZoomHours: 24,
@@ -162,6 +201,9 @@ export const state = {
   aiPollTimer: null,
   rtspPollTimer: null,
   confirmCallback: null,
+  confirmCancelCallback: null,
+  confirmExtraCallback: null,
+  confirmToken: 0,
   settingsDirtySections: new Set(),
   settingsSaving: false,
   updateInfo: null,
@@ -347,7 +389,10 @@ export function primaryBadgeForItem(item) {
   const tags = item.tags || [];
   if (item.kind === "snapshot") return { label: "抓拍", cls: "tb-snapshot" };
   if (tags.includes("ai_person")) return { label: "AI 人形", cls: "tb-ai_person" };
+  if (tags.includes("ai_vehicle")) return { label: "AI 车辆", cls: "tb-ai_vehicle" };
+  if (tags.includes("ai_package")) return { label: "AI 包裹", cls: "tb-ai_package" };
   if (tags.includes("ai_pet")) return { label: "AI 宠物", cls: "tb-ai_pet" };
+  if (tags.includes("ai_custom")) return { label: "AI 目标", cls: "tb-ai_custom" };
   if (item.trigger === "motion" || tags.includes("motion")) return { label: "移动侦测", cls: "tb-motion" };
   if (item.trigger === "schedule" || tags.includes("schedule")) return { label: "定时录像", cls: "tb-schedule" };
   return { label: "手动录像", cls: "tb-manual" };
@@ -388,12 +433,43 @@ export function wireDialogDismissFallback(dialogEl) {
   });
 }
 
-export function askConfirm(title, message, onConfirm) {
+export function askConfirm(title, message, onConfirm, opts = {}) {
   const dlg = $("dlgConfirm");
+  if (dlg.open && typeof state.confirmCancelCallback === "function") {
+    const prevCancel = state.confirmCancelCallback;
+    state.confirmCallback = null;
+    state.confirmCancelCallback = null;
+    state.confirmExtraCallback = null;
+    prevCancel();
+  }
+  const msgEl = $("dlgConfirmMessage");
+  const confirmBtn = $("btnDlgConfirm");
+  const cancelBtn = $("btnDlgCancel");
+  const extraBtn = $("btnDlgExtra");
   $("dlgConfirmTitle").textContent = title;
-  $("dlgConfirmMessage").textContent = message;
+  msgEl.textContent = message;
+  msgEl.style.whiteSpace = opts.multiline ? "pre-line" : "";
+  const isDanger = opts.danger !== false;
+  confirmBtn.textContent = opts.confirmText || "确认删除";
+  confirmBtn.classList.toggle("btn-danger", isDanger);
+  confirmBtn.classList.toggle("btn-primary", !isDanger);
+  if (cancelBtn) cancelBtn.textContent = opts.cancelText || "取消";
+  if (extraBtn) {
+    const hasExtra = Boolean(opts.extraLabel && typeof opts.onExtra === "function");
+    extraBtn.hidden = !hasExtra;
+    extraBtn.textContent = hasExtra ? opts.extraLabel : "";
+  }
+  state.confirmToken = (state.confirmToken || 0) + 1;
   state.confirmCallback = onConfirm;
-  dlg.showModal();
+  state.confirmCancelCallback = typeof opts.onCancel === "function" ? opts.onCancel : null;
+  state.confirmExtraCallback = typeof opts.onExtra === "function" ? opts.onExtra : null;
+  if (!dlg.open) dlg.showModal();
+}
+
+export function askConfirmAsync(title, message, opts = {}) {
+  return new Promise((resolve) => {
+    askConfirm(title, message, () => resolve(true), { ...opts, onCancel: () => resolve(false) });
+  });
 }
 
 export function openLightbox(src, caption) {

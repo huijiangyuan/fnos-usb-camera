@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import os
 import platform
 import re
@@ -179,6 +180,29 @@ class RtspManager:
         suffix = m.group(1) if m else str(idx)
         return f"{clean_prefix}{suffix}"
 
+    def resolve_stream_name(self, device: str, settings: dict[str, Any], cameras: list[dict[str, Any]]) -> str:
+        prefix = str(settings.get("rtsp_path_prefix") or "usbcam")
+        for idx, cam in enumerate(cameras):
+            if cam.get("device") == device:
+                return self._stream_name(device, idx, prefix)
+        return ""
+
+    @staticmethod
+    def build_local_api_auth_headers(settings: dict[str, Any]) -> dict[str, str]:
+        auth_enabled = bool(settings.get("rtsp_auth_enabled", False))
+        user = str(settings.get("rtsp_username") or "admin")
+        password = str(settings.get("rtsp_password") or "")
+        if auth_enabled and password:
+            token = base64.b64encode(f"{user}:{password}".encode("utf-8")).decode("ascii")
+            return {"Authorization": f"Basic {token}"}
+        return {}
+
+    def get_local_proxy_info(self, settings: dict[str, Any]) -> tuple[bool, int]:
+        with self._lock:
+            running = self._proc is not None and self._proc.poll() is None
+        api_port = int(settings.get("rtsp_api_port", 1984) or 0)
+        return (running and api_port > 0), api_port
+
     def _resolve_audio_device(self, settings: dict[str, Any]) -> str:
         if not bool(settings.get("rtsp_audio_enabled", False)):
             return ""
@@ -331,6 +355,7 @@ class RtspManager:
                 "last_error": self._last_error,
                 "port": port,
                 "api_port": api_port,
+                "proxy_enabled": bool(running and api_port > 0),
                 "webrtc_port": max(1024, min(65535, int(settings.get("rtsp_webrtc_port", 8555) or 8555))),
                 "alsa_devices": discover_alsa_capture_devices(),
                 "local_ips": ips,

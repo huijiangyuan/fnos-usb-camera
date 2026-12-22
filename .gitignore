@@ -21,3 +21,6 @@ developer.crt
 *.pem
 *.p12
 *.pfx
+
+# Local agent working memory (do not commit)
+AGENT.md

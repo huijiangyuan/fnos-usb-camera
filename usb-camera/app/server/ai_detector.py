@@ -6,12 +6,16 @@ users explicitly install the runtime and download, upload, or import their `.onn
 
 from __future__ import annotations
 
+import base64
 import json
+import math
 import os
+import re
 import shutil
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 from typing import Any, BinaryIO
 
@@ -21,6 +25,225 @@ DEFAULT_MODEL_URL = "https://hf-mirror.com/Kalray/yolov8/resolve/main/yolov8n.on
 PIP_MIRROR = "https://pypi.tuna.tsinghua.edu.cn/simple"
 MIN_MODEL_BYTES = 100 * 1024
 MAX_MODEL_BYTES = 150 * 1024 * 1024
+VALID_AI_TARGETS = ("person", "pet", "vehicle", "package", "custom")
+_TAG_SAFE_RE = re.compile(r"^[a-z0-9_]{1,24}$")
+
+
+def normalize_ai_targets(raw: Any) -> list[str]:
+    if not isinstance(raw, list):
+        return ["person", "pet"]
+    out: list[str] = []
+    for item in raw:
+        s = str(item or "").strip().lower()
+        if s in VALID_AI_TARGETS and s not in out:
+            out.append(s)
+    return out or ["person"]
+
+
+def parse_custom_classes(raw: str) -> dict[str, list[str]]:
+    """Parse user-entered custom ONNX class mapping lines (``id:tag:label`` or ``id:label``)."""
+    text = str(raw or "").strip()
+    if not text:
+        return {}
+    mapping: dict[str, list[str]] = {}
+    for token in re.split(r"[,;\n\r]+", text):
+        entry = token.strip()
+        if not entry or ":" not in entry:
+            continue
+        parts = [p.strip() for p in entry.split(":", 2)]
+        try:
+            cid = int(parts[0])
+        except ValueError:
+            continue
+        if cid < 0 or cid >= 1000:
+            continue
+        if len(parts) >= 3:
+            tag = parts[1].lower()
+            if not _TAG_SAFE_RE.match(tag):
+                tag = "custom"
+            label = (parts[2] or f"目标{cid}")[:20]
+        else:
+            tag = "custom"
+            label = (parts[1] or f"目标{cid}")[:20]
+        mapping[str(cid)] = [tag, label]
+        if len(mapping) >= 64:
+            break
+    return mapping
+
+
+def normalize_tripwire_line(raw: Any) -> list[list[float]]:
+    """Normalize a 2-point tripwire segment into ``[[x1, y1], [x2, y2]]`` within [0, 1]."""
+    if not isinstance(raw, list) or len(raw) != 2:
+        return []
+    pts: list[list[float]] = []
+    for pt in raw:
+        if not isinstance(pt, (list, tuple)) or len(pt) != 2:
+            return []
+        try:
+            fx = float(pt[0])
+            fy = float(pt[1])
+        except (TypeError, ValueError):
+            return []
+        if not (math.isfinite(fx) and math.isfinite(fy)):
+            return []
+        x = max(0.0, min(1.0, fx))
+        y = max(0.0, min(1.0, fy))
+        pts.append([round(x, 4), round(y, 4)])
+    if abs(pts[0][0] - pts[1][0]) < 1e-3 and abs(pts[0][1] - pts[1][1]) < 1e-3:
+        return []
+    return pts
+
+
+def _bbox_iou(a: list[float], b: list[float]) -> float:
+    ax1, ay1, ax2, ay2 = a
+    bx1, by1, bx2, by2 = b
+    xx1 = max(ax1, bx1)
+    yy1 = max(ay1, by1)
+    xx2 = min(ax2, bx2)
+    yy2 = min(ay2, by2)
+    inter = max(0.0, xx2 - xx1) * max(0.0, yy2 - yy1)
+    if inter <= 0.0:
+        return 0.0
+    area_a = max(0.0, ax2 - ax1) * max(0.0, ay2 - ay1)
+    area_b = max(0.0, bx2 - bx1) * max(0.0, by2 - by1)
+    union = area_a + area_b - inter
+    return inter / union if union > 0.0 else 0.0
+
+
+def _segments_intersect(
+    p1: tuple[float, float],
+    p2: tuple[float, float],
+    q1: tuple[float, float],
+    q2: tuple[float, float],
+) -> bool:
+    def _orient(a: tuple[float, float], b: tuple[float, float], c: tuple[float, float]) -> float:
+        return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+
+    def _on_seg(a: tuple[float, float], b: tuple[float, float], c: tuple[float, float]) -> bool:
+        return min(a[0], c[0]) - 1e-9 <= b[0] <= max(a[0], c[0]) + 1e-9 and min(a[1], c[1]) - 1e-9 <= b[1] <= max(a[1], c[1]) + 1e-9
+
+    o1 = _orient(p1, p2, q1)
+    o2 = _orient(p1, p2, q2)
+    o3 = _orient(q1, q2, p1)
+    o4 = _orient(q1, q2, p2)
+    if (o1 > 0) != (o2 > 0) and (o3 > 0) != (o4 > 0):
+        return True
+    if abs(o1) < 1e-9 and _on_seg(p1, q1, p2):
+        return True
+    if abs(o2) < 1e-9 and _on_seg(p1, q2, p2):
+        return True
+    if abs(o3) < 1e-9 and _on_seg(q1, p1, q2):
+        return True
+    if abs(o4) < 1e-9 and _on_seg(q1, p2, q2):
+        return True
+    return False
+
+
+class ObjectTracker:
+    """Lightweight IoU tracker for dwell-time (loitering) and virtual tripwire crossing rules."""
+
+    def __init__(self, iou_thresh: float = 0.30, expire_sec: float = 3.0) -> None:
+        self.iou_thresh = float(iou_thresh)
+        self.expire_sec = float(expire_sec)
+        self._next_id = 1
+        self._tracks: dict[int, dict[str, Any]] = {}
+
+    def reset(self) -> None:
+        self._tracks.clear()
+        self._next_id = 1
+
+    def update(
+        self,
+        detections: list[dict[str, Any]],
+        now: float | None = None,
+        dwell_sec: float = 0.0,
+        tripwire_line: list[list[float]] | None = None,
+    ) -> dict[str, Any]:
+        ts = time.time() if now is None else float(now)
+        # Drop stale tracks
+        for tid in [k for k, tr in self._tracks.items() if (ts - tr["last_ts"]) > self.expire_sec]:
+            self._tracks.pop(tid, None)
+
+        line = normalize_tripwire_line(tripwire_line) if tripwire_line else []
+        dwell_min = max(0.0, float(dwell_sec or 0.0))
+        rules_active = dwell_min > 0.0 or bool(line)
+
+        matched_tracks: set[int] = set()
+        tracked: list[dict[str, Any]] = []
+        alert_dets: list[dict[str, Any]] = []
+        alert_tags: list[str] = []
+        tripwire_hits = 0
+
+        for det in detections:
+            bbox = det.get("bbox")
+            if not isinstance(bbox, (list, tuple)) or len(bbox) != 4:
+                continue
+            bx = [float(v) for v in bbox]
+            tag = str(det.get("tag") or "custom")
+            cx = (bx[0] + bx[2]) * 0.5
+            cy = (bx[1] + bx[3]) * 0.5
+
+            best_tid = -1
+            best_iou = self.iou_thresh
+            for tid, tr in self._tracks.items():
+                if tid in matched_tracks or tr["tag"] != tag:
+                    continue
+                iou = _bbox_iou(tr["bbox"], bx)
+                if iou >= best_iou:
+                    best_iou = iou
+                    best_tid = tid
+
+            crossed_now = False
+            if best_tid >= 0:
+                tr = self._tracks[best_tid]
+                prev_c = tr["center"]
+                tr["bbox"] = bx
+                tr["center"] = (cx, cy)
+                tr["last_ts"] = ts
+                matched_tracks.add(best_tid)
+                if line and not tr["crossed"]:
+                    q1 = (line[0][0], line[0][1])
+                    q2 = (line[1][0], line[1][1])
+                    if _segments_intersect(prev_c, (cx, cy), q1, q2):
+                        tr["crossed"] = True
+                        crossed_now = True
+            else:
+                best_tid = self._next_id
+                self._next_id += 1
+                self._tracks[best_tid] = {
+                    "tag": tag,
+                    "bbox": bx,
+                    "center": (cx, cy),
+                    "first_ts": ts,
+                    "last_ts": ts,
+                    "crossed": False,
+                }
+                matched_tracks.add(best_tid)
+
+            elapsed = max(0.0, ts - float(self._tracks[best_tid]["first_ts"]))
+            dwell_ok = dwell_min > 0.0 and elapsed >= dwell_min
+            qualified = True if not rules_active else (dwell_ok or crossed_now)
+            if crossed_now:
+                tripwire_hits += 1
+
+            det_out = dict(det)
+            det_out["track_id"] = best_tid
+            det_out["dwell_sec"] = round(elapsed, 1)
+            det_out["crossed_line"] = crossed_now
+            det_out["alert_qualified"] = qualified
+            tracked.append(det_out)
+            if qualified:
+                alert_dets.append(det_out)
+                if tag not in alert_tags:
+                    alert_tags.append(tag)
+
+        return {
+            "detections": tracked,
+            "alert_detections": alert_dets,
+            "alert_tags": alert_tags,
+            "tripwire_hits": tripwire_hits,
+            "rules_active": rules_active,
+        }
 
 
 def _is_valid_http_url(url: str) -> bool:
@@ -312,12 +535,23 @@ class AiManager:
         self._proc = proc
         return proc
 
-    def detect(self, jpeg_bytes: bytes, conf: float = 0.45, targets: list[str] | None = None) -> dict[str, Any]:
-        """Run person/pet inference on one JPEG frame via zero-overhead binary pipe."""
+    def detect(
+        self,
+        jpeg_bytes: bytes,
+        conf: float = 0.45,
+        targets: list[str] | None = None,
+        custom_classes: str = "",
+    ) -> dict[str, Any]:
+        """Run object inference on one JPEG frame via zero-overhead binary pipe."""
         if not jpeg_bytes:
             return {"ok": False, "detections": [], "tags": [], "error": "empty frame"}
         tgt_csv = ",".join(str(t).strip() for t in (targets or ["person", "pet"]) if str(t).strip()) or "person,pet"
-        hdr = f"BIN {len(jpeg_bytes)} {float(conf):.4f} {tgt_csv}\n".encode("ascii")
+        custom_map = parse_custom_classes(custom_classes)
+        if custom_map:
+            map_b64 = base64.b64encode(json.dumps(custom_map, ensure_ascii=False).encode("utf-8")).decode("ascii")
+            hdr = f"BIN {len(jpeg_bytes)} {float(conf):.4f} {tgt_csv} {map_b64}\n".encode("ascii")
+        else:
+            hdr = f"BIN {len(jpeg_bytes)} {float(conf):.4f} {tgt_csv}\n".encode("ascii")
         with self._lock:
             proc = self._ensure_worker_locked()
             assert proc.stdin is not None and proc.stdout is not None

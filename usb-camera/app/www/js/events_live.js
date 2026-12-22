@@ -1,20 +1,26 @@
 import { $, apiJson, formatClock, openLightbox, state, toast } from "./core.js";
 import {
+  clearPlaybackError,
   deleteTimelineItem,
   loadTimeline,
   renderTimelineRuler,
   selectTimelineItem,
+  showPlaybackError,
   stepPhoto,
   updateRulerPlayhead,
 } from "./timeline.js";
 import {
+  applyPreviewMode,
   applyProfileChange,
   applyStageTransform,
+  clearPendingImageControls,
+  collectImagePanelValues,
   currentCameraObj,
   downloadSnapshotDirect,
   drawMotionChart,
   drawOverlayCanvas,
   exitMobileLandscapeFs,
+  loadImageControls,
   loadRecentEvents,
   loadStatus,
   populateFpsSelector,
@@ -22,6 +28,7 @@ import {
   populateResolutionSelector,
   quickToggleAi,
   quickToggleMotion,
+  runImageControlAction,
   scanCameras,
   selectCamera,
   sendWsDebugOpts,
@@ -34,6 +41,8 @@ import {
   syncPtzUiForCamera,
   takeSnapshotSave,
   toggleFullscreen,
+  toggleImageCtrlPanel,
+  toggleLiveAudio,
   toggleManualRecord,
   updateQualityHudText,
 } from "./live.js";
@@ -103,6 +112,9 @@ export function bindLiveAndTimelineEvents() {
     }
   });
   $("btnApplyProfile").addEventListener("click", applyProfileChange);
+  $("selPreviewMode")?.addEventListener("change", (e) => {
+    applyPreviewMode(e.target.value, { persist: true, silent: false });
+  });
 
   const setRecPresetDays = (daysArr) => {
     document.querySelectorAll('#recDaysGroup input[type="checkbox"]').forEach((chk) => {
@@ -268,6 +280,45 @@ export function bindLiveAndTimelineEvents() {
     state.ptzOpen = !state.ptzOpen;
     syncPtzUiForCamera(currentCameraObj());
   });
+  $("btnImageCtrlToggle")?.addEventListener("click", toggleImageCtrlPanel);
+  $("btnImgCtrlClose")?.addEventListener("click", () => {
+    clearPendingImageControls();
+    if ($("imageCtrlPanel")) $("imageCtrlPanel").hidden = true;
+    $("btnImageCtrlToggle")?.classList.remove("active");
+  });
+  $("btnImgCtrlRefresh")?.addEventListener("click", () => loadImageControls(state.selectedDevice));
+  $("btnImgCtrlReset")?.addEventListener("click", async () => {
+    const res = await runImageControlAction("reset");
+    if (res) toast("已恢复摄像头默认成像参数");
+  });
+  $("imageCtrlPanel")?.addEventListener("click", async (e) => {
+    const btn = e.target.closest("[data-img-preset]");
+    if (!btn) return;
+    const pname = btn.dataset.imgPreset;
+    const res = await runImageControlAction("apply_preset", { preset: pname });
+    if (res) toast(`已应用「${btn.textContent}」预设`);
+  });
+  $("btnImgPresetSave")?.addEventListener("click", async () => {
+    const sel = $("selImgPresetSave");
+    const pname = sel?.value || "day";
+    const vals = collectImagePanelValues();
+    const res = await runImageControlAction("save_preset", { preset: pname, values: vals });
+    if (res) toast(`已保存当前参数为「${pname === "day" ? "白天" : (pname === "night" ? "夜间" : "逆光")}」预设`);
+  });
+  $("chkImageAutoEnabled")?.addEventListener("change", (e) => {
+    if ($("wrapImageAutoTimes")) $("wrapImageAutoTimes").hidden = !e.target.checked;
+  });
+  $("btnImageAutoSave")?.addEventListener("click", async () => {
+    const enabled = Boolean($("chkImageAutoEnabled")?.checked);
+    const dayStart = $("inpImageDayStart")?.value || "07:00";
+    const nightStart = $("inpImageNightStart")?.value || "19:00";
+    const res = await runImageControlAction("schedule", {
+      image_auto_enabled: enabled,
+      image_day_start: dayStart,
+      image_night_start: nightStart,
+    });
+    if (res) toast(enabled ? `已启用昼夜自动切换（${dayStart} ~ ${nightStart}）` : "已关闭昼夜自动切换");
+  });
   $("ptzPanel")?.addEventListener("click", async (e) => {
     const btn = e.target.closest("[data-ptz]");
     if (!btn || !state.selectedDevice) return;
@@ -320,6 +371,7 @@ export function bindLiveAndTimelineEvents() {
   $("btnRecordToggle").addEventListener("click", toggleManualRecord);
   $("btnQuickMotion").addEventListener("click", quickToggleMotion);
   $("btnQuickAi").addEventListener("click", quickToggleAi);
+  $("btnQuickAudio")?.addEventListener("click", toggleLiveAudio);
   $("btnTogglePreview").addEventListener("click", () => setPaused(!state.paused));
   $("btnResumePreview").addEventListener("click", () => setPaused(false));
   if ($("btnVideoFs")) $("btnVideoFs").addEventListener("click", toggleFullscreen);
@@ -421,6 +473,20 @@ export function bindLiveAndTimelineEvents() {
   });
 
   const videoEl = $("playbackVideo");
+  videoEl.addEventListener("loadeddata", clearPlaybackError);
+  videoEl.addEventListener("canplay", clearPlaybackError);
+  videoEl.addEventListener("error", () => {
+    if (!videoEl.getAttribute("src")) return;
+    const code = videoEl.error?.code || 0;
+    const reasonMap = {
+      1: "播放加载被中断",
+      2: "网络读取失败或登录票据已过期，请刷新后重试",
+      3: "视频解码失败（可能存在时间戳异常或硬解兼容问题）",
+      4: "浏览器不支持此录像编码/格式（例如 4K H.264 High Level 过高）",
+    };
+    const reason = reasonMap[code] || "未知播放错误";
+    showPlaybackError(`录像无法播放：${reason}。可点击右侧「下载」用本地播放器查看。`);
+  });
   videoEl.addEventListener("timeupdate", () => {
     const item = state.tlItems.find((i) => i.id === state.tlActiveItemId);
     if (item && item.kind === "video") {

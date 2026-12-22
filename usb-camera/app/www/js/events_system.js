@@ -15,7 +15,7 @@ import {
   wireDialogDismissFallback,
   wireSecretToggle,
 } from "./core.js";
-import { loadStatus } from "./live.js";
+import { loadStatus, resumeH264PreviewIfNeeded, stopH264Preview } from "./live.js";
 import {
   formatSessionMinutes,
   hideAuthLock,
@@ -296,14 +296,18 @@ export function bindSystemEvents({ onUnlocked } = {}) {
     }
     if (isHidden) {
       state.hiddenAt = Date.now();
+      stopH264Preview(false);
       return;
     }
-    if (state.authEnabled && state.authUnlocked) {
+    if (state.authEnabled) {
+      if (!state.authUnlocked) return;
       if (state.authSessionMinutes <= 0) {
         if (state.hiddenAt > 0 && Date.now() - state.hiddenAt >= 3000) {
           safeSaveToken("", false);
           showAuthLock("");
+          return;
         }
+        resumeH264PreviewIfNeeded();
         return;
       }
       try {
@@ -314,10 +318,13 @@ export function bindSystemEvents({ onUnlocked } = {}) {
           safeSaveToken("", false);
           showAuthLock("会话已过期，请重新输入 6 位数字密码");
         } else {
-          refreshMediaTicket();
+          await refreshMediaTicket();
+          resumeH264PreviewIfNeeded();
         }
       } catch (_e) {}
+      return;
     }
+    resumeH264PreviewIfNeeded();
   });
 
   window.addEventListener("pageshow", (e) => {
@@ -331,11 +338,24 @@ export function bindSystemEvents({ onUnlocked } = {}) {
   const dlgConfirm = $("dlgConfirm");
   wireDialogDismissFallback(dlgConfirm);
   $("btnDlgCancel").addEventListener("click", () => dlgConfirm.close());
+  $("btnDlgExtra")?.addEventListener("click", () => {
+    if (typeof state.confirmExtraCallback === "function") state.confirmExtraCallback();
+  });
   $("btnDlgConfirm").addEventListener("click", () => {
-    dlgConfirm.close();
     const cb = state.confirmCallback;
     state.confirmCallback = null;
+    state.confirmCancelCallback = null;
+    state.confirmExtraCallback = null;
+    dlgConfirm.close();
     if (cb) cb();
+  });
+  dlgConfirm.addEventListener("close", () => {
+    if (dlgConfirm.open) return;
+    const cancelCb = state.confirmCancelCallback;
+    state.confirmCallback = null;
+    state.confirmCancelCallback = null;
+    state.confirmExtraCallback = null;
+    if (typeof cancelCb === "function") cancelCb();
   });
 
   const dlgLightbox = $("dlgLightbox");

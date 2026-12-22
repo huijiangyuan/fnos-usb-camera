@@ -3,6 +3,7 @@ import {
   apiJson,
   askConfirm,
   downloadUrlForItem,
+  ensureFreshMediaTicket,
   escapeHtml,
   formatBytes,
   formatClock,
@@ -50,7 +51,7 @@ export async function loadTimeline(append = false) {
       state.tlDates = data.dates || [];
       state.tlItems = pageItems;
       state.tlRulerItems = data.ruler_items || pageItems;
-      state.tlCounts = data.counts || { all: 0, snapshot: 0, manual: 0, motion: 0, schedule: 0, ai_person: 0, ai_pet: 0 };
+      state.tlCounts = data.counts || { all: 0, snapshot: 0, manual: 0, motion: 0, schedule: 0, ai_person: 0, ai_pet: 0, ai_vehicle: 0, ai_package: 0, ai_custom: 0 };
     }
     state.tlOffset = state.tlItems.length;
     state.tlHasMore = Boolean(data.has_more);
@@ -123,11 +124,30 @@ export function renderTagCounts() {
   });
 }
 
+export function clearPlaybackError() {
+  const errEl = $("viewerVideoError");
+  if (errEl) {
+    errEl.hidden = true;
+    errEl.textContent = "";
+  }
+}
+
+export function showPlaybackError(message, notify = true) {
+  const text = message || "录像加载或播放失败，请点击「下载」使用本地播放器打开";
+  const errEl = $("viewerVideoError");
+  if (errEl) {
+    errEl.textContent = text;
+    errEl.hidden = false;
+  }
+  if (notify) toast(text, "err");
+}
+
 export function clearTimelineViewer() {
   $("viewerEmpty").hidden = false;
   $("viewerVideoWrap").hidden = true;
   $("viewerPhotoWrap").hidden = true;
   $("viewerMetaBar").hidden = true;
+  clearPlaybackError();
   $("playbackVideo").removeAttribute("src");
   $("rulerPlayhead").hidden = true;
 }
@@ -153,19 +173,36 @@ export function selectTimelineItem(item, autoplay = true) {
     $("wrapAutoNext").hidden = false;
     $("selPlaybackRate").hidden = false;
     $("btnViewerZoom").hidden = true;
+    clearPlaybackError();
 
     $("viewerMetaText").textContent = `${formatClock(item.start_ts)} · ${formatDuration(item.duration)} · ${formatBytes(item.size_bytes)}`;
-    const src = mediaUrl(`/api/records/stream?dir=${encodeURIComponent(item.dir_id)}&name=${encodeURIComponent(item.filename)}`);
-    if (!videoEl.src.endsWith(src)) {
-      videoEl.src = src;
-      videoEl.playbackRate = Number($("selPlaybackRate").value || 1);
-    }
-    if (autoplay) {
-      videoEl.play().catch(() => {});
+    const baseSub = `/api/records/stream?dir=${encodeURIComponent(item.dir_id)}&name=${encodeURIComponent(item.filename)}`;
+    const attachAndPlay = () => {
+      if (state.tlActiveItemId !== item.id) return;
+      const src = mediaUrl(baseSub);
+      const currentRaw = videoEl.getAttribute("src") || "";
+      if (currentRaw !== src) {
+        videoEl.src = src;
+        videoEl.playbackRate = Number($("selPlaybackRate").value || 1);
+      }
+      if (autoplay) {
+        videoEl.play().catch((err) => {
+          if (state.tlActiveItemId !== item.id) return;
+          const name = err?.name || "";
+          if (name === "AbortError" || name === "NotAllowedError") return;
+          showPlaybackError(`录像播放失败（${err?.message || name || "浏览器不支持"}），可点击「下载」用本地播放器查看`);
+        });
+      }
+    };
+    if (state.authEnabled && state.authUnlocked && (!state.mediaTicket || Date.now() - (state.mediaTicketTs || 0) >= 15000)) {
+      ensureFreshMediaTicket().finally(attachAndPlay);
+    } else {
+      attachAndPlay();
     }
   } else {
     videoEl.pause();
     videoEl.removeAttribute("src");
+    clearPlaybackError();
     $("viewerVideoWrap").hidden = true;
     $("viewerPhotoWrap").hidden = false;
     $("wrapAutoNext").hidden = true;
@@ -320,7 +357,11 @@ export function renderTimelineGrid() {
     card.dataset.id = item.id;
     card.innerHTML = `
       <div class="tl-card-thumb">
-        <img src="${escapeHtml(thumbUrlForItem(item))}" loading="lazy" alt="${escapeHtml(item.filename)}" />
+        ${
+          item.kind === "video" && !item.has_thumb
+            ? '<div style="width:100%;height:100%;display:flex;align-items:center;justify-content:center;color:var(--muted,#9aa4b2);font-size:20px;background:rgba(255,255,255,0.04);" aria-hidden="true">▶</div>'
+            : `<img src="${escapeHtml(thumbUrlForItem(item))}" loading="lazy" alt="${escapeHtml(item.filename)}" />`
+        }
         <span class="tl-card-dur">${escapeHtml(item.kind === "snapshot" ? "照片" : formatDuration(item.duration))}</span>
       </div>
       <div class="tl-card-body">

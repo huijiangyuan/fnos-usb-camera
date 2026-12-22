@@ -1,12 +1,14 @@
 import {
   $,
   apiJson,
+  ensureFreshMediaTicket,
   escapeHtml,
   formatBytes,
   formatClock,
   formatDuration,
   mediaUrl,
   primaryBadgeForItem,
+  safeSavePreviewMode,
   setBtnLabel,
   setRecordBusy,
   state,
@@ -25,9 +27,9 @@ export async function loadStatus(syncForms = false) {
   try {
     const data = await apiJson("/api/status");
     state.statusPayload = data;
-    $("railVersion").textContent = `v${data.version || "2.5.1"}`;
-    if ($("mobileVerBadge")) $("mobileVerBadge").textContent = `v${data.version || "2.5.1"}`;
-    $("aboutVersion").textContent = `v${data.version || "2.5.1"}`;
+    $("railVersion").textContent = `v${data.version || "2.5.2"}`;
+    if ($("mobileVerBadge")) $("mobileVerBadge").textContent = `v${data.version || "2.5.2"}`;
+    $("aboutVersion").textContent = `v${data.version || "2.5.2"}`;
     state.authEnabled = Boolean(data.auth?.enabled);
     state.authSessionMinutes = Number(data.auth?.session_minutes ?? 0);
     if ($("btnQuickLock")) $("btnQuickLock").hidden = !state.authEnabled;
@@ -36,6 +38,7 @@ export async function loadStatus(syncForms = false) {
     $("aboutUser").textContent = data.user?.username || "admin";
 
     updateRuntimePill(data);
+    syncPreviewModeSelector(data);
     updateLiveDockFromSettings(data);
     if (!state.dbgSensPending) {
       syncPreviewSensitivityUi(data?.settings?.motion_sensitivity ?? 55);
@@ -78,6 +81,404 @@ export function updateRuntimePill(statusData) {
   }
 }
 
+export function getAudioCapability(statusData) {
+  const audio = statusData?.audio || {};
+  const st = statusData?.settings || {};
+  const list = Array.isArray(audio.alsa_devices)
+    ? audio.alsa_devices
+    : (Array.isArray(statusData?.rtsp?.alsa_devices) ? statusData.rtsp.alsa_devices : []);
+  const accessible = list.filter((d) => d && d.accessible !== false);
+  const usb = accessible.filter((d) => Boolean(d.is_usb));
+  const hasAny = typeof audio.has_capture_device === "boolean" ? audio.has_capture_device : accessible.length > 0;
+  const hasUsb = typeof audio.has_usb_capture_device === "boolean" ? audio.has_usb_capture_device : usb.length > 0;
+  const prefRec = String(st.record_audio_device || "auto").trim();
+  const prefRtsp = String(st.rtsp_audio_device || "auto").trim();
+  const explicitDev = [prefRec, prefRtsp].find((p) => p && p !== "auto" && p !== "none") || "";
+  const explicitOnboardOk = Boolean(
+    explicitDev && accessible.some((d) => d.id === explicitDev || `plug${d.id}` === explicitDev)
+  );
+  const monitorAvailable = hasUsb || explicitOnboardOk;
+  return { list, accessible, usb, hasAny, hasUsb, explicitDev, monitorAvailable };
+}
+
+export function stopLiveAudio() {
+  state.liveAudioOn = false;
+  if (state.liveAudioAbort) {
+    try { state.liveAudioAbort.abort(); } catch (_e) {}
+    state.liveAudioAbort = null;
+  }
+  if (state.liveAudioCtx) {
+    const ctx = state.liveAudioCtx;
+    state.liveAudioCtx = null;
+    try { ctx.close(); } catch (_e) {}
+  }
+  state.liveAudioNextTime = 0;
+  const btn = $("btnQuickAudio");
+  if (btn) btn.classList.remove("active");
+}
+
+export async function startLiveAudio() {
+  const cap = getAudioCapability(state.statusPayload);
+  if (!cap.monitorAvailable) {
+    toast(cap.hasAny ? "未检测到 USB 麦克风，可在设置中手动指定板载模拟口" : "未检测到可用麦克风或音频采集设备", "warn");
+    return;
+  }
+  const AudioCtx = window.AudioContext || window.webkitAudioContext;
+  if (!AudioCtx) {
+    toast("当前浏览器不支持实时音频监听", "err");
+    return;
+  }
+  stopLiveAudio();
+  const st = state.statusPayload?.settings || {};
+  const pref = String(st.record_audio_device || st.rtsp_audio_device || "auto").trim() || "auto";
+  const ctrl = new AbortController();
+  state.liveAudioAbort = ctrl;
+  state.liveAudioOn = true;
+  const btn = $("btnQuickAudio");
+  if (btn) btn.classList.add("active");
+
+  let ctx;
+  try {
+    ctx = new AudioCtx({ sampleRate: 16000 });
+    state.liveAudioCtx = ctx;
+    if (ctx.state === "suspended") await ctx.resume();
+    await ensureFreshMediaTicket();
+    const res = await fetch(mediaUrl(`/api/audio/stream?device=${encodeURIComponent(pref)}`), {
+      signal: ctrl.signal,
+      cache: "no-store",
+    });
+    if (!res.ok || !res.body) {
+      const errData = await res.json().catch(() => ({}));
+      throw new Error(errData.error || `HTTP ${res.status}`);
+    }
+    const rate = Number(res.headers.get("X-Audio-Rate") || 16000) || 16000;
+    const reader = res.body.getReader();
+    let leftover = new Uint8Array(0);
+    state.liveAudioNextTime = ctx.currentTime + 0.08;
+    if (!cap.hasUsb) {
+      toast("未检测到 USB 麦克风，正在监听主板模拟输入口");
+    }
+    while (state.liveAudioOn && state.liveAudioAbort === ctrl) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (!value || !value.length) continue;
+      const merged = new Uint8Array(leftover.length + value.length);
+      merged.set(leftover, 0);
+      merged.set(value, leftover.length);
+      const sampleCount = Math.floor(merged.length / 2);
+      const usedBytes = sampleCount * 2;
+      leftover = merged.slice(usedBytes);
+      if (sampleCount === 0) continue;
+      const view = new DataView(merged.buffer, merged.byteOffset, usedBytes);
+      const buf = ctx.createBuffer(1, sampleCount, rate);
+      const chData = buf.getChannelData(0);
+      for (let i = 0; i < sampleCount; i++) {
+        chData[i] = view.getInt16(i * 2, true) / 32768;
+      }
+      const srcNode = ctx.createBufferSource();
+      srcNode.buffer = buf;
+      srcNode.connect(ctx.destination);
+      const startAt = Math.max(ctx.currentTime + 0.02, state.liveAudioNextTime);
+      srcNode.start(startAt);
+      state.liveAudioNextTime = startAt + buf.duration;
+    }
+  } catch (err) {
+    if (err?.name !== "AbortError") {
+      toast(`声音监听已停止: ${err?.message || "连接失败"}`, "err");
+    }
+  } finally {
+    if (state.liveAudioAbort === ctrl) stopLiveAudio();
+  }
+}
+
+export function isH264PreviewMode(mode = state.previewMode) {
+  return mode === "mse" || mode === "webrtc";
+}
+
+export function isGo2rtcProxyAvailable(statusData = state.statusPayload) {
+  return Boolean(statusData?.rtsp?.proxy_enabled);
+}
+
+export function syncLiveVideoAudioBtn() {
+  const btnAudio = $("btnQuickAudio");
+  const vid = $("liveVideo");
+  if (!btnAudio || !vid) return;
+  btnAudio.disabled = false;
+  btnAudio.classList.toggle("active", !vid.muted);
+  btnAudio.title = vid.muted ? "开启预览声音" : "静音预览声音";
+}
+
+export function stopH264Preview(restoreCanvas = true) {
+  state.h264PreviewToken = (state.h264PreviewToken || 0) + 1;
+  if (state.h264WatchdogTimer) {
+    clearTimeout(state.h264WatchdogTimer);
+    state.h264WatchdogTimer = null;
+  }
+  if (state.webrtcPc) {
+    const pc = state.webrtcPc;
+    state.webrtcPc = null;
+    try { pc.close(); } catch (_e) {}
+  }
+  const vid = $("liveVideo");
+  if (vid) {
+    try { vid.pause(); } catch (_e) {}
+    vid.onloadedmetadata = null;
+    vid.onplaying = null;
+    vid.onerror = null;
+    if (vid.srcObject) {
+      vid.srcObject = null;
+    }
+    if (vid.getAttribute("src")) {
+      vid.removeAttribute("src");
+      try { vid.load(); } catch (_e) {}
+    }
+    vid.hidden = true;
+  }
+  const canvas = $("liveCanvas");
+  if (restoreCanvas && canvas) {
+    canvas.hidden = false;
+  }
+}
+
+export function sendWsPreviewOpts() {
+  if (state.ws && state.ws.readyState === WebSocket.OPEN) {
+    try {
+      state.ws.send(JSON.stringify({
+        type: "preview_opts",
+        eco: state.previewMode === "eco",
+        mute_frames: isH264PreviewMode(state.previewMode),
+      }));
+    } catch (_e) {}
+  }
+}
+
+export function syncPreviewModeSelector(statusData = state.statusPayload) {
+  const sel = $("selPreviewMode");
+  if (!sel) return;
+  const proxyOk = isGo2rtcProxyAvailable(statusData);
+  const mseOpt = sel.querySelector('option[value="mse"]');
+  const rtcOpt = sel.querySelector('option[value="webrtc"]');
+  if (mseOpt) {
+    mseOpt.disabled = !proxyOk;
+    mseOpt.textContent = proxyOk ? "H.264 省流 (MSE)" : "H.264 省流 (MSE)（需开启推流）";
+  }
+  if (rtcOpt) {
+    rtcOpt.disabled = !proxyOk;
+    rtcOpt.textContent = proxyOk ? "H.264 低延迟 (WebRTC)" : "H.264 低延迟 (WebRTC)（需开启推流）";
+  }
+  if (isH264PreviewMode(state.previewMode) && statusData?.rtsp && !proxyOk) {
+    applyPreviewMode("mjpeg", { persist: false, silent: true });
+    toast("go2rtc 推流未运行，已回退到标准 MJPEG 预览", "warn");
+  } else {
+    sel.value = state.previewMode;
+  }
+}
+
+function showLiveVideoElement(vid) {
+  const canvas = $("liveCanvas");
+  if (canvas) canvas.hidden = true;
+  if (vid) vid.hidden = false;
+}
+
+function handleH264Failure(token, message) {
+  if (state.h264PreviewToken !== token) return;
+  toast(`${message}，已回退到 MJPEG 预览`, "warn");
+  applyPreviewMode("mjpeg", { persist: false, silent: true });
+}
+
+export async function startMsePreview() {
+  if (!state.selectedDevice || state.paused || state.activeTab !== "live") return;
+  stopLiveAudio();
+  stopH264Preview(false);
+  const vid = $("liveVideo");
+  if (!vid) return;
+  const token = state.h264PreviewToken;
+  showLiveVideoElement(vid);
+  sendWsPreviewOpts();
+  syncLiveVideoAudioBtn();
+
+  await ensureFreshMediaTicket();
+  if (state.h264PreviewToken !== token || state.paused || state.activeTab !== "live") return;
+
+  const src = mediaUrl(`/api/rtsp/mse?device=${encodeURIComponent(state.selectedDevice)}`);
+  vid.onloadedmetadata = () => {
+    if (state.h264PreviewToken !== token) return;
+    if (vid.videoWidth > 0 && vid.videoHeight > 0) {
+      state.actualFrameWidth = vid.videoWidth;
+      state.actualFrameHeight = vid.videoHeight;
+      syncOverlayCanvasSize();
+      updateQualityHudText();
+    }
+  };
+  vid.onplaying = () => {
+    if (state.h264PreviewToken !== token) return;
+    if (state.h264WatchdogTimer) {
+      clearTimeout(state.h264WatchdogTimer);
+      state.h264WatchdogTimer = null;
+    }
+  };
+  vid.onerror = () => {
+    handleH264Failure(token, "H.264 (MSE) 流播放失败");
+  };
+  state.h264WatchdogTimer = setTimeout(() => {
+    if (state.h264PreviewToken === token && vid.readyState < 2) {
+      handleH264Failure(token, "H.264 (MSE) 首帧超时");
+    }
+  }, 10000);
+  vid.src = src;
+  vid.play().catch((err) => {
+    if (err?.name === "AbortError" || err?.name === "NotAllowedError") return;
+    handleH264Failure(token, "H.264 (MSE) 启动失败");
+  });
+}
+
+export async function startWebrtcPreview() {
+  if (!state.selectedDevice || state.paused || state.activeTab !== "live") return;
+  if (!window.RTCPeerConnection) {
+    toast("当前浏览器不支持 WebRTC，已回退到 MJPEG 预览", "warn");
+    applyPreviewMode("mjpeg", { persist: false, silent: true });
+    return;
+  }
+  stopLiveAudio();
+  stopH264Preview(false);
+  const vid = $("liveVideo");
+  if (!vid) return;
+  const token = state.h264PreviewToken;
+  showLiveVideoElement(vid);
+  sendWsPreviewOpts();
+  syncLiveVideoAudioBtn();
+
+  let pc;
+  try {
+    pc = new RTCPeerConnection({ iceServers: [] });
+    state.webrtcPc = pc;
+    pc.addTransceiver("video", { direction: "recvonly" });
+    pc.addTransceiver("audio", { direction: "recvonly" });
+
+    pc.ontrack = (ev) => {
+      if (state.h264PreviewToken !== token) return;
+      if (ev.streams && ev.streams[0]) {
+        vid.srcObject = ev.streams[0];
+      } else {
+        const ms = vid.srcObject instanceof MediaStream ? vid.srcObject : new MediaStream();
+        ms.addTrack(ev.track);
+        vid.srcObject = ms;
+      }
+      vid.play().catch(() => {});
+    };
+    pc.onconnectionstatechange = () => {
+      if (state.h264PreviewToken !== token) return;
+      if (pc.connectionState === "failed") {
+        handleH264Failure(token, "WebRTC 连接失败");
+      }
+    };
+    vid.onloadedmetadata = () => {
+      if (state.h264PreviewToken !== token) return;
+      if (vid.videoWidth > 0 && vid.videoHeight > 0) {
+        state.actualFrameWidth = vid.videoWidth;
+        state.actualFrameHeight = vid.videoHeight;
+        syncOverlayCanvasSize();
+        updateQualityHudText();
+      }
+    };
+    vid.onplaying = () => {
+      if (state.h264PreviewToken !== token) return;
+      if (state.h264WatchdogTimer) {
+        clearTimeout(state.h264WatchdogTimer);
+        state.h264WatchdogTimer = null;
+      }
+    };
+
+    state.h264WatchdogTimer = setTimeout(() => {
+      if (state.h264PreviewToken === token && vid.readyState < 2) {
+        handleH264Failure(token, "WebRTC 首帧超时（外网未映射 8555 端口时可改用 MSE 或省流 MJPEG）");
+      }
+    }, 9000);
+
+    const offer = await pc.createOffer();
+    await pc.setLocalDescription(offer);
+    await new Promise((resolve) => {
+      if (pc.iceGatheringState === "complete") {
+        resolve();
+        return;
+      }
+      const timer = setTimeout(resolve, 1800);
+      pc.onicegatheringstatechange = () => {
+        if (pc.iceGatheringState === "complete") {
+          clearTimeout(timer);
+          resolve();
+        }
+      };
+    });
+    if (state.h264PreviewToken !== token || state.webrtcPc !== pc) return;
+
+    const sdpOffer = pc.localDescription?.sdp || offer.sdp || "";
+    const res = await apiJson(`/api/rtsp/webrtc?device=${encodeURIComponent(state.selectedDevice)}`, {
+      method: "POST",
+      body: JSON.stringify({ sdp: sdpOffer }),
+    });
+    if (state.h264PreviewToken !== token || state.webrtcPc !== pc) return;
+    if (!res?.sdp) throw new Error("未收到 WebRTC Answer SDP");
+    await pc.setRemoteDescription({ type: "answer", sdp: res.sdp });
+  } catch (err) {
+    handleH264Failure(token, `WebRTC 协商失败: ${err?.message || "连接异常"}`);
+  }
+}
+
+export function resumeH264PreviewIfNeeded() {
+  if (document.hidden || state.paused || state.activeTab !== "live" || !state.selectedDevice) return;
+  if (!isH264PreviewMode(state.previewMode)) return;
+  if (!isGo2rtcProxyAvailable(state.statusPayload)) return;
+  if (state.previewMode === "mse") startMsePreview();
+  else if (state.previewMode === "webrtc") startWebrtcPreview();
+}
+
+export function applyPreviewMode(mode, { persist = true, silent = false } = {}) {
+  const clean = ["mjpeg", "eco", "mse", "webrtc"].includes(mode) ? mode : "mjpeg";
+  if (isH264PreviewMode(clean) && !isGo2rtcProxyAvailable(state.statusPayload)) {
+    toast("请先在「系统设置 → RTSP 推流」安装并启动 go2rtc", "warn");
+    const sel = $("selPreviewMode");
+    if (sel) sel.value = state.previewMode;
+    return;
+  }
+  if (persist) safeSavePreviewMode(clean);
+  else state.previewMode = clean;
+
+  const sel = $("selPreviewMode");
+  if (sel) sel.value = clean;
+  updateQualityHudText();
+
+  if (clean === "mse") {
+    startMsePreview();
+    if (!silent) toast("已切换至 H.264 省流 (MSE) 预览");
+  } else if (clean === "webrtc") {
+    startWebrtcPreview();
+    if (!silent) toast("已切换至 H.264 低延迟 (WebRTC) 预览");
+  } else {
+    stopH264Preview(true);
+    syncOverlayCanvasSize();
+    sendWsPreviewOpts();
+    updateLiveDockFromSettings(state.statusPayload);
+    if (!silent) toast(clean === "eco" ? "已切换至省流 MJPEG 预览（不影响后台高清录像）" : "已切换至标准 MJPEG 预览");
+  }
+}
+
+export function toggleLiveAudio() {
+  if (isH264PreviewMode(state.previewMode)) {
+    const vid = $("liveVideo");
+    if (!vid) return;
+    vid.muted = !vid.muted;
+    if (!vid.muted) vid.play().catch(() => {});
+    syncLiveVideoAudioBtn();
+    return;
+  }
+  if (state.liveAudioOn) {
+    stopLiveAudio();
+    return;
+  }
+  startLiveAudio();
+}
+
 export function updateLiveDockFromSettings(statusData) {
   const st = statusData?.settings || {};
   const aiReady = Boolean(statusData?.ai?.ready);
@@ -89,6 +490,27 @@ export function updateLiveDockFromSettings(statusData) {
   btnAi.classList.toggle("active", aiOn);
   btnAi.title = aiReady ? "快速开关 AI 人形/宠物识别" : "需先在「系统设置 → AI 识别」一键安装引擎";
   if ($("btnFsAi")) $("btnFsAi").classList.toggle("active", aiOn);
+
+  const btnAudio = $("btnQuickAudio");
+  if (btnAudio) {
+    if (isH264PreviewMode(state.previewMode)) {
+      syncLiveVideoAudioBtn();
+      return;
+    }
+    const cap = getAudioCapability(statusData);
+    btnAudio.disabled = !cap.monitorAvailable;
+    if (!cap.monitorAvailable) {
+      btnAudio.title = cap.hasAny
+        ? "未检测到 USB 麦克风（若已接 3.5mm 麦，请在设置中手动指定板载模拟口）"
+        : "未检测到可用麦克风或音频采集设备";
+      if (state.liveAudioOn) stopLiveAudio();
+    } else if (!cap.hasUsb) {
+      btnAudio.title = state.liveAudioOn ? "关闭实时声音监听" : `开启实时声音监听（手动指定 ${cap.explicitDev}）`;
+    } else {
+      btnAudio.title = state.liveAudioOn ? "关闭实时声音监听" : "开启实时声音监听";
+    }
+    btnAudio.classList.toggle("active", Boolean(state.liveAudioOn && cap.monitorAvailable));
+  }
 }
 
 export async function scanCameras(force = false) {
@@ -109,6 +531,8 @@ export async function scanCameras(force = false) {
       if ($("hudDebugBar")) $("hudDebugBar").hidden = true;
       if ($("motionChartCard")) $("motionChartCard").hidden = true;
       syncPtzUiForCamera(null);
+      stopLiveAudio();
+      stopH264Preview(true);
       disconnectWs();
     } else {
       $("emptyState").hidden = true;
@@ -181,6 +605,7 @@ export function currentCameraObj() {
 
 export function selectCamera(device, autoConnect = true) {
   if (state.selectedDevice !== device) {
+    clearPendingImageControls();
     state.sessionState = null;
     state.lastSessionId = "";
     state.lastStateSeq = 0;
@@ -224,6 +649,204 @@ export function selectCamera(device, autoConnect = true) {
   syncPtzUiForCamera(cam);
   if (autoConnect && !state.paused && state.activeTab === "live") {
     connectWs();
+    if (isH264PreviewMode(state.previewMode) && isGo2rtcProxyAvailable(state.statusPayload)) {
+      resumeH264PreviewIfNeeded();
+    } else {
+      stopH264Preview(true);
+    }
+  }
+  const imgPanel = $("imageCtrlPanel");
+  if (imgPanel && !imgPanel.hidden) {
+    loadImageControls(device);
+  }
+}
+
+let _imgCtrlTimer = null;
+let _imgCtrlPending = { device: "", values: {} };
+let _imgCtrlReqSeq = 0;
+
+export function clearPendingImageControls() {
+  if (_imgCtrlTimer) {
+    clearTimeout(_imgCtrlTimer);
+    _imgCtrlTimer = null;
+  }
+  _imgCtrlPending = { device: "", values: {} };
+  _imgCtrlReqSeq += 1;
+}
+
+export function renderImageControlsPanel(data) {
+  const list = $("imgCtrlList");
+  if (!list) return;
+  const presets = data?.image_presets || {};
+  document.querySelectorAll("[data-img-preset]").forEach((btn) => {
+    const p = btn.dataset.imgPreset;
+    const saved = Boolean(presets[p] && Object.keys(presets[p]).length > 0);
+    btn.classList.toggle("has-preset", saved);
+    btn.title = saved ? `应用已保存的「${btn.textContent}」预设` : "尚未保存此预设";
+  });
+  const autoChk = $("chkImageAutoEnabled");
+  if (autoChk) autoChk.checked = Boolean(data?.image_auto_enabled);
+  if ($("wrapImageAutoTimes")) $("wrapImageAutoTimes").hidden = !Boolean(data?.image_auto_enabled);
+  if ($("inpImageDayStart") && data?.image_day_start) $("inpImageDayStart").value = data.image_day_start;
+  if ($("inpImageNightStart") && data?.image_night_start) $("inpImageNightStart").value = data.image_night_start;
+
+  list.innerHTML = "";
+  const controls = Array.isArray(data?.controls) ? data.controls : [];
+  if (controls.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "muted small";
+    empty.textContent = "当前摄像头未开放可调节的 UVC 成像控制项";
+    list.appendChild(empty);
+    return;
+  }
+
+  controls.forEach((ctrl) => {
+    const row = document.createElement("div");
+    row.className = "imgctrl-row";
+    const head = document.createElement("div");
+    head.className = "imgctrl-row-head";
+    const label = document.createElement("span");
+    label.textContent = ctrl.label || ctrl.key;
+    head.appendChild(label);
+
+    if (ctrl.kind === "bool") {
+      const chk = document.createElement("input");
+      chk.type = "checkbox";
+      chk.checked = Number(ctrl.value || 0) !== 0;
+      chk.dataset.ctrlKey = ctrl.key;
+      chk.addEventListener("change", () => {
+        queueImageControlChange(ctrl.key, chk.checked ? 1 : 0, true);
+      });
+      head.appendChild(chk);
+      row.appendChild(head);
+    } else if (ctrl.kind === "menu" && Array.isArray(ctrl.options) && ctrl.options.length > 0) {
+      const sel = document.createElement("select");
+      sel.className = "select-compact";
+      sel.dataset.ctrlKey = ctrl.key;
+      ctrl.options.forEach((opt) => {
+        const o = document.createElement("option");
+        o.value = String(opt.value);
+        o.textContent = opt.label;
+        sel.appendChild(o);
+      });
+      sel.value = String(ctrl.value ?? ctrl.default ?? ctrl.options[0].value);
+      sel.addEventListener("change", () => {
+        queueImageControlChange(ctrl.key, Number(sel.value), true);
+      });
+      head.appendChild(sel);
+      row.appendChild(head);
+    } else {
+      const valEl = document.createElement("strong");
+      valEl.textContent = ctrl.value === null || ctrl.value === undefined ? "-" : String(ctrl.value);
+      head.appendChild(valEl);
+      row.appendChild(head);
+      const rng = document.createElement("input");
+      rng.type = "range";
+      rng.min = String(ctrl.min);
+      rng.max = String(ctrl.max);
+      rng.step = String(ctrl.step || 1);
+      rng.value = String(ctrl.value ?? ctrl.default ?? ctrl.min);
+      rng.dataset.ctrlKey = ctrl.key;
+      rng.addEventListener("input", () => {
+        valEl.textContent = rng.value;
+        queueImageControlChange(ctrl.key, Number(rng.value), false);
+      });
+      row.appendChild(rng);
+    }
+    list.appendChild(row);
+  });
+}
+
+function queueImageControlChange(key, value, immediate = false) {
+  const targetDevice = state.selectedDevice;
+  if (!targetDevice) return;
+  if (_imgCtrlPending.device !== targetDevice) {
+    clearPendingImageControls();
+    _imgCtrlPending.device = targetDevice;
+  }
+  _imgCtrlPending.values[key] = value;
+  if (_imgCtrlTimer) clearTimeout(_imgCtrlTimer);
+  _imgCtrlTimer = setTimeout(async () => {
+    const reqDevice = _imgCtrlPending.device;
+    const batch = { ..._imgCtrlPending.values };
+    _imgCtrlPending = { device: "", values: {} };
+    _imgCtrlTimer = null;
+    if (!reqDevice || reqDevice !== state.selectedDevice || Object.keys(batch).length === 0) return;
+    const reqId = ++_imgCtrlReqSeq;
+    try {
+      const res = await apiJson("/api/camera/controls", {
+        method: "POST",
+        body: JSON.stringify({ device: reqDevice, action: "set", values: batch }),
+      });
+      if (reqId !== _imgCtrlReqSeq || reqDevice !== state.selectedDevice) return;
+      const errKeys = Object.keys(res.errors || {});
+      if (errKeys.length > 0) {
+        toast(`部分参数未生效（请先关闭对应自动模式）: ${errKeys.join(", ")}`, "warn");
+      }
+      if (immediate) renderImageControlsPanel(res);
+    } catch (err) {
+      if (reqId !== _imgCtrlReqSeq || reqDevice !== state.selectedDevice) return;
+      toast(`调校失败: ${err.message}`, "err");
+    }
+  }, immediate ? 20 : 120);
+}
+
+export async function loadImageControls(device = state.selectedDevice) {
+  if (!device) return;
+  const reqId = ++_imgCtrlReqSeq;
+  const list = $("imgCtrlList");
+  if (list && !list.children.length) {
+    list.textContent = "读取硬件参数中...";
+  }
+  try {
+    const data = await apiJson(`/api/camera/controls?device=${encodeURIComponent(device)}`);
+    if (reqId !== _imgCtrlReqSeq || device !== state.selectedDevice) return;
+    renderImageControlsPanel(data);
+  } catch (err) {
+    if (reqId !== _imgCtrlReqSeq || device !== state.selectedDevice) return;
+    if (list) list.textContent = `读取失败: ${err.message}`;
+  }
+}
+
+export async function runImageControlAction(action, extra = {}) {
+  const reqDevice = state.selectedDevice;
+  if (!reqDevice) return;
+  clearPendingImageControls();
+  const reqId = _imgCtrlReqSeq;
+  try {
+    const res = await apiJson("/api/camera/controls", {
+      method: "POST",
+      body: JSON.stringify({ device: reqDevice, action, ...extra }),
+    });
+    if (reqId !== _imgCtrlReqSeq || reqDevice !== state.selectedDevice) return null;
+    renderImageControlsPanel(res);
+    return res;
+  } catch (err) {
+    if (reqId !== _imgCtrlReqSeq || reqDevice !== state.selectedDevice) return null;
+    toast(`操作失败: ${err.message}`, "err");
+    return null;
+  }
+}
+
+export function collectImagePanelValues() {
+  const vals = {};
+  document.querySelectorAll("#imgCtrlList [data-ctrl-key]").forEach((el) => {
+    const k = el.dataset.ctrlKey;
+    if (!k) return;
+    if (el.type === "checkbox") vals[k] = el.checked ? 1 : 0;
+    else vals[k] = Number(el.value);
+  });
+  return vals;
+}
+
+export function toggleImageCtrlPanel() {
+  const panel = $("imageCtrlPanel");
+  if (!panel) return;
+  const willShow = panel.hidden;
+  panel.hidden = !willShow;
+  $("btnImageCtrlToggle")?.classList.toggle("active", willShow);
+  if (willShow) {
+    loadImageControls(state.selectedDevice);
   }
 }
 
@@ -329,9 +952,16 @@ export function populateFpsSelector(fmtObj, draft = null) {
 }
 
 export function updateQualityHudText() {
+  const modeSuffix = state.previewMode === "eco"
+    ? " · 省流"
+    : state.previewMode === "mse"
+      ? " · MSE"
+      : state.previewMode === "webrtc"
+        ? " · WebRTC"
+        : "";
   const text = window.innerWidth <= 768
-    ? `${state.selectedWidth}×${state.selectedHeight} · ${state.selectedFps}fps`
-    : `${(state.selectedFormat || "MJPG").toUpperCase()} · ${state.selectedWidth}×${state.selectedHeight} · ${state.selectedFps}fps`;
+    ? `${state.selectedWidth}×${state.selectedHeight} · ${state.selectedFps}fps${modeSuffix}`
+    : `${(state.selectedFormat || "MJPG").toUpperCase()} · ${state.selectedWidth}×${state.selectedHeight} · ${state.selectedFps}fps${modeSuffix}`;
   $("hudQualityText").textContent = text;
   const trig = $("btnQualityTrigger");
   if (trig) {
@@ -351,6 +981,8 @@ export function connectWs() {
     width: state.selectedWidth,
     height: state.selectedHeight,
     fps: state.selectedFps,
+    eco: state.previewMode === "eco" ? "1" : "0",
+    mute_frames: isH264PreviewMode(state.previewMode) ? "1" : "0",
     debug_motion: (state.showMotionDebug || state.showMotionChart) ? "1" : "0",
     debug_ai: state.showAiDebug ? "1" : "0",
   });
@@ -360,6 +992,7 @@ export function connectWs() {
 
   ws.onopen = () => {
     sendWsDebugOpts();
+    sendWsPreviewOpts();
     if (document.visibilityState === "hidden") {
       try {
         ws.send(JSON.stringify({ type: "visibility", hidden: true }));
@@ -485,8 +1118,14 @@ export async function renderNextFrame() {
 }
 
 export function syncOverlayCanvasSize() {
-  const live = $("liveCanvas");
   const ov = $("overlayCanvas");
+  if (isH264PreviewMode(state.previewMode)) {
+    const vid = $("liveVideo");
+    ov.width = vid?.videoWidth || state.actualFrameWidth || 1280;
+    ov.height = vid?.videoHeight || state.actualFrameHeight || 720;
+    return;
+  }
+  const live = $("liveCanvas");
   ov.width = live.width || 1280;
   ov.height = live.height || 720;
 }
@@ -787,8 +1426,36 @@ export function drawOverlayCanvas() {
     ctx.restore();
   }
 
-  // 3. AI detection bounding boxes
+  // 3. AI tripwire line & detection bounding boxes
   const showAi = state.showAiDebug || (settings.ai_enabled && settings.ai_overlay_enabled);
+  const twLine = settings.ai_tripwire_enabled && Array.isArray(settings.ai_tripwire_line) && settings.ai_tripwire_line.length === 2
+    ? settings.ai_tripwire_line
+    : (Array.isArray(state.lastAiMeta?.tripwire_line) && state.lastAiMeta.tripwire_line.length === 2 ? state.lastAiMeta.tripwire_line : null);
+  if (showAi && twLine) {
+    ctx.save();
+    ctx.strokeStyle = "#facc15";
+    ctx.lineWidth = 2.5;
+    ctx.setLineDash([8, 6]);
+    ctx.beginPath();
+    ctx.moveTo(twLine[0][0] * w, twLine[0][1] * h);
+    ctx.lineTo(twLine[1][0] * w, twLine[1][1] * h);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    twLine.forEach((pt) => {
+      ctx.beginPath();
+      ctx.arc(pt[0] * w, pt[1] * h, 4.5, 0, Math.PI * 2);
+      ctx.fillStyle = "#facc15";
+      ctx.fill();
+    });
+    const mx = ((twLine[0][0] + twLine[1][0]) / 2) * w;
+    const my = ((twLine[0][1] + twLine[1][1]) / 2) * h;
+    ctx.fillStyle = "#facc15";
+    ctx.fillRect(mx - 18, Math.max(2, my - 20), 36, 17);
+    ctx.fillStyle = "#04060a";
+    ctx.font = "600 11px -apple-system, BlinkMacSystemFont, sans-serif";
+    ctx.fillText("绊线", mx - 11, Math.max(14, my - 7));
+    ctx.restore();
+  }
   if (showAi && state.aiDetections.length > 0) {
     ctx.save();
     ctx.font = "600 13px -apple-system, BlinkMacSystemFont, sans-serif";
@@ -799,7 +1466,11 @@ export function drawOverlayCanvas() {
       const pw = Math.max(2, (x2 - x1) * w);
       const ph = Math.max(2, (y2 - y1) * h);
       const isOut = Boolean(det.outside_roi);
-      const color = isOut ? "#94a3b8" : (det.tag === "person" ? "#10b981" : "#f59e0b");
+      const color = isOut
+        ? "#94a3b8"
+        : (det.tag === "person"
+          ? "#10b981"
+          : (det.tag === "vehicle" ? "#38bdf8" : (det.tag === "package" ? "#fb923c" : "#f59e0b")));
 
       ctx.strokeStyle = color;
       ctx.lineWidth = isOut ? 1.8 : 2.5;
@@ -807,7 +1478,9 @@ export function drawOverlayCanvas() {
       ctx.strokeRect(px, py, pw, ph);
       ctx.setLineDash([]);
 
-      const text = `${det.label || det.tag} ${Math.round((det.score || 0) * 100)}%${isOut ? " (ROI外)" : ""}`;
+      const dwellTxt = Number(det.dwell_sec || 0) >= 1.0 ? ` · ${Number(det.dwell_sec).toFixed(1)}s` : "";
+      const crossTxt = det.crossed_line ? " · 越线" : "";
+      const text = `${det.label || det.tag} ${Math.round((det.score || 0) * 100)}%${dwellTxt}${crossTxt}${isOut ? " (ROI外)" : ""}`;
       const tw = ctx.measureText(text).width + 12;
       const ty = py > 24 ? py - 22 : py + 2;
       ctx.fillStyle = color;
@@ -997,8 +1670,10 @@ export function syncAlertBadge(motionData, aiData) {
   const fsBadge = $("fsAlertBadge");
   const aiTags = (aiData && !aiData.debug_only) ? (aiData.tags || []) : [];
   if (aiTags.length > 0) {
-    const names = aiTags.map((t) => (t === "person" ? "人形" : "宠物")).join(" / ");
-    const msg = `AI 识别: ${names}`;
+    const labelMap = { person: "人形", pet: "宠物", vehicle: "车辆", package: "包裹", custom: "自定义目标" };
+    const names = aiTags.map((t) => labelMap[t] || t).join(" / ");
+    const crossTxt = Number(aiData?.tripwire_hits || 0) > 0 ? "（越线）" : "";
+    const msg = `AI 识别: ${names}${crossTxt}`;
     badge.textContent = msg;
     badge.hidden = false;
     if (fsBadge) {
@@ -1084,6 +1759,9 @@ export async function applyProfileChange() {
     await saveSettingsPatch(settingsBody);
     if (!state.paused && (!state.ws || state.ws.readyState !== WebSocket.OPEN)) {
       connectWs();
+    }
+    if (!state.paused && isH264PreviewMode(state.previewMode) && isGo2rtcProxyAvailable(state.statusPayload)) {
+      resumeH264PreviewIfNeeded();
     }
     toast(`已切换规格: ${state.selectedWidth}×${state.selectedHeight} @ ${state.selectedFps}fps`);
   } catch (err) {
@@ -1227,10 +1905,13 @@ export function setPaused(paused) {
   setBtnLabel(toggleBtn, paused ? "恢复" : "待机");
   toggleBtn.classList.toggle("active", paused);
   if (paused) {
+    stopLiveAudio();
+    stopH264Preview(true);
     disconnectWs();
     setTimeout(() => loadStatus(false), 2800);
   } else {
     connectWs();
+    resumeH264PreviewIfNeeded();
   }
 }
 

@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import errno
 import ipaddress
 import json
+import math
 import os
 import re
 import shutil
@@ -17,14 +19,14 @@ from typing import Any
 
 SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 VIDEO_META_RE = re.compile(
-    r"^(REC|MD|AI|SCH)_(\d{8})_(\d{6})_([A-Za-z0-9_-]+)(?:_\d+)?\.mp4$"
+    r"^(REC|MD|AI|SCH)_(\d{8})_(\d{6})_([A-Za-z0-9_-]+?)(?:_(\d+))?\.mp4$"
 )
 VIDEO_THUMB_RE = re.compile(
-    r"^(REC|MD|AI|SCH)_(\d{8})_(\d{6})_([A-Za-z0-9_-]+)(?:_\d+)?\.(?:jpg|jpeg)$",
+    r"^(REC|MD|AI|SCH)_(\d{8})_(\d{6})_([A-Za-z0-9_-]+?)(?:_\d+)?\.(?:jpg|jpeg)$",
     re.IGNORECASE,
 )
 CAP_META_RE = re.compile(
-    r"^CAP_(\d{8})_(\d{6})_([A-Za-z0-9_-]+)(?:_\d+)?\.(?:jpg|jpeg|png)$",
+    r"^CAP_(\d{8})_(\d{6})_([A-Za-z0-9_-]+?)(?:_\d+)?\.(?:jpg|jpeg|png)$",
     re.IGNORECASE,
 )
 
@@ -148,6 +150,73 @@ def test_custom_path(path_str: str) -> dict[str, Any]:
         "writable": True,
         "free_gb": free_gb,
         "message": f"目录可正常读写（剩余可用 {free_gb} GB）",
+    }
+
+
+def _is_video_thumbnail_file(entry: Path, mp4_stems: set[str]) -> bool:
+    if entry.name.startswith("."):
+        return True
+    if VIDEO_THUMB_RE.match(entry.name):
+        return True
+    if entry.stem in mp4_stems:
+        return True
+    return False
+
+
+def inspect_storage_path(path_str: str) -> dict[str, Any]:
+    """Read-only summary of recordings and captures directly inside a custom storage path."""
+    ok, err, p = validate_custom_path(path_str)
+    if not ok or p is None:
+        return {"ok": False, "path": path_str, "exists": False, "video_count": 0, "capture_count": 0, "total_bytes": 0, "message": err}
+    if not p.exists():
+        return {"ok": True, "path": str(p), "exists": False, "video_count": 0, "capture_count": 0, "total_bytes": 0, "message": "目录不存在"}
+    if not p.is_dir():
+        return {"ok": False, "path": str(p), "exists": True, "video_count": 0, "capture_count": 0, "total_bytes": 0, "message": "目标路径不是目录"}
+    try:
+        entries = list(p.iterdir())
+    except OSError as exc:
+        return {
+            "ok": False,
+            "path": str(p),
+            "exists": True,
+            "video_count": 0,
+            "capture_count": 0,
+            "total_bytes": 0,
+            "message": f"无法读取目录: {exc.strerror or exc}",
+        }
+    mp4_stems: set[str] = set()
+    for e in entries:
+        try:
+            if e.is_file() and e.suffix.lower() == ".mp4":
+                mp4_stems.add(e.stem)
+        except OSError:
+            continue
+    video_count = 0
+    capture_count = 0
+    total_bytes = 0
+    for entry in entries:
+        try:
+            if not entry.is_file():
+                continue
+            suf = entry.suffix.lower()
+            if suf == ".mp4":
+                sz = entry.stat().st_size
+                if sz > 0:
+                    video_count += 1
+                    total_bytes += sz
+            elif suf in {".jpg", ".jpeg", ".png"} and not _is_video_thumbnail_file(entry, mp4_stems):
+                capture_count += 1
+                total_bytes += entry.stat().st_size
+        except OSError:
+            continue
+    return {
+        "ok": True,
+        "path": str(p),
+        "exists": True,
+        "video_count": video_count,
+        "capture_count": capture_count,
+        "total_bytes": total_bytes,
+        "message": "",
     }
 
 
@@ -328,7 +397,38 @@ PER_CAMERA_PROFILE_KEYS = {
     "preferred_width",
     "preferred_height",
     "preferred_fps",
+    "image_presets",
+    "image_auto_enabled",
+    "image_day_start",
+    "image_night_start",
 }
+VALID_IMAGE_PRESETS = ("day", "night", "backlight")
+
+
+def normalize_image_presets(raw: Any) -> dict[str, dict[str, int]]:
+    if not isinstance(raw, dict):
+        return {}
+    from v4l2_probe import IMAGE_CONTROL_KEYS
+
+    out: dict[str, dict[str, int]] = {}
+    for pname, pvals in raw.items():
+        if pname not in VALID_IMAGE_PRESETS or not isinstance(pvals, dict):
+            continue
+        cleaned: dict[str, int] = {}
+        for ck, cv in pvals.items():
+            if ck not in IMAGE_CONTROL_KEYS or cv is None:
+                continue
+            try:
+                cleaned[str(ck)] = int(round(float(cv)))
+            except (TypeError, ValueError):
+                continue
+        if cleaned:
+            out[str(pname)] = cleaned
+    return out
+
+
+def is_image_daytime(day_start: Any, night_start: Any, now_dt: datetime | None = None) -> bool:
+    return is_in_time_window(day_start or "07:00", night_start or "19:00", [0, 1, 2, 3, 4, 5, 6], now_dt=now_dt)
 
 
 def normalize_camera_profiles(raw: Any) -> dict[str, dict[str, Any]]:
@@ -348,7 +448,7 @@ def normalize_camera_profiles(raw: Any) -> dict[str, dict[str, Any]]:
         for pk, pv in prof.items():
             if pk not in PER_CAMERA_PROFILE_KEYS:
                 continue
-            if pk in ("motion_enabled", "motion_background_armed", "motion_light_suppression", "motion_roi_invert", "motion_schedule_enabled", "record_schedule_enabled", "record_audio_enabled"):
+            if pk in ("motion_enabled", "motion_background_armed", "motion_light_suppression", "motion_roi_invert", "motion_schedule_enabled", "record_schedule_enabled", "record_audio_enabled", "image_auto_enabled"):
                 cleaned[pk] = bool(pv)
             elif pk == "motion_sensitivity":
                 try:
@@ -391,6 +491,10 @@ def normalize_camera_profiles(raw: Any) -> dict[str, dict[str, Any]]:
                     cleaned[pk] = max(1, int(pv))
                 except (TypeError, ValueError):
                     pass
+            elif pk == "image_presets":
+                cleaned[pk] = normalize_image_presets(pv)
+            elif pk in ("image_day_start", "image_night_start"):
+                cleaned[pk] = normalize_hhmm(pv, "07:00" if pk == "image_day_start" else "19:00")
         if cleaned:
             out[key] = cleaned
     return out
@@ -497,9 +601,13 @@ class StorageManager:
             "auth_session_minutes": 0,
             "auth_session_hours": 0,
             "auth_version": 1,
-            # AI Person / Pet Detection V2
+            # AI Object Detection V2 / V6
             "ai_enabled": False,
             "ai_targets": ["person", "pet"],
+            "ai_custom_classes": "",
+            "ai_dwell_sec": 0,
+            "ai_tripwire_enabled": False,
+            "ai_tripwire_line": [],
             "ai_confidence": 0.45,
             "ai_filter_mode": "tag_only",  # tag_only | filter_record
             "ai_overlay_enabled": True,
@@ -534,6 +642,11 @@ class StorageManager:
             "preferred_width": 1280,
             "preferred_height": 720,
             "preferred_fps": 30,
+            # UVC Imaging Presets & Day/Night Auto-Switch
+            "image_presets": {},
+            "image_auto_enabled": False,
+            "image_day_start": "07:00",
+            "image_night_start": "19:00",
             # Active Alert Push V3
             "notify_enabled": False,
             "notify_events": ["ai_person", "ai_pet", "motion"],
@@ -553,6 +666,7 @@ class StorageManager:
             "notify_feishu_webhook": "",
             "notify_feishu_secret": "",
             "notify_history_retention_days": 7,
+            "ops_alert_min_free_gb": 5.0,
             # Feishu Open Platform Self-Built App & Long-Connection Bot (V4)
             "notify_feishu_app_enabled": False,
             "notify_feishu_app_id": "",
@@ -588,6 +702,11 @@ class StorageManager:
 
         defaults["notify_events"] = normalize_notify_events(defaults.get("notify_events"))
         defaults["notify_merge_window_sec"] = normalize_merge_window_sec(defaults.get("notify_merge_window_sec"))
+        try:
+            raw_min_free = float(defaults.get("ops_alert_min_free_gb", 5.0) or 0.0)
+            defaults["ops_alert_min_free_gb"] = max(0.0, min(10000.0, round(raw_min_free, 2))) if math.isfinite(raw_min_free) else 5.0
+        except (TypeError, ValueError):
+            defaults["ops_alert_min_free_gb"] = 5.0
         defaults["notify_quiet_start"] = normalize_hhmm(defaults.get("notify_quiet_start"), "23:00")
         defaults["notify_quiet_end"] = normalize_hhmm(defaults.get("notify_quiet_end"), "07:00")
         defaults["motion_schedule_enabled"] = bool(defaults.get("motion_schedule_enabled", False))
@@ -596,6 +715,10 @@ class StorageManager:
         defaults["motion_schedule_days"] = normalize_schedule_days(defaults.get("motion_schedule_days"))
         defaults["camera_aliases"] = normalize_camera_aliases(defaults.get("camera_aliases"))
         defaults["camera_profiles"] = normalize_camera_profiles(defaults.get("camera_profiles"))
+        defaults["image_presets"] = normalize_image_presets(defaults.get("image_presets"))
+        defaults["image_auto_enabled"] = bool(defaults.get("image_auto_enabled", False))
+        defaults["image_day_start"] = normalize_hhmm(defaults.get("image_day_start"), "07:00")
+        defaults["image_night_start"] = normalize_hhmm(defaults.get("image_night_start"), "19:00")
         defaults["rtsp_webrtc_port"] = max(1024, min(65535, int(defaults.get("rtsp_webrtc_port", 8555) or 8555)))
         defaults["rtsp_webrtc_candidates"] = str(defaults.get("rtsp_webrtc_candidates") or "").strip()[:400]
         from audio_manager import normalize_alsa_device_pref
@@ -665,8 +788,16 @@ class StorageManager:
                 self._settings["hw_accel_backend"] = "auto"
             if self._settings.get("ai_filter_mode") not in ("tag_only", "filter_record"):
                 self._settings["ai_filter_mode"] = "tag_only"
-            if not isinstance(self._settings.get("ai_targets"), list):
-                self._settings["ai_targets"] = ["person", "pet"]
+            from ai_detector import normalize_ai_targets, normalize_tripwire_line
+
+            self._settings["ai_targets"] = normalize_ai_targets(self._settings.get("ai_targets"))
+            self._settings["ai_custom_classes"] = str(self._settings.get("ai_custom_classes") or "").strip()[:1000]
+            try:
+                self._settings["ai_dwell_sec"] = max(0, min(300, int(float(self._settings.get("ai_dwell_sec", 0) or 0))))
+            except (TypeError, ValueError):
+                self._settings["ai_dwell_sec"] = 0
+            self._settings["ai_tripwire_enabled"] = bool(self._settings.get("ai_tripwire_enabled", False))
+            self._settings["ai_tripwire_line"] = normalize_tripwire_line(self._settings.get("ai_tripwire_line"))
 
             from notifier import normalize_hhmm, normalize_merge_window_sec, normalize_notify_events
 
@@ -677,6 +808,13 @@ class StorageManager:
             self._settings["notify_merge_window_sec"] = normalize_merge_window_sec(
                 self._settings.get("notify_merge_window_sec")
             )
+            try:
+                raw_min_free = float(self._settings.get("ops_alert_min_free_gb", 5.0) or 0.0)
+                self._settings["ops_alert_min_free_gb"] = (
+                    max(0.0, min(10000.0, round(raw_min_free, 2))) if math.isfinite(raw_min_free) else 5.0
+                )
+            except (TypeError, ValueError):
+                self._settings["ops_alert_min_free_gb"] = 5.0
             self._settings["notify_cooldown_sec"] = max(10, min(3600, int(self._settings.get("notify_cooldown_sec", 60))))
             self._settings["notify_attach_image"] = bool(self._settings.get("notify_attach_image", True))
             self._settings["notify_draw_boxes"] = bool(self._settings.get("notify_draw_boxes", True))
@@ -703,6 +841,10 @@ class StorageManager:
                         cur_profiles[cp_key] = merged_prof
                 self._settings["camera_profiles"] = cur_profiles
             self._settings["camera_profiles"] = normalize_camera_profiles(self._settings.get("camera_profiles"))
+            self._settings["image_presets"] = normalize_image_presets(self._settings.get("image_presets"))
+            self._settings["image_auto_enabled"] = bool(self._settings.get("image_auto_enabled", False))
+            self._settings["image_day_start"] = normalize_hhmm(self._settings.get("image_day_start"), "07:00")
+            self._settings["image_night_start"] = normalize_hhmm(self._settings.get("image_night_start"), "19:00")
             self._settings["rtsp_webrtc_port"] = max(1024, min(65535, int(self._settings.get("rtsp_webrtc_port", 8555) or 8555)))
             self._settings["rtsp_webrtc_candidates"] = str(self._settings.get("rtsp_webrtc_candidates") or "").strip()[:400]
             from audio_manager import normalize_alsa_device_pref
@@ -921,13 +1063,7 @@ class StorageManager:
     # ---- Captures Management (Same-Dir Safe) ----
 
     def _is_video_thumbnail(self, entry: Path, mp4_stems: set[str]) -> bool:
-        if entry.name.startswith("."):
-            return True
-        if VIDEO_THUMB_RE.match(entry.name):
-            return True
-        if entry.stem in mp4_stems:
-            return True
-        return False
+        return _is_video_thumbnail_file(entry, mp4_stems)
 
     def _all_capture_search_locs(self) -> list[StorageLocation]:
         all_locs = self.list_storage_locations()
@@ -1191,9 +1327,12 @@ class StorageManager:
         if not target:
             return False
         deleted = False
-        if target.exists() and target.is_file():
-            target.unlink()
-            deleted = True
+        try:
+            if target.is_file():
+                target.unlink()
+                deleted = True
+        except FileNotFoundError:
+            deleted = False
         hidden_thumb = Path(loc.path) / ".thumbs" / f"{target.stem}.jpg"
         hidden_thumb.unlink(missing_ok=True)
         target.with_suffix(".jpg").unlink(missing_ok=True)
@@ -1248,7 +1387,7 @@ class StorageManager:
         except OSError:
             pass
 
-    def _reconcile_videos_locked(self, force: bool = False) -> list[dict[str, Any]]:
+    def _reconcile_videos_locked(self, force: bool = False, prune_thumbs: bool = True) -> list[dict[str, Any]]:
         locs = self.list_storage_locations()["records"]
         dir_sig = tuple((loc.id, loc.path, _dir_mtime_ns(loc.path)) for loc in locs)
         now_mono = time.monotonic()
@@ -1326,7 +1465,8 @@ class StorageManager:
                 seen_real.add(real)
                 by_key[key] = self._infer_recording_meta(loc, entry, st)
                 changed = True
-            self._prune_orphan_thumbs_in_dir(d, valid_video_stems, valid_cap_stems, now_wall)
+            if prune_thumbs:
+                self._prune_orphan_thumbs_in_dir(d, valid_video_stems, valid_cap_stems, now_wall)
 
         all_items = list(by_key.values())
         all_items.sort(key=lambda x: float(x.get("start_ts", 0)), reverse=True)
@@ -1385,10 +1525,13 @@ class StorageManager:
             "schedule": 0,
             "ai_person": 0,
             "ai_pet": 0,
+            "ai_vehicle": 0,
+            "ai_package": 0,
+            "ai_custom": 0,
         }
         for it in scoped:
             item_tags = it.get("tags") or []
-            for key in ("snapshot", "manual", "motion", "schedule", "ai_person", "ai_pet"):
+            for key in ("snapshot", "manual", "motion", "schedule", "ai_person", "ai_pet", "ai_vehicle", "ai_package", "ai_custom"):
                 if key in item_tags:
                     counts[key] += 1
 
@@ -1434,42 +1577,173 @@ class StorageManager:
             "has_more": has_more,
         }
 
-    def get_quota_stats(self) -> dict[str, Any]:
+    def get_quota_stats(self, now: float | None = None) -> dict[str, Any]:
+        cur_ts = time.time() if now is None else float(now)
         with self._lock:
+            was_dirty = self._index_dirty
             videos = self._reconcile_videos_locked(force=False)
+            target_rec = self._get_configured_record_loc_locked()
+            target_path_str = str(target_rec.path)
             now_mono = time.monotonic()
-            if self._index_dirty or (now_mono - self._last_disk_free_ts) >= 30.0:
-                active_rec = self.get_active_record_dir()
+            if (
+                was_dirty
+                or target_path_str != getattr(self, "_cached_free_path", "")
+                or (now_mono - self._last_disk_free_ts) >= 30.0
+            ):
+                stat_target = Path(target_rec.path)
+                if not stat_target.exists():
+                    stat_target = stat_target.parent
                 try:
-                    usage = shutil.disk_usage(active_rec.path)
+                    usage = shutil.disk_usage(stat_target)
                     self._cached_free_gb = round(usage.free / (1024**3), 2)
                 except OSError:
-                    pass
+                    try:
+                        usage = shutil.disk_usage(self.get_active_record_dir().path)
+                        self._cached_free_gb = round(usage.free / (1024**3), 2)
+                    except OSError:
+                        pass
+                self._cached_free_path = target_path_str
                 self._last_disk_free_ts = now_mono
             free_gb = self._cached_free_gb
         total_bytes = sum(int(it.get("size_bytes", 0)) for it in videos)
+        cutoff_7d = cur_ts - 7 * 86400
+        recent = [it for it in videos if float(it.get("start_ts", 0)) >= cutoff_7d]
+        recent_7d_bytes = sum(int(it.get("size_bytes", 0)) for it in recent)
+        if recent:
+            oldest_recent = min(float(it.get("start_ts", cur_ts)) for it in recent)
+            span_days = max(1.0, min(7.0, (cur_ts - oldest_recent) / 86400.0))
+            avg_daily_gb = round((recent_7d_bytes / (1024**3)) / span_days, 3)
+        else:
+            avg_daily_gb = 0.0
+        est_days_left: float | None = None
+        if avg_daily_gb > 0 and free_gb >= 0:
+            est_days_left = round(min(3650.0, free_gb / avg_daily_gb), 1)
         return {
             "clip_count": len(videos),
             "total_bytes": total_bytes,
             "total_gb": round(total_bytes / (1024**3), 3),
             "free_gb": free_gb,
+            "recent_7d_gb": round(recent_7d_bytes / (1024**3), 3),
+            "avg_daily_gb": avg_daily_gb,
+            "estimated_days_left": est_days_left,
+            "record_writable": bool(target_rec.writable),
+            "record_path": str(target_rec.path),
         }
 
-    def enforce_quota(self, active_filenames: set[str] | None = None, force: bool = False) -> dict[str, Any]:
-        settings = self.get_settings()
-        if not force and not settings.get("quota_enabled", False):
-            return {"deleted_count": 0, "freed_bytes": 0}
+    def _get_configured_record_loc_locked(self) -> StorageLocation:
+        locs = self.list_storage_locations()["records"]
+        selected_id = str(self._settings.get("record_dir_id") or "")
+        if selected_id in ("custom", "custom:records"):
+            for loc in locs:
+                if loc.id == "custom:records":
+                    return loc
+        for loc in locs:
+            if loc.id == selected_id:
+                return loc
+        return locs[0]
 
-        max_days = int(settings.get("quota_max_days", 14))
-        max_bytes = int(float(settings.get("quota_max_gb", 10.0)) * (1024**3))
+    def check_storage_health(self, min_free_gb: float = 0.0, probe_write: bool = True) -> dict[str, Any]:
+        """Inspect configured record directory writability (ROFS/EACCES/ENOSPC) and free disk space."""
+        with self._lock:
+            target_loc = self._get_configured_record_loc_locked()
+        target_path = Path(target_loc.path)
+        writable = True
+        write_error = ""
+        free_gb: float | None = None
+        try:
+            if not target_path.exists():
+                target_path.mkdir(parents=True, exist_ok=True)
+            st_rdonly = getattr(os, "ST_RDONLY", 0)
+            if st_rdonly and hasattr(os, "statvfs"):
+                vfs = os.statvfs(target_path)
+                if getattr(vfs, "f_flag", 0) & st_rdonly:
+                    writable = False
+                    write_error = "文件系统已处于只读挂载状态 (ST_RDONLY)"
+            if writable and probe_write:
+                probe = target_path / f".ops_probe_{os.getpid()}"
+                try:
+                    with open(probe, "w", encoding="utf-8") as fh:
+                        fh.write("ok")
+                finally:
+                    probe.unlink(missing_ok=True)
+            elif writable and not os.access(target_path, os.W_OK | os.X_OK):
+                writable = False
+                write_error = "目录缺少读写权限"
+        except OSError as exc:
+            writable = False
+            if exc.errno == errno.EROFS:
+                write_error = "磁盘已变为只读文件系统 (EROFS)"
+            elif exc.errno == errno.ENOSPC:
+                write_error = "磁盘空间已满 (ENOSPC)"
+            elif exc.errno in (errno.EACCES, errno.EPERM):
+                write_error = "目录缺少写入权限 (EACCES)"
+            else:
+                write_error = f"写入探测失败: {exc.strerror or exc}"
+
+        stat_path = target_path if target_path.exists() else target_path.parent
+        try:
+            usage = shutil.disk_usage(stat_path)
+            free_gb = round(usage.free / (1024**3), 2)
+        except OSError:
+            free_gb = None
+
+        threshold = max(0.0, float(min_free_gb or 0.0))
+        low_space = bool(threshold > 0 and free_gb is not None and free_gb < threshold)
+        return {
+            "path": str(target_path),
+            "label": target_loc.label,
+            "writable": writable,
+            "write_error": write_error,
+            "free_gb": free_gb,
+            "min_free_gb": threshold,
+            "low_space": low_space,
+        }
+
+    def enforce_quota(
+        self,
+        active_filenames: set[str] | None = None,
+        force: bool = False,
+        override_max_days: int | None = None,
+        override_max_gb: float | None = None,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        settings = self.get_settings()
+        max_days_src = settings.get("quota_max_days", 14) if override_max_days is None else override_max_days
+        try:
+            if isinstance(max_days_src, bool):
+                raise ValueError("bool not allowed")
+            max_days = max(0, int(max_days_src))
+        except (TypeError, ValueError, OverflowError):
+            max_days = 0
+        raw_gb = settings.get("quota_max_gb", 10.0) if override_max_gb is None else override_max_gb
+        try:
+            if isinstance(raw_gb, bool):
+                raise ValueError("bool not allowed")
+            max_gb = float(raw_gb)
+            if not math.isfinite(max_gb) or max_gb < 0:
+                max_gb = 0.0
+        except (TypeError, ValueError, OverflowError):
+            max_gb = 0.0
+        if not force and not settings.get("quota_enabled", False):
+            return {
+                "deleted_count": 0,
+                "freed_bytes": 0,
+                "remaining_count": 0,
+                "remaining_bytes": 0,
+                "max_days": max_days,
+                "max_gb": max_gb,
+                "dry_run": bool(dry_run),
+            }
+
+        max_bytes = int(max_gb * (1024**3))
         protected = active_filenames or set()
         now = time.time()
 
         with self._lock:
-            videos = self._reconcile_videos_locked(force=True)
+            videos = self._reconcile_videos_locked(force=True, prune_thumbs=not dry_run)
 
-        # Process oldest first
-        oldest_first = sorted(videos, key=lambda x: float(x.get("start_ts", 0)))
+        # Process oldest first (tie-break by filename for same-session indexed segments)
+        oldest_first = sorted(videos, key=lambda x: (float(x.get("start_ts", 0)), str(x.get("filename") or "")))
         total_bytes = sum(int(it.get("size_bytes", 0)) for it in oldest_first)
         deleted_count = 0
         freed_bytes = 0
@@ -1483,20 +1757,40 @@ class StorageManager:
             if not (too_old or over_size):
                 continue
             sz = int(it.get("size_bytes", 0))
-            if self.delete_recording_entry(str(it.get("dir_id") or ""), fname):
+            if dry_run:
+                deleted_count += 1
+                freed_bytes += sz
+                total_bytes = max(0, total_bytes - sz)
+            elif self.delete_recording_entry(str(it.get("dir_id") or ""), fname):
                 deleted_count += 1
                 freed_bytes += sz
                 total_bytes = max(0, total_bytes - sz)
 
-        return {"deleted_count": deleted_count, "freed_bytes": freed_bytes}
+        return {
+            "deleted_count": deleted_count,
+            "freed_bytes": freed_bytes,
+            "remaining_count": max(0, len(oldest_first) - deleted_count),
+            "remaining_bytes": total_bytes,
+            "max_days": max_days,
+            "max_gb": max_gb,
+            "dry_run": bool(dry_run),
+        }
 
     def _infer_recording_meta(self, loc: StorageLocation, entry: Path, st: os.stat_result) -> dict[str, Any]:
         m = VIDEO_META_RE.match(entry.name)
         if m:
-            prefix, d_part, t_part, dev_tag = m.groups()
-            dt = datetime.strptime(f"{d_part}{t_part}", "%Y%m%d%H%M%S")
-            start_ts = dt.timestamp()
-            end_ts = max(start_ts + 1.0, float(st.st_mtime))
+            prefix, d_part, t_part, dev_tag, seq_str = m.groups()
+            base_dt = datetime.strptime(f"{d_part}{t_part}", "%Y%m%d%H%M%S")
+            base_ts = base_dt.timestamp()
+            end_ts = max(base_ts + 1.0, float(st.st_mtime))
+            if seq_str and len(seq_str) == 5 and int(seq_str) > 0:
+                # Indexed continuation segment: approximate start from mtime to avoid 24h inflated duration
+                seg_hint = max(60.0, float(self._settings.get("record_segment_sec", 300) or 300))
+                start_ts = max(base_ts, end_ts - seg_hint)
+                dt = datetime.fromtimestamp(start_ts)
+            else:
+                start_ts = base_ts
+                dt = base_dt
             if prefix == "MD":
                 trigger = "motion"
             elif prefix == "AI":

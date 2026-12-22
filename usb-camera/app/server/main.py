@@ -7,8 +7,10 @@ import argparse
 import base64
 import hashlib
 import hmac
+import http.client
 import http.cookies
 import json
+import math
 import mimetypes
 import os
 import queue
@@ -35,6 +37,8 @@ from diag_logger import build_diagnostic_report, clear_debug_logs, log_debug_eve
 from feishu_app import FeishuAppClient
 from storage import (
     StorageManager,
+    get_effective_camera_settings,
+    inspect_storage_path,
     is_in_motion_schedule,
     is_in_record_schedule,
     normalize_auth_session_minutes,
@@ -43,10 +47,10 @@ from storage import (
 )
 from stream_manager import StreamManager
 from update_checker import UpdateChecker
-from v4l2_probe import control_ptz, get_ptz_status
+from v4l2_probe import apply_image_controls, control_ptz, get_image_controls, get_ptz_status
 
 WS_MAGIC_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
-APP_VERSION = "2.5.1"
+APP_VERSION = "2.5.2"
 
 MIME_OVERRIDES = {
     ".html": "text/html; charset=utf-8",
@@ -196,6 +200,7 @@ class CameraHTTPHandler(BaseHTTPRequestHandler):
     MEDIA_TICKET_PATHS = {
         "/api/stream",
         "/api/audio/stream",
+        "/api/rtsp/mse",
         "/ws/stream",
         "/api/captures/file",
         "/api/records/stream",
@@ -295,10 +300,13 @@ class CameraHTTPHandler(BaseHTTPRequestHandler):
         self._send_json({"ok": False, "error": err or "未授权的 Agent Token"}, status=status, extra_headers=hdrs)
         return None
 
-    def _read_json_body(self) -> dict[str, Any] | None:
+    def _read_json_body(self, strict: bool = False) -> dict[str, Any] | None:
         try:
             length = int(self.headers.get("Content-Length", "0"))
         except ValueError:
+            if strict:
+                self._send_error_json(400, "无效的 Content-Length")
+                return None
             return {}
         if length <= 0:
             return {}
@@ -309,8 +317,16 @@ class CameraHTTPHandler(BaseHTTPRequestHandler):
         raw = self.rfile.read(length)
         try:
             obj = json.loads(raw.decode("utf-8"))
-            return obj if isinstance(obj, dict) else {}
+            if isinstance(obj, dict):
+                return obj
+            if strict:
+                self._send_error_json(400, "请求体必须为 JSON 对象")
+                return None
+            return {}
         except Exception:
+            if strict:
+                self._send_error_json(400, "无效的 JSON 请求体")
+                return None
             return {}
 
     def _serve_static(self, rel_path: str, head_only: bool = False) -> None:
@@ -678,6 +694,10 @@ class CameraHTTPHandler(BaseHTTPRequestHandler):
             self._send_json({"ok": True, **self.ctx.streams.rtsp_manager.get_status(settings, cams)})
             return
 
+        if path == "/api/rtsp/mse":
+            self._handle_rtsp_mse_proxy(qs)
+            return
+
         if path == "/api/settings":
             self._send_json({"ok": True, "settings": self.ctx.storage.get_public_settings()})
             return
@@ -689,6 +709,30 @@ class CameraHTTPHandler(BaseHTTPRequestHandler):
                 if not any(c["device"] == device for c in cams):
                     raise ValueError(f"未找到可用摄像头设备: {device}")
                 self._send_json({"ok": True, "device": device, "ptz": get_ptz_status(device)})
+            except Exception as exc:
+                self._send_error_json(400, str(exc))
+            return
+
+        if path == "/api/camera/controls":
+            device = qs.get("device", [""])[0]
+            try:
+                cams = self.ctx.streams.get_cameras(force=False).get("cameras", [])
+                cam = next((c for c in cams if c["device"] == device), None)
+                if not cam:
+                    raise ValueError(f"未找到可用摄像头设备: {device}")
+                ctrls = get_image_controls(device)
+                eff = get_effective_camera_settings(self.ctx.storage.get_settings(), str(cam.get("id") or ""), device)
+                self._send_json(
+                    {
+                        "ok": True,
+                        "device": device,
+                        **ctrls,
+                        "image_presets": eff.get("image_presets") or {},
+                        "image_auto_enabled": bool(eff.get("image_auto_enabled", False)),
+                        "image_day_start": eff.get("image_day_start") or "07:00",
+                        "image_night_start": eff.get("image_night_start") or "19:00",
+                    }
+                )
             except Exception as exc:
                 self._send_error_json(400, str(exc))
             return
@@ -877,7 +921,11 @@ class CameraHTTPHandler(BaseHTTPRequestHandler):
                 self._send_error_json(400, str(exc))
             return
 
-        body = self._read_json_body()
+        if path == "/api/rtsp/webrtc":
+            self._handle_rtsp_webrtc_proxy(qs)
+            return
+
+        body = self._read_json_body(strict=(path == "/api/storage/prune"))
         if body is None:
             return
 
@@ -976,13 +1024,58 @@ class CameraHTTPHandler(BaseHTTPRequestHandler):
             self._send_json(res, status=200 if res.get("ok") else 400)
             return
 
+        if path == "/api/storage/inspect-path":
+            res = inspect_storage_path(str(body.get("path") or ""))
+            self._send_json(res, status=200 if res.get("ok") else 400)
+            return
+
         if path == "/api/storage/prune":
+            dry_run = bool(body.get("dry_run", False))
+            ov_days: int | None = None
+            ov_gb: float | None = None
+            if body.get("max_days") is not None:
+                raw_days = body.get("max_days")
+                if isinstance(raw_days, bool) or (isinstance(raw_days, float) and (not math.isfinite(raw_days) or not raw_days.is_integer())):
+                    self._send_error_json(400, "保留天数必须为整数")
+                    return
+                try:
+                    ov_days = int(raw_days)
+                except (TypeError, ValueError, OverflowError):
+                    self._send_error_json(400, "保留天数必须为整数")
+                    return
+                if isinstance(raw_days, str) and raw_days.strip() != str(ov_days) and not raw_days.strip().isdigit():
+                    self._send_error_json(400, "保留天数必须为整数")
+                    return
+                if ov_days < 0 or ov_days > 3650:
+                    self._send_error_json(400, "保留天数需在 0–3650 之间")
+                    return
+            if body.get("max_gb") is not None:
+                raw_gb = body.get("max_gb")
+                if isinstance(raw_gb, bool):
+                    self._send_error_json(400, "容量上限必须为数字")
+                    return
+                try:
+                    ov_gb = float(raw_gb)
+                except (TypeError, ValueError, OverflowError):
+                    self._send_error_json(400, "容量上限必须为数字")
+                    return
+                if not math.isfinite(ov_gb) or ov_gb < 0 or ov_gb > 100000:
+                    self._send_error_json(400, "容量上限需在 0–100000 GB 之间")
+                    return
+            if ov_days is not None and ov_gb is None:
+                ov_gb = 0.0
             active: set[str] = set()
             with self.ctx.streams._lock:
                 sessions = list(self.ctx.streams._sessions.values())
             for s in sessions:
                 active.update(s.active_recording_filenames())
-            res = self.ctx.storage.enforce_quota(active_filenames=active, force=True)
+            res = self.ctx.storage.enforce_quota(
+                active_filenames=active,
+                force=True,
+                override_max_days=ov_days,
+                override_max_gb=ov_gb,
+                dry_run=dry_run,
+            )
             self._send_json({"ok": True, **res, "quota_stats": self.ctx.storage.get_quota_stats()})
             return
 
@@ -1130,6 +1223,68 @@ class CameraHTTPHandler(BaseHTTPRequestHandler):
                 self._send_json({"ok": True, "device": device, "ptz": ptz})
             except Exception as exc:
                 log_debug_event("ptz", f"web control dev={device} action={action} scale={step_scale} ok=False err={exc}")
+                self._send_error_json(400, str(exc))
+            return
+
+        if path == "/api/camera/controls":
+            device = str(body.get("device") or "")
+            action = str(body.get("action") or "set").strip().lower()
+            try:
+                cams = self.ctx.streams.get_cameras(force=False).get("cameras", [])
+                cam = next((c for c in cams if c["device"] == device), None)
+                if not cam:
+                    raise ValueError(f"未找到可用摄像头设备: {device}")
+                cam_key = str(cam.get("id") or device)
+                eff = get_effective_camera_settings(self.ctx.storage.get_settings(), cam_key, device)
+                presets = dict(eff.get("image_presets") or {})
+
+                if action == "reset":
+                    res = apply_image_controls(device, reset_defaults=True)
+                elif action == "apply_preset":
+                    pname = str(body.get("preset") or "").strip().lower()
+                    pvals = presets.get(pname)
+                    if not pvals:
+                        raise ValueError(f"尚未保存「{pname}」预设")
+                    res = apply_image_controls(device, pvals)
+                elif action == "save_preset":
+                    pname = str(body.get("preset") or "").strip().lower()
+                    if pname not in ("day", "night", "backlight"):
+                        raise ValueError(f"不支持的预设名称: {pname}")
+                    raw_vals = body.get("values")
+                    if not isinstance(raw_vals, dict) or not raw_vals:
+                        live = get_image_controls(device)
+                        raw_vals = {c["key"]: c["value"] for c in live["controls"] if c.get("value") is not None}
+                    presets[pname] = raw_vals
+                    self.ctx.streams.apply_settings({"camera_profile_patch": {"key": cam_key, "patch": {"image_presets": presets}}})
+                    res = apply_image_controls(device, raw_vals)
+                    eff = get_effective_camera_settings(self.ctx.storage.get_settings(), cam_key, device)
+                elif action == "schedule":
+                    patch: dict[str, Any] = {
+                        "image_auto_enabled": bool(body.get("image_auto_enabled", False)),
+                        "image_day_start": str(body.get("image_day_start") or "07:00"),
+                        "image_night_start": str(body.get("image_night_start") or "19:00"),
+                    }
+                    self.ctx.streams.apply_settings({"camera_profile_patch": {"key": cam_key, "patch": patch}})
+                    sess = self.ctx.streams.get_session(device)
+                    if sess and patch["image_auto_enabled"]:
+                        sess.sync_image_preset(force=True)
+                    res = get_image_controls(device)
+                    eff = get_effective_camera_settings(self.ctx.storage.get_settings(), cam_key, device)
+                else:
+                    res = apply_image_controls(device, body.get("values") if isinstance(body.get("values"), dict) else {})
+
+                self._send_json(
+                    {
+                        "ok": True,
+                        "device": device,
+                        **res,
+                        "image_presets": eff.get("image_presets") or {},
+                        "image_auto_enabled": bool(eff.get("image_auto_enabled", False)),
+                        "image_day_start": eff.get("image_day_start") or "07:00",
+                        "image_night_start": eff.get("image_night_start") or "19:00",
+                    }
+                )
+            except Exception as exc:
                 self._send_error_json(400, str(exc))
             return
 
@@ -1498,6 +1653,8 @@ class CameraHTTPHandler(BaseHTTPRequestHandler):
         fps = qs.get("fps", [None])[0]
         dbg_motion = qs.get("debug_motion", ["0"])[0] in ("1", "true", "yes")
         dbg_ai = qs.get("debug_ai", ["0"])[0] in ("1", "true", "yes")
+        eco_mode = qs.get("eco", ["0"])[0] in ("1", "true", "yes")
+        mute_frames = qs.get("mute_frames", ["0"])[0] in ("1", "true", "yes")
 
         accept_val = compute_ws_accept(ws_key)
         self.send_response(101, "Switching Protocols")
@@ -1540,6 +1697,8 @@ class CameraHTTPHandler(BaseHTTPRequestHandler):
             width=int(width) if width else None,
             height=int(height) if height else None,
             fps=int(fps) if fps else None,
+            eco=eco_mode,
+            mute_frames=mute_frames,
         )
         if dbg_motion or dbg_ai:
             sess.set_viewer_debug(viewer_id, dbg_motion, dbg_ai)
@@ -1569,7 +1728,15 @@ class CameraHTTPHandler(BaseHTTPRequestHandler):
                                         debug_ai=bool(msg.get("ai")),
                                     )
                                 elif msg.get("type") == "visibility":
-                                    ch.set_paused_bg(bool(msg.get("hidden")))
+                                    sess.set_viewer_visibility(viewer_id, bool(msg.get("hidden")))
+                                elif msg.get("type") == "preview_opts":
+                                    eco_opt = msg.get("eco")
+                                    mute_opt = msg.get("mute_frames")
+                                    sess.set_viewer_preview_opts(
+                                        viewer_id,
+                                        eco=bool(eco_opt) if eco_opt is not None else None,
+                                        mute_frames=bool(mute_opt) if mute_opt is not None else None,
+                                    )
                         except Exception:
                             pass
             except OSError:
@@ -1583,6 +1750,8 @@ class CameraHTTPHandler(BaseHTTPRequestHandler):
         try:
             last_keepalive = time.time()
             last_seq = 0
+            avg_send_sec = 0.0
+            next_frame_ts = 0.0
             while not ch.closed.is_set():
                 frame, events, last_seq = ch.wait_next(timeout=15.0, last_frame_seq=last_seq)
                 for ev in events:
@@ -1592,9 +1761,21 @@ class CameraHTTPHandler(BaseHTTPRequestHandler):
                 if ch.closed.is_set():
                     break
                 if frame is not None:
-                    if not ws_send(0x2, frame):
-                        break
-                    last_keepalive = time.time()
+                    now_m = time.monotonic()
+                    if now_m >= next_frame_ts:
+                        t0 = time.monotonic()
+                        if not ws_send(0x2, frame):
+                            break
+                        elapsed = time.monotonic() - t0
+                        avg_send_sec = elapsed if avg_send_sec == 0.0 else (avg_send_sec * 0.6 + elapsed * 0.4)
+                        # Throttle slow WAN viewers dynamically while keeping fast LAN links unthrottled
+                        if avg_send_sec > 0.08:
+                            next_frame_ts = now_m + min(1.0, avg_send_sec * 1.4)
+                        elif ch.eco:
+                            next_frame_ts = now_m + 0.125
+                        else:
+                            next_frame_ts = 0.0
+                        last_keepalive = time.time()
                 elif not events:
                     now = time.time()
                     if now - last_keepalive >= 15.0:
@@ -1604,6 +1785,128 @@ class CameraHTTPHandler(BaseHTTPRequestHandler):
         finally:
             ch.close()
             sess.remove_viewer(viewer_id)
+
+    def _resolve_go2rtc_proxy_target(self, device: str) -> tuple[int, str, dict[str, str]]:
+        settings = self.ctx.storage.get_settings()
+        rtsp_mgr = self.ctx.streams.rtsp_manager
+        enabled, api_port = rtsp_mgr.get_local_proxy_info(settings)
+        if not enabled:
+            raise RuntimeError("go2rtc 推流服务未运行或已关闭 API 端口")
+        cams = self.ctx.streams.get_cameras(force=False).get("cameras", [])
+        src_name = rtsp_mgr.resolve_stream_name(device, settings, cams)
+        if not src_name:
+            raise LookupError("未找到指定摄像头对应的 go2rtc 流")
+        return api_port, src_name, rtsp_mgr.build_local_api_auth_headers(settings)
+
+    def _handle_rtsp_mse_proxy(self, qs: dict[str, list[str]]) -> None:
+        device = qs.get("device", [""])[0]
+        try:
+            api_port, src_name, auth_hdrs = self._resolve_go2rtc_proxy_target(device)
+        except LookupError as exc:
+            self._send_error_json(404, str(exc))
+            return
+        except RuntimeError as exc:
+            self._send_error_json(503, str(exc))
+            return
+
+        conn = http.client.HTTPConnection("127.0.0.1", api_port, timeout=15)
+        try:
+            target = f"/api/stream.mp4?{urllib.parse.urlencode({'src': src_name})}"
+            conn.request("GET", target, headers=auth_hdrs)
+            resp = conn.getresponse()
+            if resp.status != 200:
+                err_txt = resp.read(512).decode("utf-8", errors="ignore").strip()
+                self._send_error_json(resp.status if 400 <= resp.status < 600 else 502, err_txt or f"go2rtc HTTP {resp.status}")
+                return
+            ctype = resp.getheader("Content-Type") or "video/mp4"
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.close_connection = True
+            while True:
+                chunk = resp.read(32768)
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+                self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, OSError, http.client.HTTPException) as exc:
+            if not getattr(self, "_headers_buffer", None) and not self.close_connection:
+                try:
+                    self._send_error_json(502, f"连接 go2rtc 失败: {exc}")
+                except OSError:
+                    pass
+            self.close_connection = True
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    def _handle_rtsp_webrtc_proxy(self, qs: dict[str, list[str]]) -> None:
+        if (self.headers.get("Transfer-Encoding") or "").strip():
+            self.close_connection = True
+            self._send_error_json(400, "不支持 chunked 请求体")
+            return
+        raw_len = (self.headers.get("Content-Length") or "0").strip()
+        try:
+            length = int(raw_len)
+        except ValueError:
+            self.close_connection = True
+            self._send_error_json(400, "无效的 Content-Length")
+            return
+        if length <= 0:
+            self._send_error_json(400, "缺少 WebRTC SDP Offer")
+            return
+        if length > 262144:
+            self.close_connection = True
+            self._send_error_json(413, "SDP 请求体过大")
+            return
+        raw_body = self.rfile.read(length)
+        ctype = (self.headers.get("Content-Type") or "").lower()
+        if "application/json" in ctype:
+            try:
+                payload = json.loads(raw_body.decode("utf-8"))
+                offer_sdp = str((payload or {}).get("sdp") or "")
+            except Exception:
+                self._send_error_json(400, "无效的 JSON 请求体")
+                return
+        else:
+            offer_sdp = raw_body.decode("utf-8", errors="ignore")
+        if not offer_sdp.strip():
+            self._send_error_json(400, "空的 WebRTC SDP Offer")
+            return
+
+        device = qs.get("device", [""])[0]
+        try:
+            api_port, src_name, auth_hdrs = self._resolve_go2rtc_proxy_target(device)
+        except LookupError as exc:
+            self._send_error_json(404, str(exc))
+            return
+        except RuntimeError as exc:
+            self._send_error_json(503, str(exc))
+            return
+
+        conn = http.client.HTTPConnection("127.0.0.1", api_port, timeout=10)
+        try:
+            target = f"/api/webrtc?{urllib.parse.urlencode({'src': src_name})}"
+            headers = {**auth_hdrs, "Content-Type": "application/sdp"}
+            conn.request("POST", target, body=offer_sdp.encode("utf-8"), headers=headers)
+            resp = conn.getresponse()
+            answer = resp.read(262144).decode("utf-8", errors="ignore")
+            if resp.status < 200 or resp.status >= 300:
+                self._send_error_json(resp.status if 400 <= resp.status < 600 else 502, answer.strip() or f"go2rtc HTTP {resp.status}")
+                return
+            self._send_json({"ok": True, "type": "answer", "sdp": answer})
+        except (OSError, http.client.HTTPException) as exc:
+            self._send_error_json(502, f"连接 go2rtc 失败: {exc}")
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
 
 
 class ThreadingHTTPServer(socketserver.ThreadingMixIn, HTTPServer):

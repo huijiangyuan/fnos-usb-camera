@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 from collections import deque
+import csv
 import os
 import queue
+import re
 import select
 import struct
 import subprocess
@@ -506,8 +508,130 @@ class MotionDetector:
         }
 
 
+_ANNEXB_START_RE = re.compile(rb"\x00\x00(?:\x00)?\x01")
+
+
+def _extract_h264_nals(buf: bytearray) -> list[tuple[int, bytes]]:
+    """Extract complete Annex-B NAL units (including start code) from ``buf`` and leave trailing tail."""
+    matches = [m.start() for m in _ANNEXB_START_RE.finditer(buf)]
+    if len(matches) < 2:
+        if len(buf) > 2 * 1024 * 1024:
+            buf.clear()
+        return []
+    nals: list[tuple[int, bytes]] = []
+    for idx in range(len(matches) - 1):
+        start = matches[idx]
+        end = matches[idx + 1]
+        if end <= start:
+            continue
+        nal_bytes = bytes(buf[start:end])
+        sc_len = 4 if nal_bytes.startswith(b"\x00\x00\x00\x01") else 3
+        if len(nal_bytes) <= sc_len:
+            continue
+        nal_type = nal_bytes[sc_len] & 0x1F
+        nals.append((nal_type, nal_bytes))
+    del buf[: matches[-1]]
+    return nals
+
+
+class H264Prebuffer:
+    """GOP-aligned Annex-B H.264 ring prebuffer that always starts on SPS/PPS/IDR."""
+
+    def __init__(self, max_bytes: int = 8 * 1024 * 1024, max_sec: float = 12.0) -> None:
+        self.max_bytes = max(256 * 1024, int(max_bytes))
+        self.max_sec = max(2.0, float(max_sec))
+        self._buf = bytearray()
+        self._sps = b""
+        self._pps = b""
+        self._gops: deque[list[tuple[float, bytes]]] = deque()
+        self._gop_bytes: deque[int] = deque()
+        self._total_bytes = 0
+        self._saw_sps_since_idr = False
+        self._saw_pps_since_idr = False
+
+    def clear(self) -> None:
+        self._buf.clear()
+        self._sps = b""
+        self._pps = b""
+        self._gops.clear()
+        self._gop_bytes.clear()
+        self._total_bytes = 0
+        self._saw_sps_since_idr = False
+        self._saw_pps_since_idr = False
+
+    def feed(self, chunk: bytes, ts_mono: float) -> list[tuple[float, bytes, bool]]:
+        """Ingest raw Annex-B bytes and return extracted ``(ts_mono, data, is_keyframe_start)`` items."""
+        if not chunk:
+            return []
+        self._buf.extend(chunk)
+        emitted: list[tuple[float, bytes, bool]] = []
+        for nal_type, nal_bytes in _extract_h264_nals(self._buf):
+            payload = nal_bytes
+            is_key_start = False
+            if nal_type == 7:  # SPS
+                self._sps = nal_bytes
+                self._saw_sps_since_idr = True
+                is_key_start = True
+            elif nal_type == 8:  # PPS
+                self._pps = nal_bytes
+                self._saw_pps_since_idr = True
+            elif nal_type == 5:  # IDR slice
+                if not (self._saw_sps_since_idr and self._saw_pps_since_idr) and self._sps and self._pps:
+                    payload = self._sps + self._pps + nal_bytes
+                    is_key_start = True
+                elif not self._saw_sps_since_idr and self._sps:
+                    payload = self._sps + nal_bytes
+                    is_key_start = True
+                self._saw_sps_since_idr = False
+                self._saw_pps_since_idr = False
+            emitted.append((ts_mono, payload, is_key_start))
+            self._append_nal(ts_mono, payload, is_key_start)
+        return emitted
+
+    def _append_nal(self, ts_mono: float, payload: bytes, is_key_start: bool) -> None:
+        if is_key_start:
+            self._gops.append([(ts_mono, payload)])
+            self._gop_bytes.append(len(payload))
+            self._total_bytes += len(payload)
+        elif self._gops:
+            self._gops[-1].append((ts_mono, payload))
+            self._gop_bytes[-1] += len(payload)
+            self._total_bytes += len(payload)
+        else:
+            return
+
+        while len(self._gops) > 1 and (
+            self._total_bytes > self.max_bytes
+            or (ts_mono - self._gops[0][0][0]) > self.max_sec
+        ):
+            self._gops.popleft()
+            self._total_bytes = max(0, self._total_bytes - self._gop_bytes.popleft())
+
+        # Cap single giant GOP to avoid unbounded memory growth
+        while self._gops and self._total_bytes > self.max_bytes * 2 and len(self._gops[0]) > 1:
+            _old_ts, old_b = self._gops[0].pop()
+            self._gop_bytes[0] = max(0, self._gop_bytes[0] - len(old_b))
+            self._total_bytes = max(0, self._total_bytes - len(old_b))
+
+    def has_keyframe(self) -> bool:
+        return bool(self._gops)
+
+    def snapshot(self) -> list[tuple[float, bytes]]:
+        out: list[tuple[float, bytes]] = []
+        for gop in self._gops:
+            out.extend(gop)
+        return out
+
+    def snapshot_with_tail(self) -> list[tuple[float, bytes]]:
+        """Snapshot GOP-aligned NALs plus any buffered incomplete trailing NAL bytes."""
+        out = self.snapshot()
+        if out and self._buf:
+            out.append((out[-1][0], bytes(self._buf)))
+        return out
+
+
 class Mp4Recorder:
-    """Writes timestamped JPEG frames (+ optional PCM audio) into a crash-safe fragmented MP4."""
+    """Writes JPEG frames or native H.264 stream (+ optional PCM audio) into crash-safe fragmented/segmented MP4."""
 
     def __init__(
         self,
@@ -524,6 +648,10 @@ class Mp4Recorder:
         width: int = 0,
         height: int = 0,
         fps: int = 15,
+        video_mode: str = "mjpeg_encode",
+        h264_prebuffer: list[tuple[float, bytes]] | None = None,
+        segment_sec: int = 0,
+        on_segment_saved: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         self.ffmpeg_bin = ffmpeg_bin
         self.device = device
@@ -534,10 +662,17 @@ class Mp4Recorder:
         self.width = int(width or 0)
         self.height = int(height or 0)
         self.fps = max(1, int(fps or 15))
+        self.video_mode = "h264_copy" if video_mode == "h264_copy" else "mjpeg_encode"
+        self.segment_sec = max(0, min(3600, int(segment_sec or 0)))
+        self.on_segment_saved = on_segment_saved
 
         cfg = encoder_cfg or {"encoder": "libx264", "device": ""}
-        self.encoder = str(cfg.get("encoder") or "libx264")
-        self._enc_dev = str(cfg.get("device") or "")
+        if self.video_mode == "h264_copy":
+            self.encoder = "h264_copy"
+            self._enc_dev = ""
+        else:
+            self.encoder = str(cfg.get("encoder") or "libx264")
+            self._enc_dev = str(cfg.get("device") or "")
         self._audio_channel = audio_channel
         self._audio_sub_id = ""
         self.has_audio = bool(audio_channel is not None or prebuffer_audio)
@@ -551,6 +686,12 @@ class Mp4Recorder:
             else ("MD" if trigger == "motion" else ("AI" if trigger == "ai" else "REC"))
         )
         dev_tag = Path(device).name or "cam"
+        self._file_prefix = prefix
+        self._dev_tag = dev_tag
+        self._seg_regex = re.compile(
+            rf"^{re.escape(prefix)}_(\d{{8}})_(\d{{6}})_{re.escape(dev_tag)}(?:_\d+)?\.mp4$"
+        )
+        self._deferred_segments: list[dict[str, Any]] = []
         self.filename = f"{prefix}_{dt.strftime('%Y%m%d_%H%M%S')}_{dev_tag}.mp4"
         out_dir = Path(loc.path)
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -564,15 +705,45 @@ class Mp4Recorder:
             self.filepath = out_dir / self.filename
             suffix_idx += 1
 
+        self._segment_pattern = ""
+        self._segment_stem = ""
+        self._segment_list_path: Path | None = None
+        self._reported_segments: set[str] = set()
+        self._preexisting_files: set[str] = set()
+        self._last_seg_poll_ts = 0.0
+        self._last_segment_end_ts = 0.0
+        self._seg_lock = threading.Lock()
+        self._current_segment_name = self.filename
+        if self.segment_sec > 0:
+            seg_ts = now_ts
+            seg_dt = dt
+            while any(out_dir.glob(f"{prefix}_{seg_dt.strftime('%Y%m%d_%H%M%S')}_{dev_tag}_*.mp4")):
+                seg_ts += 1.0
+                seg_dt = datetime.fromtimestamp(seg_ts)
+            self._segment_stem = f"{prefix}_{seg_dt.strftime('%Y%m%d_%H%M%S')}_{dev_tag}"
+            self.filename = f"{self._segment_stem}_00000.mp4"
+            self.filepath = out_dir / self.filename
+            self._current_segment_name = self.filename
+            self._segment_pattern = str(out_dir / f"{self._segment_stem}_%05d.mp4")
+            self._segment_list_path = self.thumbs_dir / f".seg_{os.getpid()}_{int(now_ts * 1000)}_{id(self)}.csv"
+            self._preexisting_files = {
+                p.name for p in out_dir.iterdir() if p.is_file() and self._seg_regex.match(p.name)
+            }
+
         self.thumb_path = self.thumbs_dir / f"{self.filepath.stem}.jpg"
         self.start_ts = now_ts
         self.date_str = dt.strftime("%Y-%m-%d")
         self._thumb_saved = False
-        self._queue: queue.Queue[tuple[int, float, bytes] | None] = queue.Queue(maxsize=240)
+        q_max = 512 if self.video_mode == "h264_copy" else 240
+        self._queue: queue.Queue[tuple[int, float, bytes] | None] = queue.Queue(maxsize=q_max)
+        self._audio_fd_queue: queue.Queue[bytes | None] = queue.Queue(maxsize=120)
         self._stop_event = threading.Event()
         self._proc_lock = threading.Lock()
         self._proc: subprocess.Popen[bytes] | None = None
         self._writer_thread: threading.Thread | None = None
+        self._audio_writer_thread: threading.Thread | None = None
+        self._h264_audio_w_fd: int | None = None
+        self._h264_started = False
         self._frames_written = 0
         self._audio_chunks_written = 0
         self._closed = False
@@ -582,44 +753,64 @@ class Mp4Recorder:
         self._ai_tags: set[str] = set()
         self._ai_confidence: float = 0.0
 
-        # Normalize prebuffer video frames (supports both [(ts_mono, jpeg), ...] and legacy [jpeg, ...])
-        pre_video: list[tuple[float, bytes]] = []
-        if prebuffer_frames:
-            n_pre = len(prebuffer_frames)
-            step = 1.0 / float(self.fps)
-            for idx, item in enumerate(prebuffer_frames):
-                if isinstance(item, tuple) and len(item) == 2:
-                    ts_val, frame_b = float(item[0]), item[1]
-                else:
-                    ts_val = trigger_mono - (n_pre - idx) * step
-                    frame_b = item
-                if frame_b:
-                    pre_video.append((ts_val, frame_b))
-
         self._initial_packets: list[tuple[float, int, bytes]] = []
+        self._initial_h264: list[tuple[float, bytes]] = []
         self._origin_mono: float | None = None
         self._prebuffer_span_sec: float = 0.0
 
-        if pre_video:
-            first_v_ts = pre_video[0][0]
-            self._origin_mono = first_v_ts
-            self._prebuffer_span_sec = min(15.0, max(0.0, trigger_mono - first_v_ts))
-            self._save_thumb_once(pre_video[0][1])
-            for ts_v, fb in pre_video:
-                self._initial_packets.append((ts_v, 1, fb))
+        if self.video_mode == "h264_copy":
+            if prebuffer_frames:
+                first_item = prebuffer_frames[0]
+                first_jpeg = first_item[1] if (isinstance(first_item, tuple) and len(first_item) == 2) else first_item
+                if first_jpeg:
+                    self._save_thumb_once(first_jpeg)
+            if h264_prebuffer:
+                self._initial_h264 = [(float(ts), bytes(b)) for ts, b in h264_prebuffer if b]
+                if self._initial_h264:
+                    self._prebuffer_span_sec = min(15.0, max(0.0, trigger_mono - self._initial_h264[0][0]))
             if prebuffer_audio:
-                min_a_ts = first_v_ts - 0.1
+                min_a_ts = (self._initial_h264[0][0] - 0.1) if self._initial_h264 else (trigger_mono - 2.0)
                 for ts_a, ab in prebuffer_audio:
                     if ab and ts_a >= min_a_ts:
-                        self._initial_packets.append((ts_a, 2, ab))
-                        if ts_a < self._origin_mono:
-                            self._origin_mono = ts_a
-        elif prebuffer_audio:
-            for ts_a, ab in prebuffer_audio:
-                if ab:
-                    self._initial_packets.append((ts_a, 2, ab))
+                        try:
+                            self._audio_fd_queue.put_nowait(ab)
+                        except queue.Full:
+                            break
+        else:
+            # Normalize prebuffer video frames (supports both [(ts_mono, jpeg), ...] and legacy [jpeg, ...])
+            pre_video: list[tuple[float, bytes]] = []
+            if prebuffer_frames:
+                n_pre = len(prebuffer_frames)
+                step = 1.0 / float(self.fps)
+                for idx, item in enumerate(prebuffer_frames):
+                    if isinstance(item, tuple) and len(item) == 2:
+                        ts_val, frame_b = float(item[0]), item[1]
+                    else:
+                        ts_val = trigger_mono - (n_pre - idx) * step
+                        frame_b = item
+                    if frame_b:
+                        pre_video.append((ts_val, frame_b))
 
-        self._initial_packets.sort(key=lambda item: (item[0], item[1]))
+            if pre_video:
+                first_v_ts = pre_video[0][0]
+                self._origin_mono = first_v_ts
+                self._prebuffer_span_sec = min(15.0, max(0.0, trigger_mono - first_v_ts))
+                self._save_thumb_once(pre_video[0][1])
+                for ts_v, fb in pre_video:
+                    self._initial_packets.append((ts_v, 1, fb))
+                if prebuffer_audio:
+                    min_a_ts = first_v_ts - 0.1
+                    for ts_a, ab in prebuffer_audio:
+                        if ab and ts_a >= min_a_ts:
+                            self._initial_packets.append((ts_a, 2, ab))
+                            if ts_a < self._origin_mono:
+                                self._origin_mono = ts_a
+            elif prebuffer_audio:
+                for ts_a, ab in prebuffer_audio:
+                    if ab:
+                        self._initial_packets.append((ts_a, 2, ab))
+
+            self._initial_packets.sort(key=lambda item: (item[0], item[1]))
 
         self._proc = self._spawn_ffmpeg(self.encoder, self._enc_dev)
         if self._audio_channel is not None:
@@ -630,24 +821,92 @@ class Mp4Recorder:
                 log_debug_event("record", f"audio subscribe failed {self.filename}: {exc}")
                 self._audio_sub_id = ""
 
-        self._writer_thread = threading.Thread(target=self._writer_loop, daemon=True)
-        self._writer_thread.start()
+        if self.video_mode == "h264_copy":
+            self._writer_thread = threading.Thread(target=self._h264_writer_loop, daemon=True)
+            self._writer_thread.start()
+            if self._h264_audio_w_fd is not None:
+                self._audio_writer_thread = threading.Thread(target=self._h264_audio_writer_loop, daemon=True)
+                self._audio_writer_thread.start()
+        else:
+            self._writer_thread = threading.Thread(target=self._writer_loop, daemon=True)
+            self._writer_thread.start()
+
+    @property
+    def is_segmented(self) -> bool:
+        return self.segment_sec > 0
 
     def _spawn_ffmpeg(self, encoder: str, enc_dev: str) -> subprocess.Popen[bytes]:
+        audio_r_fd: int | None = None
+        audio_w_fd: int | None = None
+        pass_fds: tuple[int, ...] = ()
+        if self.video_mode == "h264_copy" and self.has_audio:
+            audio_r_fd, audio_w_fd = os.pipe()
+            pass_fds = (audio_r_fd,)
         cmd, proc_env = self.build_command(
             self.ffmpeg_bin,
             encoder,
             enc_dev,
             self.filepath,
             has_audio=self.has_audio,
+            fps=self.fps,
+            video_mode=self.video_mode,
+            segment_sec=self.segment_sec,
+            segment_list_path=self._segment_list_path,
+            segment_pattern=self._segment_pattern,
+            audio_fd=audio_r_fd,
         )
-        return subprocess.Popen(
-            cmd,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-            env=proc_env,
-        )
+        try:
+            popen_kwargs: dict[str, Any] = {
+                "stdin": subprocess.PIPE,
+                "stdout": subprocess.DEVNULL,
+                "stderr": subprocess.PIPE,
+                "env": proc_env,
+            }
+            if pass_fds:
+                popen_kwargs["pass_fds"] = pass_fds
+                popen_kwargs["close_fds"] = True
+            proc = subprocess.Popen(cmd, **popen_kwargs)
+        except Exception:
+            if audio_r_fd is not None:
+                os.close(audio_r_fd)
+            if audio_w_fd is not None:
+                os.close(audio_w_fd)
+            raise
+        if audio_r_fd is not None:
+            os.close(audio_r_fd)
+        if audio_w_fd is not None:
+            self._h264_audio_w_fd = audio_w_fd
+        return proc
+
+    @staticmethod
+    def _build_mp4_output_args(
+        filepath: Path,
+        segment_sec: int = 0,
+        segment_list_path: Path | None = None,
+        segment_pattern: str = "",
+    ) -> list[str]:
+        seg_sec = max(0, min(3600, int(segment_sec or 0)))
+        if seg_sec > 0 and segment_list_path is not None and segment_pattern:
+            return [
+                "-f",
+                "segment",
+                "-segment_time",
+                str(seg_sec),
+                "-segment_format",
+                "mp4",
+                "-segment_format_options",
+                "movflags=+frag_keyframe+empty_moov+default_base_moof",
+                "-reset_timestamps",
+                "1",
+                "-segment_list",
+                str(segment_list_path),
+                "-segment_list_type",
+                "csv",
+                "-flush_packets",
+                "1",
+                segment_pattern,
+            ]
+        return ["-movflags", "+frag_keyframe+empty_moov+default_base_moof", "-flush_packets", "1", str(filepath)]
 
     @staticmethod
     def build_command(
@@ -656,9 +915,52 @@ class Mp4Recorder:
         enc_dev: str,
         filepath: Path,
         has_audio: bool = False,
+        fps: int = 15,
+        video_mode: str = "mjpeg_encode",
+        segment_sec: int = 0,
+        segment_list_path: Path | None = None,
+        segment_pattern: str = "",
+        audio_fd: int | None = None,
     ) -> tuple[list[str], dict[str, str] | None]:
+        target_fps = max(1, min(60, int(fps or 15)))
         cmd = [ffmpeg_bin, "-hide_banner", "-loglevel", "error", "-y"]
         proc_env: dict[str, str] | None = None
+
+        if video_mode == "h264_copy":
+            cmd.extend(["-fflags", "+genpts", "-f", "h264", "-framerate", str(target_fps), "-i", "pipe:0"])
+            if has_audio and audio_fd is not None:
+                cmd.extend(
+                    [
+                        "-f",
+                        "s16le",
+                        "-ar",
+                        str(AUDIO_SAMPLE_RATE),
+                        "-ac",
+                        str(AUDIO_CHANNELS),
+                        "-i",
+                        f"pipe:{audio_fd}",
+                        "-map",
+                        "0:v:0",
+                        "-map",
+                        "1:a:0",
+                        "-c:v",
+                        "copy",
+                        "-af",
+                        "aresample=async=1000:first_pts=0",
+                        "-c:a",
+                        "aac",
+                        "-b:a",
+                        "64k",
+                        "-ar",
+                        str(AUDIO_SAMPLE_RATE),
+                        "-ac",
+                        str(AUDIO_CHANNELS),
+                    ]
+                )
+            else:
+                cmd.extend(["-map", "0:v:0", "-c:v", "copy", "-an"])
+            cmd.extend(Mp4Recorder._build_mp4_output_args(filepath, segment_sec, segment_list_path, segment_pattern))
+            return cmd, proc_env
 
         if encoder == "h264_vaapi" and enc_dev:
             cmd.extend(["-vaapi_device", enc_dev])
@@ -686,15 +988,76 @@ class Mp4Recorder:
             cmd.extend(["-map", "0:a:0?"])
 
         if encoder == "h264_vaapi" and enc_dev:
-            cmd.extend(["-vf", "format=nv12,hwupload", "-c:v", "h264_vaapi", "-qp", "24", "-g", "60"])
+            cmd.extend(
+                [
+                    "-vf",
+                    "format=nv12,hwupload",
+                    "-c:v",
+                    "h264_vaapi",
+                    "-qp",
+                    "24",
+                    "-g",
+                    "60",
+                    "-bf",
+                    "0",
+                    "-level",
+                    "51",
+                ]
+            )
         elif encoder == "h264_qsv" and enc_dev:
-            cmd.extend(["-vf", "format=nv12,hwupload=extra_hw_frames=64", "-c:v", "h264_qsv", "-global_quality", "24", "-g", "60"])
+            cmd.extend(
+                [
+                    "-vf",
+                    "format=nv12,hwupload=extra_hw_frames=64",
+                    "-c:v",
+                    "h264_qsv",
+                    "-global_quality",
+                    "24",
+                    "-g",
+                    "60",
+                    "-bf",
+                    "0",
+                ]
+            )
         elif encoder == "h264_nvenc":
-            cmd.extend(["-c:v", "h264_nvenc", "-preset", "p4", "-cq", "24", "-g", "60", "-pix_fmt", "yuv420p"])
+            cmd.extend(
+                [
+                    "-c:v",
+                    "h264_nvenc",
+                    "-preset",
+                    "p4",
+                    "-cq",
+                    "24",
+                    "-g",
+                    "60",
+                    "-bf",
+                    "0",
+                    "-pix_fmt",
+                    "yuv420p",
+                ]
+            )
         else:
-            cmd.extend(["-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-g", "60", "-threads", "2", "-pix_fmt", "yuv420p"])
+            cmd.extend(
+                [
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "veryfast",
+                    "-crf",
+                    "23",
+                    "-g",
+                    "60",
+                    "-bf",
+                    "0",
+                    "-threads",
+                    "2",
+                    "-pix_fmt",
+                    "yuv420p",
+                ]
+            )
 
-        cmd.extend(["-vsync", "passthrough"])
+        # Force CFR output to avoid 2000fps / Level 6.2 and non-monotonic DTS from 1ms MKV jitter
+        cmd.extend(["-fps_mode", "cfr", "-r", str(target_fps)])
 
         if has_audio:
             cmd.extend(
@@ -712,7 +1075,7 @@ class Mp4Recorder:
                 ]
             )
 
-        cmd.extend(["-movflags", "+frag_keyframe+empty_moov+default_base_moof", "-flush_packets", "1", str(filepath)])
+        cmd.extend(Mp4Recorder._build_mp4_output_args(filepath, segment_sec, segment_list_path, segment_pattern))
         return cmd, proc_env
 
     def add_ai_detections(self, tags: list[str], detections: list[dict[str, Any]]) -> None:
@@ -754,13 +1117,272 @@ class Mp4Recorder:
         if self._closed or self._stop_event.is_set() or not jpeg_bytes:
             return
         self._save_thumb_once(jpeg_bytes)
+        if self.video_mode == "h264_copy":
+            return
         ts = time.monotonic() if ts_mono is None else float(ts_mono)
         self._enqueue_packet((1, ts, jpeg_bytes))
+
+    def push_h264(self, chunk: bytes, ts_mono: float | None = None) -> None:
+        if self.video_mode != "h264_copy" or self._closed or self._stop_event.is_set() or not chunk:
+            return
+        ts = time.monotonic() if ts_mono is None else float(ts_mono)
+        self._enqueue_packet((1, ts, chunk))
 
     def push_audio(self, ts_mono: float, pcm_bytes: bytes) -> None:
         if self._closed or self._stop_event.is_set() or not self.has_audio or not pcm_bytes:
             return
+        if self.video_mode == "h264_copy":
+            try:
+                self._audio_fd_queue.put_nowait(pcm_bytes)
+            except queue.Full:
+                try:
+                    self._audio_fd_queue.get_nowait()
+                    self._audio_fd_queue.put_nowait(pcm_bytes)
+                except (queue.Empty, queue.Full):
+                    pass
+            return
         self._enqueue_packet((2, float(ts_mono), pcm_bytes))
+
+    def _build_entry(
+        self,
+        filepath: Path,
+        start_ts: float,
+        end_ts: float,
+        duration: float,
+        thumb_path: Path | None = None,
+    ) -> dict[str, Any]:
+        with self._ai_lock:
+            ai_tags = sorted(self._ai_tags)
+            ai_conf = round(self._ai_confidence, 3)
+
+        tags = []
+        if self.trigger in ("manual", "motion", "schedule"):
+            tags.append(self.trigger)
+        elif self.trigger == "ai":
+            tags.append("motion")
+        for t in ai_tags:
+            tags.append(f"ai_{t}")
+
+        dt_seg = datetime.fromtimestamp(start_ts)
+        tp = thumb_path if thumb_path is not None else (self.thumbs_dir / f"{filepath.stem}.jpg")
+        return {
+            "id": f"{self.loc.id}:{filepath.name}",
+            "kind": "video",
+            "dir_id": self.loc.id,
+            "dir_label": self.loc.label,
+            "filename": filepath.name,
+            "device": self.device,
+            "camera_name": self.camera_name,
+            "trigger": self.trigger,
+            "ai_tags": ai_tags,
+            "ai_confidence": ai_conf,
+            "tags": tags,
+            "encoder": self.encoder,
+            "date": dt_seg.strftime("%Y-%m-%d"),
+            "start_ts": round(start_ts, 3),
+            "end_ts": round(end_ts, 3),
+            "duration": round(max(0.5, duration), 1),
+            "size_bytes": filepath.stat().st_size,
+            "has_thumb": tp.exists(),
+        }
+
+    def active_filenames(self) -> set[str]:
+        """Return all filenames currently owned/written by this recorder (including unindexed segments)."""
+        with self._seg_lock:
+            names = {self.filename, self._current_segment_name}
+            if self.is_segmented:
+                out_dir = Path(self.loc.path)
+                try:
+                    for cand in out_dir.iterdir():
+                        if (
+                            cand.is_file()
+                            and self._seg_regex.match(cand.name)
+                            and (not self._segment_stem or cand.name.startswith(self._segment_stem + "_"))
+                            and cand.name not in self._preexisting_files
+                            and cand.name not in self._reported_segments
+                        ):
+                            try:
+                                if cand.stat().st_mtime >= self.start_ts - 2.0:
+                                    names.add(cand.name)
+                            except OSError:
+                                pass
+                except OSError:
+                    pass
+            return names
+
+    def drain_deferred_segments(self) -> list[dict[str, Any]]:
+        with self._seg_lock:
+            items = list(self._deferred_segments)
+            self._deferred_segments.clear()
+            return items
+
+    def _poll_segments(self, include_all: bool = False, emit_callbacks: bool = True) -> list[dict[str, Any]]:
+        if not self.is_segmented or self._segment_list_path is None:
+            return []
+        now_m = time.monotonic()
+        if not include_all and (now_m - self._last_seg_poll_ts) < 2.0:
+            return []
+        self._last_seg_poll_ts = now_m
+        out_dir = Path(self.loc.path)
+        new_entries: list[dict[str, Any]] = []
+        with self._seg_lock:
+            if self._segment_list_path.exists():
+                try:
+                    raw_text = self._segment_list_path.read_text(encoding="utf-8", errors="ignore")
+                except OSError:
+                    raw_text = ""
+                for row in csv.reader(raw_text.splitlines()):
+                    if not row or not row[0].strip():
+                        continue
+                    fname = Path(row[0].strip()).name
+                    if fname in self._reported_segments:
+                        continue
+                    fpath = out_dir / fname
+                    if not fpath.exists() or fpath.stat().st_size == 0:
+                        continue
+                    try:
+                        rel_start = float(row[1]) if len(row) > 1 and row[1] else 0.0
+                        rel_end = float(row[2]) if len(row) > 2 and row[2] else rel_start
+                    except ValueError:
+                        rel_start, rel_end = 0.0, 0.0
+                    seg_start = self.start_ts + max(0.0, rel_start)
+                    seg_end = max(seg_start + 0.5, self.start_ts + max(rel_start, rel_end))
+                    dur = max(0.5, (rel_end - rel_start) if rel_end > rel_start else (seg_end - seg_start))
+                    entry = self._build_entry(fpath, seg_start, seg_end, dur)
+                    self._reported_segments.add(fname)
+                    self._current_segment_name = fname
+                    self._last_segment_end_ts = max(self._last_segment_end_ts, seg_end)
+                    self.storage.add_recording_entry(entry)
+                    new_entries.append(entry)
+            if include_all:
+                try:
+                    candidates = sorted(
+                        (p for p in out_dir.iterdir() if p.is_file() and self._seg_regex.match(p.name)),
+                        key=lambda p: p.name,
+                    )
+                except OSError:
+                    candidates = []
+                for cand in candidates:
+                    if cand.name in self._reported_segments or cand.name in self._preexisting_files:
+                        continue
+                    if self._segment_stem and not cand.name.startswith(self._segment_stem + "_"):
+                        continue
+                    m = self._seg_regex.match(cand.name)
+                    if not m:
+                        continue
+                    try:
+                        st = cand.stat()
+                    except OSError:
+                        continue
+                    if st.st_size == 0 or st.st_mtime < self.start_ts - 2.0:
+                        continue
+                    try:
+                        parsed_start = datetime.strptime(f"{m.group(1)}{m.group(2)}", "%Y%m%d%H%M%S").timestamp()
+                    except ValueError:
+                        parsed_start = self.start_ts
+                    if parsed_start < self.start_ts - 2.0:
+                        continue
+                    end_ts = max(self.start_ts + 0.5, st.st_mtime)
+                    base_seg_start = max(parsed_start, self._last_segment_end_ts) if self._last_segment_end_ts > 0 else parsed_start
+                    seg_start = max(self.start_ts - 2.0, min(base_seg_start, max(self.start_ts - 2.0, end_ts - 0.5)))
+                    dur = max(0.5, end_ts - seg_start)
+                    entry = self._build_entry(cand, seg_start, end_ts, dur)
+                    self._reported_segments.add(cand.name)
+                    self._current_segment_name = cand.name
+                    self._last_segment_end_ts = max(self._last_segment_end_ts, end_ts)
+                    self.storage.add_recording_entry(entry)
+                    new_entries.append(entry)
+        if not include_all and new_entries:
+            if emit_callbacks and not self._stop_event.is_set() and self.on_segment_saved is not None:
+                for entry in new_entries:
+                    try:
+                        self.on_segment_saved(entry)
+                    except Exception as exc:
+                        log_debug_event("record", f"on_segment_saved failed {entry.get('filename')}: {exc}")
+            elif not emit_callbacks or self._stop_event.is_set():
+                with self._seg_lock:
+                    self._deferred_segments.extend(new_entries)
+        return new_entries
+
+    def _h264_writer_loop(self) -> None:
+        with self._proc_lock:
+            proc = self._proc
+        if not proc or not proc.stdin:
+            return
+        gate = H264Prebuffer(max_bytes=2 * 1024 * 1024, max_sec=4.0)
+        try:
+            if self._initial_h264:
+                for _ts, payload in self._initial_h264:
+                    proc.stdin.write(payload)
+                    self._frames_written += 1
+                self._initial_h264.clear()
+                self._h264_started = True
+                proc.stdin.flush()
+
+            while True:
+                item = self._queue.get()
+                if item is None:
+                    break
+                _trk, ts_mono, chunk = item
+                if not self._h264_started:
+                    emitted = gate.feed(chunk, ts_mono)
+                    started_idx = next((i for i, it in enumerate(emitted) if it[2]), -1)
+                    if started_idx >= 0:
+                        for _e_ts, e_data, _e_key in emitted[started_idx:]:
+                            proc.stdin.write(e_data)
+                            self._frames_written += 1
+                        if gate._buf:
+                            proc.stdin.write(bytes(gate._buf))
+                        proc.stdin.flush()
+                        self._h264_started = True
+                        gate.clear()
+                    continue
+                proc.stdin.write(chunk)
+                self._frames_written += 1
+                if self.is_segmented:
+                    self._poll_segments(include_all=False)
+        except (BrokenPipeError, OSError):
+            pass
+        finally:
+            try:
+                proc.stdin.flush()
+            except OSError:
+                pass
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+
+    def _h264_audio_writer_loop(self) -> None:
+        fd = self._h264_audio_w_fd
+        if fd is None:
+            return
+        try:
+            # Wait briefly for first H.264 keyframe so audio does not start seconds ahead of video
+            wait_deadline = time.monotonic() + 3.0
+            while not self._h264_started and not self._stop_event.is_set() and time.monotonic() < wait_deadline:
+                time.sleep(0.05)
+            # Seed 100ms silence so ffmpeg initializes AAC mux immediately even if mic lags
+            if self._stop_event.is_set():
+                return
+            os.write(fd, AUDIO_SILENCE_100MS)
+            while not self._stop_event.is_set():
+                try:
+                    pcm = self._audio_fd_queue.get(timeout=0.3)
+                except queue.Empty:
+                    continue
+                if pcm is None:
+                    break
+                os.write(fd, pcm)
+                self._audio_chunks_written += 1
+        except (BrokenPipeError, OSError):
+            pass
+        finally:
+            self._h264_audio_w_fd = None
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
     def _read_proc_stderr(self, proc: subprocess.Popen[bytes] | None) -> str:
         if not proc or not proc.stderr:
@@ -979,6 +1601,8 @@ class Mp4Recorder:
                 trk, ts_mono, payload = item
                 if not write_packet(trk, ts_mono, payload):
                     break
+                if trk == 1 and self.is_segmented:
+                    self._poll_segments(include_all=False)
         except (BrokenPipeError, OSError):
             pass
         finally:
@@ -994,7 +1618,7 @@ class Mp4Recorder:
                 except OSError:
                     pass
 
-    def stop(self) -> dict[str, Any] | None:
+    def stop(self, emit_callbacks: bool = True) -> dict[str, Any] | None:
         if self._closed:
             return None
         self._closed = True
@@ -1015,9 +1639,20 @@ class Mp4Recorder:
                     self._queue.put_nowait(None)
                 except (queue.Empty, queue.Full):
                     pass
+            if self._audio_writer_thread is not None:
+                try:
+                    self._audio_fd_queue.put_nowait(None)
+                except queue.Full:
+                    try:
+                        self._audio_fd_queue.get_nowait()
+                        self._audio_fd_queue.put_nowait(None)
+                    except (queue.Empty, queue.Full):
+                        pass
 
             if self._writer_thread and self._writer_thread.is_alive():
                 self._writer_thread.join(timeout=4)
+            if self._audio_writer_thread and self._audio_writer_thread.is_alive():
+                self._audio_writer_thread.join(timeout=2)
 
             with self._proc_lock:
                 proc = self._proc
@@ -1058,44 +1693,37 @@ class Mp4Recorder:
                 self._audio_sub_id = ""
 
         end_ts = time.time()
+        if self.is_segmented:
+            final_entries = self._poll_segments(include_all=True, emit_callbacks=False)
+            if self._segment_list_path is not None:
+                self._segment_list_path.unlink(missing_ok=True)
+            if not final_entries:
+                return None
+            # Emit earlier finalized segments via callback unless caller defers callbacks outside locks
+            if emit_callbacks and self.on_segment_saved is not None:
+                pending = self.drain_deferred_segments() + final_entries[:-1]
+                for entry in pending:
+                    try:
+                        self.on_segment_saved(entry)
+                    except Exception as exc:
+                        log_debug_event("record", f"on_segment_saved failed {entry.get('filename')}: {exc}")
+            elif not emit_callbacks and final_entries[:-1]:
+                with self._seg_lock:
+                    self._deferred_segments.extend(final_entries[:-1])
+            return final_entries[-1]
+
         if not self.filepath.exists() or self.filepath.stat().st_size == 0:
             self.filepath.unlink(missing_ok=True)
             self.thumb_path.unlink(missing_ok=True)
             return None
 
-        with self._ai_lock:
-            ai_tags = sorted(self._ai_tags)
-            ai_conf = round(self._ai_confidence, 3)
-
-        size_bytes = self.filepath.stat().st_size
-        tags = []
-        if self.trigger in ("manual", "motion", "schedule"):
-            tags.append(self.trigger)
-        elif self.trigger == "ai":
-            tags.append("motion")
-        for t in ai_tags:
-            tags.append(f"ai_{t}")
-
-        entry = {
-            "id": f"{self.loc.id}:{self.filename}",
-            "kind": "video",
-            "dir_id": self.loc.id,
-            "dir_label": self.loc.label,
-            "filename": self.filename,
-            "device": self.device,
-            "camera_name": self.camera_name,
-            "trigger": self.trigger,
-            "ai_tags": ai_tags,
-            "ai_confidence": ai_conf,
-            "tags": tags,
-            "encoder": self.encoder,
-            "date": self.date_str,
-            "start_ts": round(self.start_ts, 3),
-            "end_ts": round(end_ts, 3),
-            "duration": round(max(1.0, (end_ts - self.start_ts) + self._prebuffer_span_sec), 1),
-            "size_bytes": size_bytes,
-            "has_thumb": self.thumb_path.exists(),
-        }
+        entry = self._build_entry(
+            self.filepath,
+            self.start_ts,
+            end_ts,
+            max(1.0, (end_ts - self.start_ts) + self._prebuffer_span_sec),
+            thumb_path=self.thumb_path,
+        )
         self.storage.add_recording_entry(entry)
         return entry
 
@@ -1106,9 +1734,11 @@ class Mp4Recorder:
             "active": not self._closed,
             "trigger": self.trigger,
             "encoder": self.encoder,
+            "video_mode": self.video_mode,
+            "segmented": self.is_segmented,
             "has_audio": self.has_audio,
             "ai_tags": ai_tags,
-            "filename": self.filename,
+            "filename": self._current_segment_name if self.is_segmented else self.filename,
             "dir_id": self.loc.id,
             "start_ts": round(self.start_ts, 3),
             "elapsed_sec": round(max(0.0, time.time() - self.start_ts), 1),
@@ -1272,6 +1902,205 @@ class MotionSampler:
                 self._queue.get_nowait()
                 self._queue.put_nowait(None)
             except queue.Empty:
+                pass
+        proc = self._proc
+        self._proc = None
+        if proc:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    try:
+                        proc.wait(timeout=1)
+                    except subprocess.TimeoutExpired:
+                        pass
+        if self._writer_thread and self._writer_thread.is_alive():
+            self._writer_thread.join(timeout=1.5)
+        if self._reader_thread and self._reader_thread.is_alive():
+            self._reader_thread.join(timeout=1.5)
+
+
+class EcoFrameScaler:
+    """On-demand low-bandwidth MJPEG scaler (<=640px wide, q=10, ~8fps) shared by eco preview viewers."""
+
+    SOI = b"\xff\xd8"
+    EOI = b"\xff\xd9"
+
+    def __init__(
+        self,
+        ffmpeg_bin: str,
+        on_eco_frame: Callable[[bytes], None],
+        max_width: int = 640,
+        quality: int = 10,
+        sample_interval: float = 0.125,
+    ) -> None:
+        self.ffmpeg_bin = ffmpeg_bin
+        self.on_eco_frame = on_eco_frame
+        self.max_width = max(160, min(1280, int(max_width)))
+        self.quality = max(4, min(31, int(quality)))
+        self.sample_interval = max(0.05, float(sample_interval))
+
+        self._last_submit_ts = 0.0
+        self._queue: queue.Queue[bytes | None] = queue.Queue(maxsize=2)
+        self._stop_event = threading.Event()
+        self._proc: subprocess.Popen[bytes] | None = None
+        self._writer_thread: threading.Thread | None = None
+        self._reader_thread: threading.Thread | None = None
+        self.started_at = 0.0
+        self.frames_out = 0
+        self._dead = False
+
+    @property
+    def is_alive(self) -> bool:
+        proc = self._proc
+        return bool(not self._dead and not self._stop_event.is_set() and proc is not None and proc.poll() is None)
+
+    def build_command(self) -> list[str]:
+        return [
+            self.ffmpeg_bin,
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-probesize",
+            "32",
+            "-analyzeduration",
+            "0",
+            "-fflags",
+            "nobuffer",
+            "-threads",
+            "1",
+            "-f",
+            "image2pipe",
+            "-vcodec",
+            "mjpeg",
+            "-i",
+            "pipe:0",
+            "-vf",
+            f"scale='min({self.max_width},iw)':-2",
+            "-f",
+            "image2pipe",
+            "-vcodec",
+            "mjpeg",
+            "-q:v",
+            str(self.quality),
+            "-flush_packets",
+            "1",
+            "pipe:1",
+        ]
+
+    def start(self) -> None:
+        if self._proc is not None:
+            return
+        self._stop_event.clear()
+        self._dead = False
+        self.started_at = time.monotonic()
+        self.frames_out = 0
+        self._proc = subprocess.Popen(
+            self.build_command(),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        )
+        self._writer_thread = threading.Thread(target=self._writer_loop, daemon=True)
+        self._reader_thread = threading.Thread(target=self._reader_loop, daemon=True)
+        self._writer_thread.start()
+        self._reader_thread.start()
+
+    def submit_frame(self, jpeg_bytes: bytes, now: float | None = None) -> bool:
+        if self._stop_event.is_set() or not jpeg_bytes:
+            return False
+        ts = now if now is not None else time.monotonic()
+        if (ts - self._last_submit_ts) < self.sample_interval:
+            return False
+        self._last_submit_ts = ts
+        try:
+            self._queue.put_nowait(jpeg_bytes)
+        except queue.Full:
+            try:
+                self._queue.get_nowait()
+            except queue.Empty:
+                pass
+            try:
+                self._queue.put_nowait(jpeg_bytes)
+            except queue.Full:
+                return False
+        return True
+
+    def _writer_loop(self) -> None:
+        proc = self._proc
+        if not proc or not proc.stdin:
+            return
+        try:
+            while not self._stop_event.is_set():
+                try:
+                    item = self._queue.get(timeout=0.5)
+                except queue.Empty:
+                    continue
+                if item is None:
+                    break
+                proc.stdin.write(item)
+                proc.stdin.flush()
+        except (BrokenPipeError, OSError):
+            pass
+        finally:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+
+    def _reader_loop(self) -> None:
+        proc = self._proc
+        if not proc or not proc.stdout:
+            return
+        buf = bytearray()
+        eoi_pos = 2
+        stdout = proc.stdout
+        try:
+            while not self._stop_event.is_set():
+                chunk = stdout.read1(32768) if hasattr(stdout, "read1") else stdout.read(32768)
+                if not chunk:
+                    break
+                buf.extend(chunk)
+                while True:
+                    start = buf.find(self.SOI)
+                    if start == -1:
+                        if len(buf) > 4:
+                            del buf[:-2]
+                        eoi_pos = 2
+                        break
+                    if start > 0:
+                        del buf[:start]
+                        eoi_pos = 2
+                    end = buf.find(self.EOI, eoi_pos)
+                    if end == -1:
+                        if len(buf) > 4 * 1024 * 1024:
+                            buf.clear()
+                            eoi_pos = 2
+                        else:
+                            eoi_pos = max(2, len(buf) - 1)
+                        break
+                    frame = bytes(buf[: end + 2])
+                    del buf[: end + 2]
+                    eoi_pos = 2
+                    if not self._stop_event.is_set():
+                        self.frames_out += 1
+                        self.on_eco_frame(frame)
+        except OSError:
+            pass
+        finally:
+            self._dead = True
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        try:
+            self._queue.put_nowait(None)
+        except queue.Full:
+            try:
+                self._queue.get_nowait()
+                self._queue.put_nowait(None)
+            except (queue.Empty, queue.Full):
                 pass
         proc = self._proc
         self._proc = None

@@ -3,6 +3,7 @@ import {
   apiJson,
   apiUrl,
   askConfirm,
+  askConfirmAsync,
   copyTextWithFeedback,
   formatBytes,
   state,
@@ -16,31 +17,45 @@ import { populateAgentBindSelect, refreshAgentSnippets, renderAgentStatus } from
 import {
   clearAllSettingsDirty,
   clearSectionDirty,
+  findDroppedCustomPaths,
+  formatQuotaRuleSummary,
   markSectionDirty,
   renderAiStatus,
   renderAllSettings,
   renderGpuSection,
   renderMotionScopedFields,
+  renderQuotaStats,
   renderRecordingScopedFields,
   renderRtspStatus,
   saveSettingsPatch,
   updateMotionScheduleHint,
+  updateQuotaActionLabels,
+  updateStorageSwitchHint,
 } from "./settings.js";
 
 export function bindSettingsEvents() {
   // Settings Section 1: Storage & Quota
   $("chkSameStorageDir").addEventListener("change", (e) => {
     $("grpCaptureDir").hidden = e.target.checked;
+    updateStorageSwitchHint();
   });
-  $("chkQuotaEnabled")?.addEventListener("change", (e) => {
-    if ($("wrapQuotaFields")) $("wrapQuotaFields").hidden = !e.target.checked;
+  $("chkQuotaEnabled")?.addEventListener("change", () => {
+    updateQuotaActionLabels();
   });
+  $("numQuotaDays")?.addEventListener("input", updateQuotaActionLabels);
+  $("numQuotaDays")?.addEventListener("change", updateQuotaActionLabels);
+  $("numQuotaGb")?.addEventListener("input", updateQuotaActionLabels);
+  $("numQuotaGb")?.addEventListener("change", updateQuotaActionLabels);
   $("selRecordDir").addEventListener("change", (e) => {
     $("boxCustomRecord").hidden = e.target.value !== "custom";
+    updateStorageSwitchHint();
   });
   $("selCaptureDir").addEventListener("change", (e) => {
     $("boxCustomCapture").hidden = e.target.value !== "custom";
+    updateStorageSwitchHint();
   });
+  $("inpCustomRecordPath")?.addEventListener("input", updateStorageSwitchHint);
+  $("inpCustomCapturePath")?.addEventListener("input", updateStorageSwitchHint);
   $("btnTestRecordPath").addEventListener("click", async () => {
     const el = $("msgTestRecordPath");
     try {
@@ -69,18 +84,86 @@ export function bindSettingsEvents() {
       el.className = "probe-msg err";
     }
   });
-  $("btnPruneNow").addEventListener("click", async () => {
-    try {
-      await saveSettingsPatch({
-        quota_enabled: $("chkQuotaEnabled").checked,
-        quota_max_days: Number($("numQuotaDays").value || 0),
-        quota_max_gb: Number($("numQuotaGb").value || 0),
-      });
-      const res = await apiJson("/api/storage/prune", { method: "POST", body: "{}" });
-      toast(`清理完成: 删除 ${res.deleted_count} 个片段，释放 ${formatBytes(res.freed_bytes)}`);
+  let pruneBusy = false;
+  const setPruneBusy = (busy) => {
+    pruneBusy = Boolean(busy);
+    if ($("btnPrune7d")) $("btnPrune7d").disabled = pruneBusy;
+    if ($("btnPrune14d")) $("btnPrune14d").disabled = pruneBusy;
+    if ($("btnPruneNow")) {
+      if (pruneBusy) $("btnPruneNow").disabled = true;
+      else updateQuotaActionLabels();
+    }
+  };
+  const refreshAfterPrune = async (quotaStats) => {
+    if (quotaStats) renderQuotaStats(quotaStats);
+    if (state.settingsDirtySections.size === 0) {
       await loadStatus(true);
+    }
+  };
+  const runPruneByDays = async (days) => {
+    if (pruneBusy || state.settingsSaving) return;
+    setPruneBusy(true);
+    try {
+      const preview = await apiJson("/api/storage/prune", {
+        method: "POST",
+        body: JSON.stringify({ max_days: days, max_gb: 0, dry_run: true }),
+      });
+      if (!preview.deleted_count) {
+        toast(`没有超过 ${days} 天的旧录像（当前共 ${preview.remaining_count} 段，${formatBytes(preview.remaining_bytes)}）`);
+        return;
+      }
+      const msg = [
+        `将永久删除所有已注册录像目录中超过 ${days} 天的 ${preview.deleted_count} 个录像（约 ${formatBytes(preview.freed_bytes)}）。`,
+        "不会删除抓拍图片，也不会影响正在录制的片段；此操作不可恢复。",
+      ].join("\n");
+      const ok = await askConfirmAsync(`确认清理 ${days} 天前录像？`, msg, {
+        confirmText: "确认删除",
+        cancelText: "取消",
+        danger: true,
+        multiline: true,
+      });
+      if (!ok) return;
+      const res = await apiJson("/api/storage/prune", {
+        method: "POST",
+        body: JSON.stringify({ max_days: days, max_gb: 0, dry_run: false }),
+      });
+      toast(`已清理 ${res.deleted_count} 个 ${days} 天前录像，释放 ${formatBytes(res.freed_bytes)}`);
+      await refreshAfterPrune(res.quota_stats);
     } catch (err) {
       toast(`清理失败: ${err.message}`, "err");
+    } finally {
+      setPruneBusy(false);
+    }
+  };
+  $("btnPrune7d")?.addEventListener("click", () => runPruneByDays(7));
+  $("btnPrune14d")?.addEventListener("click", () => runPruneByDays(14));
+  $("btnPruneNow").addEventListener("click", async () => {
+    if (pruneBusy || state.settingsSaving) return;
+    setPruneBusy(true);
+    try {
+      const days = Math.max(0, Math.floor(Number($("numQuotaDays").value || 0)));
+      const gb = Math.max(0, Number($("numQuotaGb").value || 0));
+      const ruleText = formatQuotaRuleSummary(days, gb);
+      if (!ruleText) {
+        toast("保留天数和容量上限均为 0，无需清理", "warn");
+        return;
+      }
+      await saveSettingsPatch({
+        quota_enabled: $("chkQuotaEnabled").checked,
+        quota_max_days: days,
+        quota_max_gb: gb,
+      });
+      const res = await apiJson("/api/storage/prune", { method: "POST", body: "{}" });
+      if (res.deleted_count > 0) {
+        toast(`已按规则（${ruleText}）删除 ${res.deleted_count} 个录像，释放 ${formatBytes(res.freed_bytes)}`);
+      } else {
+        toast(`无需清理：当前 ${res.remaining_count} 段共 ${formatBytes(res.remaining_bytes)}，均未满足（${ruleText}）`);
+      }
+      await refreshAfterPrune(res.quota_stats);
+    } catch (err) {
+      toast(`清理失败: ${err.message}`, "err");
+    } finally {
+      setPruneBusy(false);
     }
   });
   // Settings Section 2: GPU
@@ -414,6 +497,26 @@ export function bindSettingsEvents() {
   $("chkNotifyAttachVideo")?.addEventListener("change", (e) => {
     if ($("wrapNotifyVideoSec")) $("wrapNotifyVideoSec").hidden = !e.target.checked;
   });
+  $("chkAiTripwireEnabled")?.addEventListener("change", (e) => {
+    if ($("wrapAiTripwire")) $("wrapAiTripwire").hidden = !e.target.checked;
+  });
+  $("btnTripwireHoriz")?.addEventListener("click", () => {
+    if ($("numTripwireX1")) $("numTripwireX1").value = 10;
+    if ($("numTripwireY1")) $("numTripwireY1").value = 50;
+    if ($("numTripwireX2")) $("numTripwireX2").value = 90;
+    if ($("numTripwireY2")) $("numTripwireY2").value = 50;
+    markSectionDirty("ai");
+  });
+  $("btnTripwireVert")?.addEventListener("click", () => {
+    if ($("numTripwireX1")) $("numTripwireX1").value = 50;
+    if ($("numTripwireY1")) $("numTripwireY1").value = 10;
+    if ($("numTripwireX2")) $("numTripwireX2").value = 50;
+    if ($("numTripwireY2")) $("numTripwireY2").value = 90;
+    markSectionDirty("ai");
+  });
+  $("chkNotifyOpsStorageLow")?.addEventListener("change", (e) => {
+    if ($("wrapOpsMinFreeGb")) $("wrapOpsMinFreeGb").hidden = !e.target.checked;
+  });
   $("chkNotifyQuietEnabled").addEventListener("change", (e) => {
     $("wrapQuietHours").hidden = !e.target.checked;
   });
@@ -446,10 +549,22 @@ export function bindSettingsEvents() {
     const events = [];
     if ($("chkNotifyPerson").checked) events.push("ai_person");
     if ($("chkNotifyPet").checked) events.push("ai_pet");
+    if ($("chkNotifyVehicle")?.checked) events.push("ai_vehicle");
+    if ($("chkNotifyPackage")?.checked) events.push("ai_package");
+    if ($("chkNotifyCustom")?.checked) events.push("ai_custom");
     if ($("chkNotifyMotion").checked) events.push("motion");
+    if ($("chkNotifyOpsOffline")?.checked) events.push("ops_camera_offline");
+    if ($("chkNotifyOpsStorageLow")?.checked) events.push("ops_storage_low");
+    if ($("chkNotifyOpsReadonly")?.checked) events.push("ops_storage_readonly");
     return {
       notify_enabled: $("chkNotifyEnabled").checked,
       notify_events: events,
+      ops_alert_min_free_gb: (() => {
+        const raw = $("numOpsMinFreeGb")?.value?.trim() ?? "";
+        if (raw === "") return 5;
+        const n = Number(raw);
+        return Number.isFinite(n) && n >= 0 ? n : 5;
+      })(),
       notify_channel_mode: $("selNotifyChannelMode")?.value === "first_success" ? "first_success" : "all",
       notify_merge_window_sec: Number($("selNotifyMergeWindow")?.value ?? 5),
       notify_cooldown_sec: Number($("numNotifyCooldown").value || 60),
@@ -480,12 +595,61 @@ export function bindSettingsEvents() {
     if (sec === "storage") {
       const recSel = $("selRecordDir").value;
       const capSel = $("selCaptureDir").value;
+      const newRecCustom = $("inpCustomRecordPath").value.trim();
+      const newCapCustom = $("inpCustomCapturePath").value.trim();
+      const prevSt = state.statusPayload?.settings || {};
+      const droppedEntries = findDroppedCustomPaths(prevSt, newRecCustom, newCapCustom);
+      if (droppedEntries.length > 0) {
+        const lines = [];
+        const flaggedPaths = [];
+        for (const entry of droppedEntries) {
+          const oldPath = entry.path;
+          try {
+            const info = await apiJson("/api/storage/inspect-path", {
+              method: "POST",
+              body: JSON.stringify({ path: oldPath }),
+            });
+            const vCnt = entry.losesVideos ? Number(info.video_count || 0) : 0;
+            const cCnt = entry.losesCaptures ? Number(info.capture_count || 0) : 0;
+            if (info.ok && (vCnt > 0 || cCnt > 0)) {
+              flaggedPaths.push(oldPath);
+              const detailParts = [];
+              if (vCnt > 0) detailParts.push(`${vCnt} 个录像`);
+              if (cCnt > 0) detailParts.push(`${cCnt} 张抓拍`);
+              lines.push(
+                `• ${oldPath}\n  含 ${detailParts.join("、")}（目录总计 ${formatBytes(info.total_bytes)}）`,
+              );
+            }
+          } catch (err) {
+            flaggedPaths.push(oldPath);
+            lines.push(`• ${oldPath}\n  暂无法统计文件数（${err.message || "读取失败"}）`);
+          }
+        }
+        if (lines.length > 0) {
+          const msg = [
+            "以下原自定义路径将被覆盖或清空，其中文件不会自动搬迁或删除；保存后对应录像/抓拍将从时间轴隐藏且不再参与配额清理：",
+            "",
+            ...lines,
+            "",
+            "如需迁移或清理，请先复制原路径并在文件管理器处理，或取消保存。",
+          ].join("\n");
+          const proceed = await askConfirmAsync("确认更换自定义路径？", msg, {
+            confirmText: "仅切换路径",
+            cancelText: "取消",
+            danger: false,
+            multiline: true,
+            extraLabel: "复制原路径",
+            onExtra: () => copyTextWithFeedback(flaggedPaths.join("\n"), "原存储路径"),
+          });
+          if (!proceed) return false;
+        }
+      }
       await saveSettingsPatch({
         same_storage_dir: $("chkSameStorageDir").checked,
         record_dir_id: recSel === "custom" ? "custom:records" : recSel,
         capture_dir_id: capSel === "custom" ? "custom:captures" : capSel,
-        custom_record_path: $("inpCustomRecordPath").value.trim(),
-        custom_capture_path: $("inpCustomCapturePath").value.trim(),
+        custom_record_path: newRecCustom,
+        custom_capture_path: newCapCustom,
         quota_enabled: $("chkQuotaEnabled").checked,
         quota_max_days: Number($("numQuotaDays").value || 0),
         quota_max_gb: Number($("numQuotaGb").value || 0),
@@ -567,12 +731,33 @@ export function bindSettingsEvents() {
       const targets = [];
       if ($("chkAiTargetPerson").checked) targets.push("person");
       if ($("chkAiTargetPet").checked) targets.push("pet");
+      if ($("chkAiTargetVehicle")?.checked) targets.push("vehicle");
+      if ($("chkAiTargetPackage")?.checked) targets.push("package");
+      if ($("chkAiTargetCustom")?.checked) targets.push("custom");
       const mode = document.querySelector('input[name="aiFilterMode"]:checked')?.value || "tag_only";
+      const twEnabled = Boolean($("chkAiTripwireEnabled")?.checked);
+      const clamp01 = (v, fb) => {
+        const raw = String(v ?? "").trim();
+        if (raw === "") return fb;
+        const n = Number(raw);
+        if (!Number.isFinite(n)) return fb;
+        return Math.max(0, Math.min(1, n / 100));
+      };
+      const twLine = twEnabled
+        ? [
+            [clamp01($("numTripwireX1")?.value, 0.1), clamp01($("numTripwireY1")?.value, 0.5)],
+            [clamp01($("numTripwireX2")?.value, 0.9), clamp01($("numTripwireY2")?.value, 0.5)],
+          ]
+        : (Array.isArray(state.statusPayload?.settings?.ai_tripwire_line) ? state.statusPayload.settings.ai_tripwire_line : []);
       await saveSettingsPatch({
         ai_enabled: $("chkAiEnabled").checked,
         ai_overlay_enabled: $("chkAiOverlay").checked,
         ai_model_url: $("inpAiModelUrl").value.trim(),
         ai_targets: targets.length ? targets : ["person"],
+        ai_custom_classes: ($("inpAiCustomClasses")?.value || "").trim(),
+        ai_dwell_sec: Number($("numAiDwellSec")?.value || 0),
+        ai_tripwire_enabled: twEnabled,
+        ai_tripwire_line: twLine,
         ai_confidence: Number($("rngAiConfidence").value || 0.45),
         ai_filter_mode: mode,
       });
@@ -674,7 +859,10 @@ export function bindSettingsEvents() {
   });
 
   $("btnSettingsSave")?.addEventListener("click", async () => {
-    if (state.settingsSaving) return;
+    if (state.settingsSaving || pruneBusy) {
+      if (pruneBusy) toast("正在执行录像清理，请稍后再保存", "warn");
+      return;
+    }
     const sec = state.activeSettingSection;
     const btn = $("btnSettingsSave");
     state.settingsSaving = true;
