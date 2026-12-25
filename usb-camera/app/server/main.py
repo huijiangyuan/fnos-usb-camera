@@ -50,7 +50,7 @@ from update_checker import UpdateChecker
 from v4l2_probe import apply_image_controls, control_ptz, get_image_controls, get_ptz_status
 
 WS_MAGIC_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
-APP_VERSION = "2.5.2"
+APP_VERSION = "2.6.0"
 
 MIME_OVERRIDES = {
     ".html": "text/html; charset=utf-8",
@@ -62,6 +62,7 @@ MIME_OVERRIDES = {
     ".jpeg": "image/jpeg",
     ".mp4": "video/mp4",
     ".svg": "image/svg+xml",
+    ".webmanifest": "application/manifest+json; charset=utf-8",
 }
 
 
@@ -141,6 +142,7 @@ class AppContext:
         self.gateway_prefix = gateway_prefix.rstrip("/")
         self.storage = storage
         self.streams = streams
+        self.streams.mqtt_bridge._app_version = APP_VERSION
         self.auth = auth or AuthManager(data_var=storage.data_var)
         self.updater = UpdateChecker(current_version=APP_VERSION)
         self.agent = agent or AgentManager(data_var=storage.data_var)
@@ -350,7 +352,7 @@ class CameraHTTPHandler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", mime)
         self.send_header("Content-Length", str(len(data)))
-        if target.suffix in (".html", ".js", ".css"):
+        if target.suffix in (".html", ".js", ".css", ".webmanifest"):
             self.send_header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
             self.send_header("Pragma", "no-cache")
             self.send_header("Expires", "0")
@@ -463,6 +465,7 @@ class CameraHTTPHandler(BaseHTTPRequestHandler):
             "rtsp": self.ctx.streams.rtsp_manager.get_status(settings, cams),
             "notify": self.ctx.streams.notifier.get_status(settings),
             "feishu_bot": self.ctx.streams.feishu_bot.get_status(),
+            "mqtt": self.ctx.streams.mqtt_bridge.get_status(settings),
             "agent": self.ctx.agent.get_admin_status(
                 settings,
                 self.ctx.agent_server.status() if self.ctx.agent_server else None,
@@ -692,6 +695,10 @@ class CameraHTTPHandler(BaseHTTPRequestHandler):
             settings = self.ctx.storage.get_settings()
             cams = self.ctx.streams.get_cameras(force=False).get("cameras", [])
             self._send_json({"ok": True, **self.ctx.streams.rtsp_manager.get_status(settings, cams)})
+            return
+
+        if path == "/api/mqtt/status":
+            self._send_json({"ok": True, **self.ctx.streams.mqtt_bridge.get_status()})
             return
 
         if path == "/api/rtsp/mse":
@@ -971,6 +978,7 @@ class CameraHTTPHandler(BaseHTTPRequestHandler):
                     width=body.get("width"),
                     height=body.get("height"),
                 )
+                self.ctx.streams.mqtt_bridge.request_state_sync()
                 self._send_json({"ok": True, **res["meta"]})
             except Exception as exc:
                 self._send_error_json(400, str(exc))
@@ -987,6 +995,7 @@ class CameraHTTPHandler(BaseHTTPRequestHandler):
                     fps=body.get("fps"),
                 )
                 state = sess.start_manual_recording()
+                self.ctx.streams.mqtt_bridge.request_state_sync()
                 self._send_json({"ok": True, "session": state})
             except Exception as exc:
                 self._send_error_json(400, str(exc))
@@ -999,6 +1008,7 @@ class CameraHTTPHandler(BaseHTTPRequestHandler):
                 self._send_json({"ok": True, "stopped": False, "finalizing": False, "saved": None, "session": None})
                 return
             res = sess.stop_manual_recording(stop_any=bool(body.get("stop_any", True)))
+            self.ctx.streams.mqtt_bridge.request_state_sync()
             self._send_json({"ok": True, "saved": None, **res})
             return
 
@@ -1150,6 +1160,18 @@ class CameraHTTPHandler(BaseHTTPRequestHandler):
             self._send_json({"ok": True, **self.ctx.streams.rtsp_manager.get_status(settings, cams)})
             return
 
+        if path == "/api/mqtt/test":
+            res = self.ctx.streams.mqtt_bridge.test_connection(body)
+            payload = {
+                "ok": res["ok"],
+                "message": res["message"],
+                "mqtt": self.ctx.streams.mqtt_bridge.get_status(),
+            }
+            if not res["ok"]:
+                payload["error"] = res["message"]
+            self._send_json(payload, status=200 if res["ok"] else 400)
+            return
+
         if path == "/api/notify/test":
             settings = self.ctx.storage.get_settings()
             channel = str(body.get("channel") or "all")
@@ -1181,6 +1203,13 @@ class CameraHTTPHandler(BaseHTTPRequestHandler):
                 feishu_app_secret=str(body.get("feishu_app_secret") or ""),
                 feishu_app_chat_id=str(body.get("feishu_app_chat_id") or ""),
                 feishu_app_receive_type=str(body.get("feishu_app_receive_type") or ""),
+                webhook_url=str(body.get("webhook_url") or ""),
+                webhook_token=str(body.get("webhook_token") or ""),
+                webhook_template=body.get("webhook_template") if "webhook_template" in body else None,
+                bark_url=str(body.get("bark_url") or ""),
+                bark_level=str(body.get("bark_level") or ""),
+                ntfy_url=str(body.get("ntfy_url") or ""),
+                ntfy_token=str(body.get("ntfy_token") or ""),
                 attach_image=attach_image,
                 jpeg_bytes=jpeg_bytes,
                 camera_name=cam_name,
@@ -1193,6 +1222,45 @@ class CameraHTTPHandler(BaseHTTPRequestHandler):
             }
             if not res["ok"]:
                 payload["error"] = "；".join(r["message"] for r in res["results"] if not r["ok"]) or "推送测试失败"
+            self._send_json(payload, status=200 if res["ok"] else 400)
+            return
+
+        if path == "/api/notify/briefing":
+            allowed_overrides = {
+                "notify_channel_mode",
+                "notify_wecom_enabled",
+                "notify_wecom_webhook",
+                "notify_feishu_enabled",
+                "notify_feishu_webhook",
+                "notify_feishu_secret",
+                "notify_feishu_app_enabled",
+                "notify_feishu_app_id",
+                "notify_feishu_app_secret",
+                "notify_feishu_app_chat_id",
+                "notify_feishu_app_receive_type",
+                "notify_webhook_enabled",
+                "notify_webhook_url",
+                "notify_webhook_token",
+                "notify_webhook_template",
+                "notify_bark_enabled",
+                "notify_bark_url",
+                "notify_bark_level",
+                "notify_ntfy_enabled",
+                "notify_ntfy_url",
+                "notify_ntfy_token",
+                "briefing_attach_snapshot",
+                "briefing_llm_enabled",
+                "briefing_llm_url",
+                "briefing_llm_api_key",
+                "briefing_llm_model",
+            }
+            overrides = {k: body[k] for k in allowed_overrides if k in body}
+            res = self.ctx.streams.run_briefing(override_settings=overrides, manual=True)
+            settings = self.ctx.storage.get_settings()
+            payload = {
+                **res,
+                "notify": self.ctx.streams.notifier.get_status(settings),
+            }
             self._send_json(payload, status=200 if res["ok"] else 400)
             return
 

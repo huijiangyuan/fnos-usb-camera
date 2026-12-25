@@ -32,6 +32,59 @@ COCO_TARGET_MAP = {
     28: ("package", "行李箱"),
 }
 _SAFE_TAG_RE = re.compile(r"^[a-z0-9_]{1,24}$")
+VALID_PROVIDER_PREFS = ("auto", "cpu", "openvino", "cuda")
+
+
+def normalize_input_size(raw: Any, fallback: int = 640) -> int:
+    """Normalize dynamic ONNX input resolution to a 32-aligned integer in [160, 1280]."""
+    try:
+        if isinstance(raw, bool):
+            raise ValueError("bool not allowed")
+        val = int(float(raw))
+    except (TypeError, ValueError, OverflowError):
+        return fallback
+    if val <= 0:
+        return fallback
+    aligned = int(round(val / 32.0)) * 32
+    return max(160, min(1280, aligned))
+
+
+def select_execution_providers(available: list[str] | None, preferred: str = "auto") -> list[str]:
+    """Choose ordered ONNX Runtime ExecutionProviders with guaranteed CPU fallback."""
+    pref = str(preferred or "auto").strip().lower()
+    avail = [str(p) for p in (available or []) if str(p)]
+    if pref == "cpu":
+        ordered = ["CPUExecutionProvider"]
+    elif pref == "openvino":
+        ordered = [p for p in ("OpenVINOExecutionProvider", "CPUExecutionProvider") if p in avail]
+    elif pref == "cuda":
+        ordered = [p for p in ("CUDAExecutionProvider", "CPUExecutionProvider") if p in avail]
+    else:
+        ordered = [
+            p
+            for p in ("CUDAExecutionProvider", "OpenVINOExecutionProvider", "CPUExecutionProvider")
+            if p in avail
+        ]
+    if "CPUExecutionProvider" not in ordered:
+        ordered.append("CPUExecutionProvider")
+    return ordered
+
+
+def resolve_input_hw(input_shape: Any, fallback_size: int = 640) -> tuple[int, int, bool]:
+    """Inspect ONNX NCHW input shape -> ``(height, width, is_dynamic)``."""
+    fb = normalize_input_size(fallback_size, 640)
+    if isinstance(input_shape, (list, tuple)) and len(input_shape) >= 4:
+        h_dim, w_dim = input_shape[2], input_shape[3]
+        if (
+            isinstance(h_dim, int)
+            and not isinstance(h_dim, bool)
+            and 64 <= h_dim <= 2048
+            and isinstance(w_dim, int)
+            and not isinstance(w_dim, bool)
+            and 64 <= w_dim <= 2048
+        ):
+            return int(h_dim), int(w_dim), False
+    return fb, fb, True
 
 
 def parse_custom_class_map(raw_map: Any) -> dict[int, tuple[str, str]]:
@@ -63,20 +116,28 @@ def parse_custom_class_map(raw_map: Any) -> dict[int, tuple[str, str]]:
     return parsed
 
 
-def letterbox_rgb(img: Image.Image, target_size: int = 640) -> tuple[np.ndarray, float, float, float]:
+def letterbox_rgb(
+    img: Image.Image,
+    target_size: int | tuple[int, int] = 640,
+) -> tuple[np.ndarray, float, float, float]:
+    if isinstance(target_size, (tuple, list)) and len(target_size) >= 2:
+        target_h = max(64, int(target_size[0]))
+        target_w = max(64, int(target_size[1]))
+    else:
+        target_h = target_w = max(64, int(target_size))
     w, h = img.size
-    scale = min(target_size / max(1, w), target_size / max(1, h))
+    scale = min(target_w / max(1, w), target_h / max(1, h))
     new_w = max(1, int(round(w * scale)))
     new_h = max(1, int(round(h * scale)))
     resized = img.resize((new_w, new_h), Image.Resampling.BILINEAR)
 
-    canvas = Image.new("RGB", (target_size, target_size), (114, 114, 114))
-    pad_x = (target_size - new_w) // 2
-    pad_y = (target_size - new_h) // 2
+    canvas = Image.new("RGB", (target_w, target_h), (114, 114, 114))
+    pad_x = (target_w - new_w) // 2
+    pad_y = (target_h - new_h) // 2
     canvas.paste(resized, (pad_x, pad_y))
 
     arr = np.asarray(canvas, dtype=np.float32) / 255.0
-    chw = np.transpose(arr, (2, 0, 1))[None, ...]  # (1, 3, 640, 640)
+    chw = np.transpose(arr, (2, 0, 1))[None, ...]  # (1, 3, H, W)
     return np.ascontiguousarray(chw), scale, float(pad_x), float(pad_y)
 
 
@@ -114,27 +175,31 @@ def run_detect(
     conf_thresh: float,
     targets: set[str],
     custom_map: dict[int, tuple[str, str]] | None = None,
+    input_hw: tuple[int, int] = (640, 640),
+    active_provider: str = "CPUExecutionProvider",
 ) -> dict[str, Any]:
     t0 = time.monotonic()
+    in_h, in_w = max(64, int(input_hw[0])), max(64, int(input_hw[1]))
     img = Image.open(io.BytesIO(jpeg_bytes))
     try:
-        img.draft("RGB", (640, 640))
+        img.draft("RGB", (in_w, in_h))
     except Exception:
         pass
     img = img.convert("RGB")
     orig_w, orig_h = img.size
-    tensor, scale, pad_x, pad_y = letterbox_rgb(img, 640)
+    tensor, scale, pad_x, pad_y = letterbox_rgb(img, (in_h, in_w))
 
     raw_out = session.run(None, {input_name: tensor})[0]
     pred = np.squeeze(raw_out)
+    meta = {"provider": active_provider, "input_size": [in_w, in_h]}
     if pred.ndim != 2:
-        return {"ok": True, "detections": [], "tags": [], "ms": 0}
+        return {"ok": True, "detections": [], "tags": [], "ms": 0, **meta}
     if pred.shape[0] < pred.shape[1] and pred.shape[0] >= 5 and pred.shape[0] <= 256:
         pred = pred.T  # (N, 4 + num_classes)
 
     num_classes = int(pred.shape[1]) - 4
     if num_classes <= 0:
-        return {"ok": True, "detections": [], "tags": [], "ms": 0}
+        return {"ok": True, "detections": [], "tags": [], "ms": 0, **meta}
 
     active_map = custom_map if custom_map else COCO_TARGET_MAP
     target_cids = [
@@ -143,7 +208,7 @@ def run_detect(
         if 0 <= cid < num_classes and (tag in targets or (custom_map and "custom" in targets))
     ]
     if not target_cids:
-        return {"ok": True, "detections": [], "tags": [], "ms": 0}
+        return {"ok": True, "detections": [], "tags": [], "ms": 0, **meta}
 
     cls_scores = pred[:, 4 : 4 + num_classes]
     sub_scores = cls_scores[:, target_cids]
@@ -152,7 +217,7 @@ def run_detect(
     mask = best_scores >= conf_thresh
     if not np.any(mask):
         ms = round((time.monotonic() - t0) * 1000.0, 1)
-        return {"ok": True, "detections": [], "tags": [], "ms": ms}
+        return {"ok": True, "detections": [], "tags": [], "ms": ms, **meta}
 
     filtered = pred[mask]
     f_scores = best_scores[mask]
@@ -178,22 +243,46 @@ def run_detect(
             tags_seen.append(tag)
 
     ms = round((time.monotonic() - t0) * 1000.0, 1)
-    return {"ok": True, "detections": detections, "tags": tags_seen, "ms": ms}
+    return {"ok": True, "detections": detections, "tags": tags_seen, "ms": ms, **meta}
 
 
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--model", required=True)
+    parser.add_argument("--provider", default="auto")
+    parser.add_argument("--imgsz", type=int, default=640)
     args = parser.parse_args()
 
     opts = ort.SessionOptions()
     cpu_cnt = os.cpu_count() or 2
     opts.intra_op_num_threads = max(2, min(4, cpu_cnt // 2))
     opts.inter_op_num_threads = 1
-    session = ort.InferenceSession(args.model, sess_options=opts, providers=["CPUExecutionProvider"])
-    input_name = session.get_inputs()[0].name
+    avail_fn = getattr(ort, "get_available_providers", None)
+    available = list(avail_fn() or ["CPUExecutionProvider"]) if callable(avail_fn) else ["CPUExecutionProvider"]
+    providers = select_execution_providers(available, args.provider)
+    try:
+        session = ort.InferenceSession(args.model, sess_options=opts, providers=providers)
+    except Exception:
+        if providers == ["CPUExecutionProvider"]:
+            raise
+        providers = ["CPUExecutionProvider"]
+        session = ort.InferenceSession(args.model, sess_options=opts, providers=providers)
 
-    sys.stdout.buffer.write((json.dumps({"ready": True}) + "\n").encode("utf-8"))
+    sess_provs_fn = getattr(session, "get_providers", None)
+    sess_provs = list(sess_provs_fn() or providers) if callable(sess_provs_fn) else providers
+    active_provider = str(sess_provs[0]) if sess_provs else "CPUExecutionProvider"
+    inp0 = session.get_inputs()[0]
+    input_name = inp0.name
+    in_h, in_w, is_dynamic = resolve_input_hw(getattr(inp0, "shape", None), args.imgsz)
+
+    ready_payload = {
+        "ready": True,
+        "provider": active_provider,
+        "available_providers": available,
+        "input_size": [in_w, in_h],
+        "dynamic_input": is_dynamic,
+    }
+    sys.stdout.buffer.write((json.dumps(ready_payload) + "\n").encode("utf-8"))
     sys.stdout.buffer.flush()
 
     stdin_buf = sys.stdin.buffer
@@ -223,7 +312,7 @@ def main() -> None:
                     if len(parts) > 4 and parts[4]:
                         decoded = base64.b64decode(parts[4]).decode("utf-8", errors="ignore")
                         custom_map = parse_custom_class_map(json.loads(decoded))
-                    res = run_detect(session, input_name, jpeg_bytes, conf, targets, custom_map=custom_map or None)
+                    res = run_detect(session, input_name, jpeg_bytes, conf, targets, custom_map=custom_map or None, input_hw=(in_h, in_w), active_provider=active_provider)
             except Exception as exc:
                 res = {"ok": False, "error": str(exc), "detections": [], "tags": []}
             stdout_buf.write((json.dumps(res, ensure_ascii=False) + "\n").encode("utf-8"))
@@ -245,7 +334,7 @@ def main() -> None:
             conf = float(req.get("conf", 0.45))
             targets = set(req.get("targets") or ["person", "pet"])
             custom_map = parse_custom_class_map(req.get("custom_map"))
-            res = run_detect(session, input_name, jpeg_bytes, conf, targets, custom_map=custom_map or None)
+            res = run_detect(session, input_name, jpeg_bytes, conf, targets, custom_map=custom_map or None, input_hw=(in_h, in_w), active_provider=active_provider)
         except Exception as exc:
             res = {"ok": False, "error": str(exc), "detections": [], "tags": []}
 

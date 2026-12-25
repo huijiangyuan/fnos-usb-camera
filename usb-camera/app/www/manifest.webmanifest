@@ -1,0 +1,18 @@
+{
+  "name": "飞牛 USB 摄像头监控台",
+  "short_name": "USB 摄像头",
+  "description": "面向飞牛 fnOS 的零依赖原生 USB 摄像头实时监控、时间轴回放与 AI 安防控制台",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#0a0d14",
+  "theme_color": "#111622",
+  "icons": [
+    {
+      "src": "icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

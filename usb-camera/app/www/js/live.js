@@ -21,15 +21,21 @@ import { drawPolygonsOnCanvas } from "./roi.js";
 import { loadTimeline } from "./timeline.js";
 import { renderFeishuBotStatus, renderNotifyStatus } from "./settings_notify.js";
 import { refreshAgentSnippets, renderAgentStatus } from "./settings_agent.js";
-import { renderAllSettings, saveSettingsPatch, switchSettingSection, switchTab } from "./settings.js";
+import {
+  renderAllSettings,
+  renderMqttStatus,
+  saveSettingsPatch,
+  switchSettingSection,
+  switchTab,
+} from "./settings.js";
 
 export async function loadStatus(syncForms = false) {
   try {
     const data = await apiJson("/api/status");
     state.statusPayload = data;
-    $("railVersion").textContent = `v${data.version || "2.5.2"}`;
-    if ($("mobileVerBadge")) $("mobileVerBadge").textContent = `v${data.version || "2.5.2"}`;
-    $("aboutVersion").textContent = `v${data.version || "2.5.2"}`;
+    $("railVersion").textContent = `v${data.version || "2.6.0"}`;
+    if ($("mobileVerBadge")) $("mobileVerBadge").textContent = `v${data.version || "2.6.0"}`;
+    $("aboutVersion").textContent = `v${data.version || "2.6.0"}`;
     state.authEnabled = Boolean(data.auth?.enabled);
     state.authSessionMinutes = Number(data.auth?.session_minutes ?? 0);
     if ($("btnQuickLock")) $("btnQuickLock").hidden = !state.authEnabled;
@@ -53,6 +59,7 @@ export async function loadStatus(syncForms = false) {
     } else {
       if (data.notify) renderNotifyStatus(data.notify);
       if (data.feishu_bot) renderFeishuBotStatus(data.feishu_bot);
+      if (data.mqtt) renderMqttStatus(data.mqtt);
       if (data.agent) renderAgentStatus(data.agent, false);
     }
     return data;
@@ -513,6 +520,383 @@ export function updateLiveDockFromSettings(statusData) {
   }
 }
 
+export function resolvePreferredProfileForCam(cam) {
+  const rec = cam?.recommended || { format: "mjpeg", width: 1280, height: 720, fps: 30 };
+  if (!cam) {
+    return {
+      format: rec.format || "mjpeg",
+      width: Number(rec.width || 1280),
+      height: Number(rec.height || 720),
+      fps: Number(rec.fps || 30),
+    };
+  }
+  const pref = state.statusPayload?.settings || {};
+  const camKey = cam.id || cam.device;
+  const camProf = (pref.camera_profiles && (pref.camera_profiles[camKey] || pref.camera_profiles[cam.device])) || null;
+  if (camProf && camProf.preferred_width && camProf.preferred_height) {
+    return {
+      format: camProf.preferred_format || rec.format || "mjpeg",
+      width: Number(camProf.preferred_width || rec.width || 1280),
+      height: Number(camProf.preferred_height || rec.height || 720),
+      fps: Number(camProf.preferred_fps || rec.fps || 30),
+    };
+  }
+  if (pref.preferred_device === cam.device && pref.preferred_format) {
+    return {
+      format: pref.preferred_format,
+      width: Number(pref.preferred_width || rec.width || 1280),
+      height: Number(pref.preferred_height || rec.height || 720),
+      fps: Number(pref.preferred_fps || rec.fps || 30),
+    };
+  }
+  return {
+    format: rec.format || "mjpeg",
+    width: Number(rec.width || 1280),
+    height: Number(rec.height || 720),
+    fps: Number(rec.fps || 30),
+  };
+}
+
+export function syncGridToggleUi() {
+  const wrap = $("gridModeWrap");
+  if (wrap) wrap.hidden = (state.cameras || []).length < 2;
+  const b1 = $("btnLayout1x1");
+  const b2 = $("btnLayout2x2");
+  if (b1) {
+    b1.classList.toggle("active", !state.gridMode);
+    b1.setAttribute("aria-pressed", state.gridMode ? "false" : "true");
+  }
+  if (b2) {
+    b2.classList.toggle("active", Boolean(state.gridMode));
+    b2.setAttribute("aria-pressed", state.gridMode ? "true" : "false");
+  }
+}
+
+function closeGridTileWs(tile) {
+  if (!tile) return;
+  if (tile.reconnectTimer) {
+    clearTimeout(tile.reconnectTimer);
+    tile.reconnectTimer = null;
+  }
+  if (tile.heartbeatTimer) {
+    clearInterval(tile.heartbeatTimer);
+    tile.heartbeatTimer = null;
+  }
+  tile.pendingBlob = null;
+  if (tile.ws) {
+    const old = tile.ws;
+    tile.ws = null;
+    try { old.close(); } catch (_e) {}
+  }
+}
+
+export function stopGridStreams(clearDom = false) {
+  for (const tile of state.gridTiles.values()) {
+    closeGridTileWs(tile);
+  }
+  if (clearDom) {
+    state.gridTiles.clear();
+    const vp = $("gridViewport");
+    if (vp) vp.innerHTML = "";
+  }
+}
+
+export function sendGridVisibility(isHidden) {
+  const payload = JSON.stringify({ type: "visibility", hidden: Boolean(isHidden) });
+  for (const tile of state.gridTiles.values()) {
+    if (tile.ws && tile.ws.readyState === WebSocket.OPEN) {
+      try { tile.ws.send(payload); } catch (_e) {}
+    }
+  }
+}
+
+async function renderGridTileFrame(tile) {
+  if (!tile || !tile.pendingBlob) {
+    if (tile) tile.drawing = false;
+    return;
+  }
+  tile.drawing = true;
+  const blob = tile.pendingBlob;
+  tile.pendingBlob = null;
+  const canvas = tile.canvas;
+  const ctx = canvas?.getContext("2d");
+  if (canvas && ctx) {
+    try {
+      if (window.createImageBitmap) {
+        const bmp = await createImageBitmap(blob);
+        if (canvas.width !== bmp.width || canvas.height !== bmp.height) {
+          canvas.width = bmp.width;
+          canvas.height = bmp.height;
+        }
+        ctx.drawImage(bmp, 0, 0);
+        bmp.close();
+      } else {
+        const imgUrl = URL.createObjectURL(blob);
+        await new Promise((resolve) => {
+          const img = new Image();
+          img.onload = () => {
+            if (canvas.width !== img.naturalWidth || canvas.height !== img.naturalHeight) {
+              canvas.width = img.naturalWidth;
+              canvas.height = img.naturalHeight;
+            }
+            ctx.drawImage(img, 0, 0);
+            URL.revokeObjectURL(imgUrl);
+            resolve();
+          };
+          img.onerror = () => {
+            URL.revokeObjectURL(imgUrl);
+            resolve();
+          };
+          img.src = imgUrl;
+        });
+      }
+    } catch (_e) {}
+  }
+  if (tile.pendingBlob && state.gridTiles.get(tile.device) === tile) {
+    requestAnimationFrame(() => renderGridTileFrame(tile));
+  } else {
+    tile.drawing = false;
+  }
+}
+
+function updateGridTileBadge(tile, text, modifier = "") {
+  if (!tile?.badgeEl) return;
+  tile.badgeEl.textContent = text;
+  tile.badgeEl.className = modifier ? `grid-tile-badge ${modifier}` : "grid-tile-badge";
+}
+
+function connectGridTileWs(tile) {
+  closeGridTileWs(tile);
+  if (!state.gridMode || state.paused || state.activeTab !== "live" || !state.authUnlocked) return;
+  const cam = state.cameras.find((c) => c.device === tile.device);
+  if (!cam) return;
+  const prof = resolvePreferredProfileForCam(cam);
+  updateGridTileBadge(tile, "连接中");
+  const url = wsStreamUrl({
+    device: cam.device,
+    format: prof.format,
+    width: prof.width,
+    height: prof.height,
+    fps: prof.fps,
+    eco: "1",
+    mute_frames: "0",
+    debug_motion: "0",
+    debug_ai: "0",
+  });
+  const ws = new WebSocket(url);
+  ws.binaryType = "blob";
+  tile.ws = ws;
+
+  ws.onopen = () => {
+    if (tile.ws !== ws) return;
+    updateGridTileBadge(tile, "省流实时", "is-live");
+    if (document.visibilityState === "hidden") {
+      try { ws.send(JSON.stringify({ type: "visibility", hidden: true })); } catch (_e) {}
+    }
+    tile.heartbeatTimer = setInterval(() => {
+      if (tile.ws === ws && ws.readyState === WebSocket.OPEN) {
+        try { ws.send(JSON.stringify({ type: "ping" })); } catch (_e) {}
+      }
+    }, 15000);
+  };
+
+  ws.onmessage = (ev) => {
+    if (tile.ws !== ws) return;
+    if (typeof ev.data === "string") {
+      try {
+        const msg = JSON.parse(ev.data);
+        if (msg.type === "state" && msg.data) {
+          const sess = msg.data;
+          if (sess.recording?.active || sess.manual_recording) {
+            updateGridTileBadge(tile, "REC", "is-rec");
+          } else if (sess.running) {
+            const fpsVal = sess.current_fps ? `${sess.current_fps}fps` : "省流";
+            updateGridTileBadge(tile, `实时 · ${fpsVal}`, "is-live");
+          }
+        } else if (msg.type === "motion" && msg.data) {
+          const m = msg.data;
+          if (m.triggered && !m.debug_only && !state.statusPayload?.settings?.ai_enabled) {
+            const camTitle = cam.name || cam.device.replace("/dev/", "");
+            maybeFireBrowserNotification(
+              `监控告警 · ${camTitle}`,
+              `检测到画面移动（变化占比 ${m.changed_ratio || 0}%）`
+            );
+          }
+        } else if (msg.type === "ai_detections" && msg.data && state.statusPayload?.settings?.ai_enabled) {
+          const validDets = (msg.data.detections || []).filter((d) => !d.outside_roi);
+          if (validDets.length > 0) {
+            const camTitle = cam.name || cam.device.replace("/dev/", "");
+            const summary = validDets
+              .slice(0, 3)
+              .map((d) => `${d.label || d.tag} ${Math.round((d.score || 0) * 100)}%`)
+              .join("、");
+            maybeFireBrowserNotification(`AI 识别告警 · ${camTitle}`, `检测到目标：${summary}`);
+          }
+        }
+      } catch (_e) {}
+    } else {
+      tile.pendingBlob = ev.data;
+      if (!tile.drawing) renderGridTileFrame(tile);
+    }
+  };
+
+  ws.onerror = () => {};
+  ws.onclose = () => {
+    if (tile.heartbeatTimer) {
+      clearInterval(tile.heartbeatTimer);
+      tile.heartbeatTimer = null;
+    }
+    if (tile.ws === ws) {
+      tile.ws = null;
+      if (
+        state.gridMode &&
+        !state.paused &&
+        state.activeTab === "live" &&
+        state.authUnlocked &&
+        state.gridTiles.get(tile.device) === tile
+      ) {
+        updateGridTileBadge(tile, "重连中");
+        tile.reconnectTimer = setTimeout(() => connectGridTileWs(tile), 2000);
+      }
+    }
+  };
+}
+
+export async function syncGridStreams(forceReconnect = false) {
+  const vp = $("gridViewport");
+  if (!vp || !state.gridMode) return;
+  await ensureFreshMediaTicket();
+  if (!state.gridMode) return;
+
+  const targetCams = (state.cameras || []).slice(0, 4);
+  const keepDevices = new Set(targetCams.map((c) => c.device));
+
+  for (const [dev, tile] of Array.from(state.gridTiles.entries())) {
+    if (!keepDevices.has(dev)) {
+      closeGridTileWs(tile);
+      tile.el?.remove();
+      state.gridTiles.delete(dev);
+    }
+  }
+
+  targetCams.forEach((cam) => {
+    const shortDev = cam.device.replace("/dev/", "");
+    const titleText = `${cam.name || shortDev} (${shortDev})`;
+    let tile = state.gridTiles.get(cam.device);
+    if (!tile) {
+      const el = document.createElement("div");
+      el.className = "grid-tile";
+      el.tabIndex = 0;
+      el.setAttribute("role", "button");
+      el.dataset.device = cam.device;
+      el.title = `点击进入「${cam.name || shortDev}」单路高清主控视图`;
+
+      const canvas = document.createElement("canvas");
+      canvas.className = "grid-tile-canvas";
+      canvas.width = 640;
+      canvas.height = 360;
+
+      const hud = document.createElement("div");
+      hud.className = "grid-tile-hud";
+      const titleEl = document.createElement("span");
+      titleEl.className = "grid-tile-title";
+      titleEl.textContent = titleText;
+      const badgeEl = document.createElement("span");
+      badgeEl.className = "grid-tile-badge";
+      badgeEl.textContent = "待连接";
+      hud.appendChild(titleEl);
+      hud.appendChild(badgeEl);
+
+      el.appendChild(canvas);
+      el.appendChild(hud);
+      const enterSingle = () => {
+        setGridMode(false, { connect: false });
+        selectCamera(cam.device, true);
+      };
+      el.addEventListener("click", enterSingle);
+      el.addEventListener("keydown", (ev) => {
+        if (ev.key === "Enter" || ev.key === " ") {
+          ev.preventDefault();
+          enterSingle();
+        }
+      });
+
+      tile = {
+        device: cam.device,
+        el,
+        canvas,
+        titleEl,
+        badgeEl,
+        ws: null,
+        heartbeatTimer: null,
+        reconnectTimer: null,
+        pendingBlob: null,
+        drawing: false,
+      };
+      state.gridTiles.set(cam.device, tile);
+    } else {
+      tile.titleEl.textContent = titleText;
+      tile.el.title = `点击进入「${cam.name || shortDev}」单路高清主控视图`;
+    }
+    vp.appendChild(tile.el);
+    const isConnected = tile.ws && (tile.ws.readyState === WebSocket.OPEN || tile.ws.readyState === WebSocket.CONNECTING);
+    if (forceReconnect || (!isConnected && !tile.reconnectTimer)) {
+      if (!state.paused && state.activeTab === "live" && state.authUnlocked) {
+        connectGridTileWs(tile);
+      }
+    }
+  });
+}
+
+export function setGridMode(enabled, { connect = true } = {}) {
+  const next = Boolean(enabled) && (state.cameras || []).length >= 2;
+  state.gridMode = next;
+  syncGridToggleUi();
+
+  if (next) {
+    if (state.mobileFsActive) exitMobileLandscapeFs();
+    stopLiveAudio();
+    stopH264Preview(true);
+    disconnectWs();
+    if ($("popoverQuality")) $("popoverQuality").hidden = true;
+    if ($("popoverDebug")) $("popoverDebug").hidden = true;
+    if ($("hudDebugBar")) $("hudDebugBar").hidden = true;
+    if ($("motionChartCard")) $("motionChartCard").hidden = true;
+    if ($("imageCtrlPanel")) $("imageCtrlPanel").hidden = true;
+    if ($("ptzPanel")) $("ptzPanel").hidden = true;
+
+    if (state.paused) {
+      setPaused(false);
+      return;
+    }
+    $("emptyState").hidden = true;
+    $("liveViewport").hidden = true;
+    $("hudDock").hidden = true;
+    if ($("gridViewport")) $("gridViewport").hidden = false;
+    if (connect && state.activeTab === "live" && state.authUnlocked) {
+      syncGridStreams(true);
+    }
+  } else {
+    stopGridStreams(true);
+    if ($("gridViewport")) $("gridViewport").hidden = true;
+    if ((state.cameras || []).length === 0) {
+      $("emptyState").hidden = false;
+      $("liveViewport").hidden = true;
+      $("hudDock").hidden = true;
+    } else {
+      $("emptyState").hidden = true;
+      $("liveViewport").hidden = false;
+      $("hudDock").hidden = false;
+      renderDebugHud();
+      if (state.showMotionChart && $("motionChartCard")) $("motionChartCard").hidden = false;
+      if (connect && !state.paused && state.activeTab === "live" && state.authUnlocked) {
+        connectWs();
+        resumeH264PreviewIfNeeded();
+      }
+    }
+  }
+}
+
 export async function scanCameras(force = false) {
   try {
     const data = await apiJson(`/api/cameras?force=${force ? 1 : 0}`);
@@ -520,11 +904,18 @@ export async function scanCameras(force = false) {
     state.cameras = data.cameras || [];
     state.fingerprint = data.fingerprint || "";
 
+    const exitedGrid = state.cameras.length < 2 && state.gridMode;
+    if (exitedGrid) {
+      state.gridMode = false;
+      stopGridStreams(true);
+    }
+    syncGridToggleUi();
     renderCameraSelectors(force);
     if (state.lastAgentData) refreshAgentSnippets();
     if (state.cameras.length === 0) {
       $("emptyState").hidden = false;
       $("liveViewport").hidden = true;
+      if ($("gridViewport")) $("gridViewport").hidden = true;
       $("hudDock").hidden = true;
       if ($("btnRenameCamera")) $("btnRenameCamera").disabled = true;
       if ($("popoverDebug")) $("popoverDebug").hidden = true;
@@ -533,23 +924,49 @@ export async function scanCameras(force = false) {
       syncPtzUiForCamera(null);
       stopLiveAudio();
       stopH264Preview(true);
+      stopGridStreams(true);
       disconnectWs();
     } else {
       $("emptyState").hidden = true;
-      $("liveViewport").hidden = false;
-      $("hudDock").hidden = false;
       if ($("btnRenameCamera")) $("btnRenameCamera").disabled = false;
       const stillExists = state.cameras.some((c) => c.device === state.selectedDevice);
-      if (!stillExists) {
-        const pref = state.statusPayload?.settings?.preferred_device;
-        const picked = state.cameras.find((c) => c.device === pref) || state.cameras[0];
-        selectCamera(picked.device, true);
+      if (state.gridMode) {
+        $("liveViewport").hidden = !state.paused;
+        if ($("gridViewport")) $("gridViewport").hidden = state.paused;
+        $("hudDock").hidden = true;
+        if (!stillExists) {
+          const pref = state.statusPayload?.settings?.preferred_device;
+          const picked = state.cameras.find((c) => c.device === pref) || state.cameras[0];
+          selectCamera(picked.device, false);
+        }
+        if (!state.paused && state.activeTab === "live" && state.authUnlocked) {
+          syncGridStreams(Boolean(force && prevFp !== state.fingerprint));
+        }
       } else {
-        const curCam = currentCameraObj();
-        if (curCam && $("fsCamName")) $("fsCamName").textContent = curCam.name || "USB 摄像头";
-        syncPtzUiForCamera(curCam);
-        if (force && prevFp !== state.fingerprint && !state.paused) {
-          connectWs();
+        if ($("gridViewport")) $("gridViewport").hidden = true;
+        $("liveViewport").hidden = false;
+        $("hudDock").hidden = false;
+        if (exitedGrid) {
+          renderDebugHud();
+          if (state.showMotionChart && $("motionChartCard")) $("motionChartCard").hidden = false;
+        }
+        if (!stillExists) {
+          const pref = state.statusPayload?.settings?.preferred_device;
+          const picked = state.cameras.find((c) => c.device === pref) || state.cameras[0];
+          selectCamera(picked.device, true);
+        } else {
+          const curCam = currentCameraObj();
+          if (curCam && $("fsCamName")) $("fsCamName").textContent = curCam.name || "USB 摄像头";
+          syncPtzUiForCamera(curCam);
+          if (
+            (exitedGrid || (force && prevFp !== state.fingerprint)) &&
+            !state.paused &&
+            state.activeTab === "live" &&
+            state.authUnlocked
+          ) {
+            connectWs();
+            if (exitedGrid) resumeH264PreviewIfNeeded();
+          }
         }
       }
     }
@@ -1500,6 +1917,22 @@ export function applyStageTransform() {
   $("stageTransformWrap").style.transform = parts.join(" ");
 }
 
+export function maybeFireBrowserNotification(title, body) {
+  if (!state.browserNotifyEnabled) return;
+  if (typeof Notification === "undefined" || Notification.permission !== "granted") return;
+  const now = Date.now();
+  if (now - (state.lastBrowserNotifyTs || 0) < 15000) return;
+  state.lastBrowserNotifyTs = now;
+  const opts = { body, icon: "icon.svg", tag: "usbcam-alert", renotify: true };
+  try {
+    if (state.swRegistration && typeof state.swRegistration.showNotification === "function") {
+      state.swRegistration.showNotification(title, opts).catch(() => {});
+    } else {
+      new Notification(title, opts);
+    }
+  } catch (_e) {}
+}
+
 export function handleWsEvent(msg) {
   if (msg.type === "state") {
     applySessionState(msg.data);
@@ -1525,6 +1958,13 @@ export function handleWsEvent(msg) {
     if (state.showMotionChart) drawMotionChart();
     renderDebugHud();
     syncAlertBadge(m, state.sessionState?.ai);
+    if (m?.triggered && !m?.debug_only && !state.statusPayload?.settings?.ai_enabled) {
+      const camTitle = currentCameraObj()?.name || "USB 摄像头";
+      maybeFireBrowserNotification(
+        `监控告警 · ${camTitle}`,
+        `检测到画面移动（变化占比 ${m.changed_ratio || 0}%）`
+      );
+    }
   } else if (msg.type === "ai_detections") {
     state.lastAiMeta = msg.data || null;
     state.aiDetections = msg.data?.detections || [];
@@ -1533,6 +1973,17 @@ export function handleWsEvent(msg) {
     drawOverlayCanvas();
     renderDebugHud();
     syncAlertBadge(state.sessionState?.motion, msg.data);
+    if (state.statusPayload?.settings?.ai_enabled) {
+      const validDets = (msg.data?.detections || []).filter((d) => !d.outside_roi);
+      if (validDets.length > 0) {
+        const camTitle = currentCameraObj()?.name || "USB 摄像头";
+        const summary = validDets
+          .slice(0, 3)
+          .map((d) => `${d.label || d.tag} ${Math.round((d.score || 0) * 100)}%`)
+          .join("、");
+        maybeFireBrowserNotification(`AI 识别告警 · ${camTitle}`, `检测到目标：${summary}`);
+      }
+    }
   } else if (msg.type === "record_saved") {
     toast(`已保存录像: ${msg.data?.filename || ""}`, "ok");
     loadRecentEvents();
@@ -1907,9 +2358,22 @@ export function setPaused(paused) {
   if (paused) {
     stopLiveAudio();
     stopH264Preview(true);
+    stopGridStreams(false);
     disconnectWs();
+    if ($("gridViewport")) $("gridViewport").hidden = true;
+    if ((state.cameras || []).length > 0) $("liveViewport").hidden = false;
     setTimeout(() => loadStatus(false), 2800);
+  } else if (state.gridMode && (state.cameras || []).length >= 2) {
+    $("liveViewport").hidden = true;
+    $("hudDock").hidden = true;
+    if ($("gridViewport")) $("gridViewport").hidden = false;
+    syncGridStreams(true);
   } else {
+    if ($("gridViewport")) $("gridViewport").hidden = true;
+    if ((state.cameras || []).length > 0) {
+      $("liveViewport").hidden = false;
+      $("hudDock").hidden = false;
+    }
     connectWs();
     resumeH264PreviewIfNeeded();
   }

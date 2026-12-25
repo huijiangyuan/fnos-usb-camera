@@ -4,8 +4,15 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta name="color-scheme" content="dark" />
+  <meta name="theme-color" content="#111622" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="USB 摄像头" />
   <title>USB 摄像头 - 飞牛 NAS 监控控制台</title>
-  <link rel="stylesheet" href="styles.css?v=2.5.2" />
+  <link rel="icon" type="image/svg+xml" href="icon.svg" />
+  <link rel="apple-touch-icon" href="icon.svg" />
+  <link rel="manifest" href="manifest.webmanifest" />
+  <link rel="stylesheet" href="styles.css?v=2.6.0" />
 </head>
 <body>
   <div class="app-shell">
@@ -48,7 +55,7 @@
       </nav>
 
       <div class="rail-footer">
-        <span class="ver-chip" id="railVersion" role="button" tabindex="0" title="点击检查更新">v2.5.2</span>
+        <span class="ver-chip" id="railVersion" role="button" tabindex="0" title="点击检查更新">v2.6.0</span>
       </div>
     </aside>
 
@@ -68,10 +75,14 @@
               <path d="M21 3v5h-5"/>
             </svg>
           </button>
+          <div class="layout-switch" id="gridModeWrap" hidden role="group" aria-label="画面布局切换">
+            <button type="button" class="layout-btn active" id="btnLayout1x1" aria-pressed="true" title="单路高清主控视图">1×1</button>
+            <button type="button" class="layout-btn" id="btnLayout2x2" aria-pressed="false" title="多路省流分屏总览（点击单格进入主控视图）">2×2</button>
+          </div>
         </div>
 
         <div class="ctx-right">
-          <span class="mobile-ver" id="mobileVerBadge" role="button" tabindex="0" title="点击检查更新">v2.5.2</span>
+          <span class="mobile-ver" id="mobileVerBadge" role="button" tabindex="0" title="点击检查更新">v2.6.0</span>
           <span class="runtime-pill is-idle" id="pillRuntime">待机 · 0% 占用</span>
           <button class="btn btn-ghost btn-sm" id="btnQuickLock" hidden title="立即锁定应用">锁定</button>
           <button class="btn btn-ghost btn-sm" id="btnDrawerToggle" title="展开/收起今日动态">
@@ -107,6 +118,9 @@
                 <button class="btn btn-ghost" id="btnGoTimelineEmpty">浏览时间轴与图库</button>
               </div>
             </div>
+
+            <!-- Multi-camera 2x2 Eco Overview Grid -->
+            <div class="grid-viewport" id="gridViewport" hidden aria-label="多路摄像头分屏总览"></div>
 
             <!-- Active video stage -->
             <div class="cinema-viewport" id="liveViewport" hidden>
@@ -655,6 +669,7 @@
             <div class="snav-group-label">互联与开放</div>
             <button class="snav-btn" data-section="rtsp">RTSP 推流</button>
             <button class="snav-btn" data-section="notify">报警与飞书</button>
+            <button class="snav-btn" data-section="mqtt">Home Assistant</button>
             <button class="snav-btn" data-section="agent">Agent 访问</button>
             <div class="snav-group-label">系统</div>
             <button class="snav-btn" data-section="security">安全隐私</button>
@@ -1303,6 +1318,28 @@
                   <input type="range" id="rngAiConfidence" min="0.15" max="0.95" step="0.05" value="0.45" />
                 </div>
 
+                <div class="grid-2col">
+                  <div class="field-block">
+                    <label for="selAiProvider">推理加速后端 (ExecutionProvider)</label>
+                    <select id="selAiProvider">
+                      <option value="auto">自动择优 (CUDA / OpenVINO → CPU)</option>
+                      <option value="cpu">仅 CPU (默认兼容)</option>
+                      <option value="openvino">Intel OpenVINO (需运行时支持)</option>
+                      <option value="cuda">NVIDIA CUDA (需运行时支持)</option>
+                    </select>
+                  </div>
+                  <div class="field-block">
+                    <label for="selAiInputSize">模型输入尺寸（动态轴模型生效）</label>
+                    <select id="selAiInputSize">
+                      <option value="640">640 × 640（标准精度，默认）</option>
+                      <option value="512">512 × 512（均衡）</option>
+                      <option value="416">416 × 416（轻量提速）</option>
+                      <option value="320">320 × 320（低功耗极速）</option>
+                    </select>
+                  </div>
+                </div>
+                <div class="muted small">注：若导入的 ONNX 模型为固定输入尺寸（如导出时固定 320×320 或 640×640），引擎会自动读取模型张量尺寸适配；所选加速后端不可用时会自动安全回退 CPU。</div>
+
                 <div class="field-block">
                   <label class="field-caption">触发联动策略</label>
                   <div class="radio-stack">
@@ -1446,6 +1483,25 @@
                 <div class="group-label">可用流地址</div>
                 <p class="muted small" style="margin:0;">RTSP 供 VLC/Frigate/NVR 接入，Web 链接可直接打开 WebRTC 超低延迟画面。</p>
                 <div class="rtsp-cards" id="rtspStreamsList"></div>
+                <details class="collapsible-box" id="detailsRtspTemplates" style="margin-top: 10px;" hidden>
+                  <summary>一键复制 Frigate / Scrypted 接入配置模板</summary>
+                  <div class="model-tabs">
+                    <div class="field-block">
+                      <div class="row-between">
+                        <label>Frigate NVR (<code>config.yml</code> 片段)</label>
+                        <button type="button" class="btn btn-secondary btn-sm" id="btnCopyFrigateTpl">复制 Frigate 配置</button>
+                      </div>
+                      <pre class="install-log" id="preFrigateTpl" style="margin-top:6px;"></pre>
+                    </div>
+                    <div class="field-block">
+                      <div class="row-between">
+                        <label>Scrypted (<code>@scrypted/rtsp</code> 接入参考)</label>
+                        <button type="button" class="btn btn-secondary btn-sm" id="btnCopyScryptedTpl">复制 Scrypted 配置</button>
+                      </div>
+                      <pre class="install-log" id="preScryptedTpl" style="margin-top:6px;"></pre>
+                    </div>
+                  </div>
+                </details>
               </div>
             </section>
 
@@ -1733,6 +1789,190 @@
               </div>
 
               <div class="setting-group">
+                <div class="setting-row">
+                  <div class="setting-copy">
+                    <div class="setting-title">通用自定义 JSON Webhook</div>
+                    <div class="muted small">向自建服务、Home Assistant Webhook 或自动化工作流发送标准/自定义 JSON 告警（可选附带 Base64 抓拍图）。</div>
+                  </div>
+                  <label class="switch">
+                    <input type="checkbox" id="chkWebhookEnabled" />
+                    <span class="slider"></span>
+                  </label>
+                </div>
+                <div class="nested-options" id="wrapWebhookBody" hidden>
+                  <div class="grid-2col">
+                    <div class="field-block">
+                      <label for="inpWebhookUrl">Webhook 接收地址 (HTTP / HTTPS)</label>
+                      <div class="input-action-row">
+                        <input type="password" id="inpWebhookUrl" autocomplete="off" placeholder="https://example.com/api/webhook/usbcam" />
+                        <button class="btn btn-ghost btn-sm" id="btnToggleWebhookUrlVis" type="button">显示</button>
+                      </div>
+                    </div>
+                    <div class="field-block">
+                      <label for="inpWebhookToken">Bearer 认证令牌（可选）</label>
+                      <div class="input-action-row">
+                        <input type="password" id="inpWebhookToken" autocomplete="off" placeholder="留空不发 Authorization 头" />
+                        <button class="btn btn-ghost btn-sm" id="btnToggleWebhookTokenVis" type="button">显示</button>
+                      </div>
+                    </div>
+                  </div>
+                  <div class="field-block">
+                    <label for="inpWebhookTemplate">自定义 JSON 模板（可选，留空发送默认结构化 JSON）</label>
+                    <textarea id="inpWebhookTemplate" rows="3" placeholder='留空使用默认 JSON；支持变量 {{title}} {{message}} {{body}} {{event}} {{event_label}} {{camera_name}} {{device}} {{detail}} {{time}} {{timestamp}} {{image_base64}}'></textarea>
+                  </div>
+                  <div class="row-end">
+                    <button class="btn btn-secondary btn-sm" id="btnTestWebhook" type="button">发送 Webhook 测试</button>
+                  </div>
+                </div>
+              </div>
+
+              <div class="setting-group">
+                <div class="setting-row">
+                  <div class="setting-copy">
+                    <div class="setting-title">Bark 推送（iOS / macOS）</div>
+                    <div class="muted small">支持官方 <code>api.day.app</code> 或自建 Bark Server，可设时效性通知穿透专注模式。</div>
+                  </div>
+                  <label class="switch">
+                    <input type="checkbox" id="chkBarkEnabled" />
+                    <span class="slider"></span>
+                  </label>
+                </div>
+                <div class="nested-options" id="wrapBarkBody" hidden>
+                  <div class="grid-2col">
+                    <div class="field-block">
+                      <label for="inpBarkUrl">Bark 推送地址（含设备 Key）</label>
+                      <div class="input-action-row">
+                        <input type="password" id="inpBarkUrl" autocomplete="off" placeholder="https://api.day.app/你的BarkKey" />
+                        <button class="btn btn-ghost btn-sm" id="btnToggleBarkUrlVis" type="button">显示</button>
+                      </div>
+                    </div>
+                    <div class="field-block">
+                      <label for="selBarkLevel">提醒级别</label>
+                      <select id="selBarkLevel">
+                        <option value="active">即时提醒 (active)</option>
+                        <option value="timeSensitive">时效性通知 (timeSensitive)</option>
+                        <option value="passive">静默投递 (passive)</option>
+                      </select>
+                    </div>
+                  </div>
+                  <div class="row-end">
+                    <button class="btn btn-secondary btn-sm" id="btnTestBark" type="button">发送 Bark 测试</button>
+                  </div>
+                </div>
+              </div>
+
+              <div class="setting-group">
+                <div class="setting-row">
+                  <div class="setting-copy">
+                    <div class="setting-title">Ntfy 推送（Android / Web / 自建）</div>
+                    <div class="muted small">支持官方 <code>ntfy.sh</code> 或局域网自建 Ntfy Topic，开启附图时直传现场抓拍图片。</div>
+                  </div>
+                  <label class="switch">
+                    <input type="checkbox" id="chkNtfyEnabled" />
+                    <span class="slider"></span>
+                  </label>
+                </div>
+                <div class="nested-options" id="wrapNtfyBody" hidden>
+                  <div class="grid-2col">
+                    <div class="field-block">
+                      <label for="inpNtfyUrl">Ntfy Topic 地址</label>
+                      <div class="input-action-row">
+                        <input type="password" id="inpNtfyUrl" autocomplete="off" placeholder="https://ntfy.sh/你的专属Topic" />
+                        <button class="btn btn-ghost btn-sm" id="btnToggleNtfyUrlVis" type="button">显示</button>
+                      </div>
+                    </div>
+                    <div class="field-block">
+                      <label for="inpNtfyToken">Ntfy 访问令牌（可选，<code>tk_...</code>）</label>
+                      <div class="input-action-row">
+                        <input type="password" id="inpNtfyToken" autocomplete="off" placeholder="公开 Topic 留空；私有 Topic 填 Access Token" />
+                        <button class="btn btn-ghost btn-sm" id="btnToggleNtfyTokenVis" type="button">显示</button>
+                      </div>
+                    </div>
+                  </div>
+                  <div class="row-end">
+                    <button class="btn btn-secondary btn-sm" id="btnTestNtfy" type="button">发送 Ntfy 测试</button>
+                  </div>
+                </div>
+              </div>
+
+              <div class="setting-group">
+                <div class="setting-row">
+                  <div class="setting-copy">
+                    <div class="setting-title">每日定时多模态巡检简报</div>
+                    <div class="muted small">按设定时间汇总今日事件统计、存储预测与现场抓拍（多路摄像头自动合成拼图），可选调用 OpenAI 兼容多模态模型生成巡检摘要并推送至已启用渠道。</div>
+                  </div>
+                  <div class="row-end" style="gap: 10px;">
+                    <button class="btn btn-secondary btn-sm" id="btnSendBriefingNow" type="button">立即推送简报</button>
+                    <label class="switch">
+                      <input type="checkbox" id="chkBriefingEnabled" />
+                      <span class="slider"></span>
+                    </label>
+                  </div>
+                </div>
+                <div class="nested-options" id="wrapBriefingBody" hidden>
+                  <div class="grid-2col">
+                    <div class="field-block">
+                      <label for="inpBriefingTime">每日定时推送时间</label>
+                      <input type="time" id="inpBriefingTime" value="21:00" />
+                    </div>
+                    <div class="field-block" style="justify-content: flex-end;">
+                      <div class="check-pills">
+                        <label class="inline-check"><input type="checkbox" id="chkBriefingOnlyArmed" /> 仅在开启后台布防时定时推送</label>
+                        <label class="inline-check"><input type="checkbox" id="chkBriefingAttachSnap" checked /> 附带实时抓拍（多路自动拼图）</label>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div class="setting-row setting-row-sep">
+                    <div class="setting-copy">
+                      <div class="setting-title">接入多模态大模型生成 AI 巡检结论（可选）</div>
+                      <div class="muted small">兼容 OpenAI <code>/v1/chat/completions</code> 视觉接口（如 GPT-4o-mini / Qwen-VL / Gemini 兼容端点）；关闭或不可达时自动降级发送结构化统计简报。</div>
+                    </div>
+                    <label class="switch">
+                      <input type="checkbox" id="chkBriefingLlmEnabled" />
+                      <span class="slider"></span>
+                    </label>
+                  </div>
+
+                  <div class="nested-options" id="wrapBriefingLlmFields" hidden>
+                    <div class="grid-2col">
+                      <div class="field-block">
+                        <label for="inpBriefingLlmUrl">OpenAI 兼容接口地址</label>
+                        <input type="text" id="inpBriefingLlmUrl" autocomplete="off" placeholder="https://api.openai.com/v1/chat/completions" />
+                      </div>
+                      <div class="field-block">
+                        <label for="inpBriefingLlmModel">多模态模型名称</label>
+                        <input type="text" id="inpBriefingLlmModel" autocomplete="off" value="gpt-4o-mini" placeholder="gpt-4o-mini / qwen-vl-plus" />
+                      </div>
+                    </div>
+                    <div class="field-block">
+                      <label for="inpBriefingLlmKey">接口 API Key（本地免鉴权服务可留空）</label>
+                      <div class="input-action-row">
+                        <input type="password" id="inpBriefingLlmKey" autocomplete="off" placeholder="sk-..." />
+                        <button class="btn btn-ghost btn-sm" id="btnToggleBriefingKeyVis" type="button">显示</button>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <div class="setting-group">
+                <div class="setting-row">
+                  <div class="setting-copy">
+                    <div class="setting-title">当前浏览器桌面弹窗通知（PWA / 前台提醒）</div>
+                    <div class="muted small" id="browserNotifyDesc">打开监控台或将本站安装为桌面 PWA 应用时，触发移动侦测或 AI 识别将弹出系统原生通知（仅作用于当前浏览器设备，立即生效）。</div>
+                  </div>
+                  <div class="row-end" style="gap: 10px;">
+                    <span class="status-badge" id="browserNotifyBadge">未开启</span>
+                    <label class="switch">
+                      <input type="checkbox" id="chkBrowserNotify" />
+                      <span class="slider"></span>
+                    </label>
+                  </div>
+                </div>
+              </div>
+
+              <div class="setting-group">
                 <div class="row-between" style="flex-wrap: wrap; gap: 8px;">
                   <div class="row-between" style="gap: 8px;">
                     <span class="group-label" style="margin:0;">最近推送记录</span>
@@ -1861,6 +2101,100 @@
               </div>
             </section>
 
+            <!-- Section 7.5: Home Assistant MQTT Discovery -->
+            <section class="settings-panel card" id="sec-mqtt" hidden>
+              <div class="panel-head">
+                <div>
+                  <h2>Home Assistant 智能家居接入 (MQTT Discovery)</h2>
+                  <p class="muted small">纯标准库零依赖 MQTT 3.1.1 客户端：无需手写 YAML，连接 Mosquitto / EMQX 后自动注册布防开关、手动录像、抓拍按钮、最新画面实体与多类 AI/移动传感器。</p>
+                </div>
+                <span class="status-badge" id="mqttStatusBadge">未启用</span>
+              </div>
+
+              <div class="setting-group">
+                <div class="group-label">MQTT Broker 连接配置</div>
+                <div class="setting-row">
+                  <div class="setting-copy">
+                    <div class="setting-title">开启 Home Assistant MQTT 自动发现与双向联动</div>
+                    <div class="muted small" id="mqttRuntimeDesc">未启用时保持 0 后台线程与 0 网络开销；开启后支持 HA 离家自动布防、回家自动撤防。</div>
+                  </div>
+                  <label class="switch">
+                    <input type="checkbox" id="chkMqttEnabled" />
+                    <span class="slider"></span>
+                  </label>
+                </div>
+
+                <div class="nested-options" id="wrapMqttBody" hidden>
+                  <div class="grid-2col">
+                    <div class="field-block">
+                      <label for="inpMqttHost">MQTT Broker 地址</label>
+                      <input type="text" id="inpMqttHost" autocomplete="off" placeholder="如 192.168.1.10 或 127.0.0.1" />
+                    </div>
+                    <div class="field-block">
+                      <label for="numMqttPort">MQTT 端口</label>
+                      <input type="number" id="numMqttPort" min="1" max="65535" step="1" value="1883" />
+                    </div>
+                  </div>
+
+                  <div class="grid-2col">
+                    <div class="field-block">
+                      <label for="inpMqttUser">用户名（可选）</label>
+                      <input type="text" id="inpMqttUser" autocomplete="off" placeholder="匿名 Broker 可留空" />
+                    </div>
+                    <div class="field-block">
+                      <label for="inpMqttPass">密码（可选）</label>
+                      <div class="input-action-row">
+                        <input type="password" id="inpMqttPass" autocomplete="off" placeholder="MQTT 访问密码" />
+                        <button class="btn btn-ghost btn-sm" id="btnToggleMqttPassVis" type="button">显示</button>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div class="grid-2col">
+                    <div class="field-block">
+                      <label for="inpMqttTopicPrefix">状态与指令主题前缀</label>
+                      <input type="text" id="inpMqttTopicPrefix" autocomplete="off" value="usb_camera" placeholder="usb_camera" />
+                    </div>
+                    <div class="field-block">
+                      <label for="inpMqttDiscoveryPrefix">HA 自动发现前缀</label>
+                      <input type="text" id="inpMqttDiscoveryPrefix" autocomplete="off" value="homeassistant" placeholder="homeassistant" />
+                    </div>
+                  </div>
+
+                  <div class="setting-row setting-row-sep">
+                    <div class="setting-copy">
+                      <div class="setting-title">启用 TLS 加密连接 (MQTTS)</div>
+                      <div class="muted small">连接公网或启用 SSL 证书的 Broker 时开启（常用端口 8883）。</div>
+                    </div>
+                    <label class="switch">
+                      <input type="checkbox" id="chkMqttTls" />
+                      <span class="slider"></span>
+                    </label>
+                  </div>
+
+                  <div class="row-between" style="flex-wrap: wrap; gap: 8px; margin-top: 8px;">
+                    <span class="muted small" id="mqttMetaHint">设备标识：-</span>
+                    <button class="btn btn-secondary btn-sm" id="btnTestMqtt" type="button">测试 MQTT 连通性</button>
+                  </div>
+                </div>
+              </div>
+
+              <div class="setting-group">
+                <details class="collapsible-box" open>
+                  <summary>Home Assistant 离家自动布防 / 回家自动撤防 YAML 示例</summary>
+                  <div class="model-tabs">
+                    <div class="field-block">
+                      <div class="row-between">
+                        <label>复制到 Home Assistant <code>automations.yaml</code>（实体名以 HA「设备与服务 → MQTT」自动发现为准）</label>
+                        <button type="button" class="btn btn-secondary btn-sm" id="btnCopyHaAutomationTpl">复制自动化示例</button>
+                      </div>
+                      <pre class="install-log" id="preHaAutomationTpl" style="margin-top:6px;"></pre>
+                    </div>
+                  </div>
+                </details>
+              </div>
+            </section>
+
             <!-- Section 8: AI Agent Open Access -->
             <section class="settings-panel card" id="sec-agent" hidden>
               <div class="panel-head">
@@ -1976,7 +2310,7 @@
               </div>
 
               <div class="about-grid">
-                <div class="about-kv"><span>当前版本</span><strong id="aboutVersion">v2.5.2</strong></div>
+                <div class="about-kv"><span>当前版本</span><strong id="aboutVersion">v2.6.0</strong></div>
                 <div class="about-kv"><span>FFmpeg 引擎</span><strong id="aboutFfmpeg">-</strong></div>
                 <div class="about-kv"><span>当前视频编码器</span><strong id="aboutEncoder">-</strong></div>
                 <div class="about-kv"><span>当前访问账号</span><strong id="aboutUser">-</strong></div>
@@ -2165,6 +2499,6 @@
   </div>
 
   <div class="toast-container" id="toastContainer"></div>
-  <script type="module" src="app.js?v=2.5.2"></script>
+  <script type="module" src="app.js?v=2.6.0"></script>
 </body>
 </html>

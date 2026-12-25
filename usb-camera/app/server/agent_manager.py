@@ -608,7 +608,7 @@ class AgentToolExecutor:
                 {
                     "protocolVersion": "2024-11-05",
                     "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "fnos-usb-camera", "version": "2.5.2"},
+                    "serverInfo": {"name": "fnos-usb-camera", "version": "2.6.0"},
                 }
             )
         if method == "ping":
@@ -657,7 +657,7 @@ class AgentToolExecutor:
             "openapi": "3.0.3",
             "info": {
                 "title": "fnOS USB Camera Agent API",
-                "version": "2.5.2",
+                "version": "2.6.0",
                 "description": "面向个人 AI 助手与自动化系统的监控查询、抓拍及布防控制 OpenAPI。",
             },
             "servers": servers,

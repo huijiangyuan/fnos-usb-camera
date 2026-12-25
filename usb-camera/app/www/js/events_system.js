@@ -15,7 +15,13 @@ import {
   wireDialogDismissFallback,
   wireSecretToggle,
 } from "./core.js";
-import { loadStatus, resumeH264PreviewIfNeeded, stopH264Preview } from "./live.js";
+import {
+  loadStatus,
+  resumeH264PreviewIfNeeded,
+  sendGridVisibility,
+  stopH264Preview,
+  syncGridStreams,
+} from "./live.js";
 import {
   formatSessionMinutes,
   hideAuthLock,
@@ -294,11 +300,19 @@ export function bindSystemEvents({ onUnlocked } = {}) {
         state.ws.send(JSON.stringify({ type: "visibility", hidden: isHidden }));
       } catch (_e) {}
     }
+    sendGridVisibility(isHidden);
     if (isHidden) {
       state.hiddenAt = Date.now();
       stopH264Preview(false);
       return;
     }
+    const resumeLiveOnVisible = () => {
+      if (state.gridMode) {
+        if (!state.paused && state.activeTab === "live") syncGridStreams(false);
+      } else {
+        resumeH264PreviewIfNeeded();
+      }
+    };
     if (state.authEnabled) {
       if (!state.authUnlocked) return;
       if (state.authSessionMinutes <= 0) {
@@ -307,7 +321,7 @@ export function bindSystemEvents({ onUnlocked } = {}) {
           showAuthLock("");
           return;
         }
-        resumeH264PreviewIfNeeded();
+        resumeLiveOnVisible();
         return;
       }
       try {
@@ -319,12 +333,12 @@ export function bindSystemEvents({ onUnlocked } = {}) {
           showAuthLock("会话已过期，请重新输入 6 位数字密码");
         } else {
           await refreshMediaTicket();
-          resumeH264PreviewIfNeeded();
+          resumeLiveOnVisible();
         }
       } catch (_e) {}
       return;
     }
-    resumeH264PreviewIfNeeded();
+    resumeLiveOnVisible();
   });
 
   window.addEventListener("pageshow", (e) => {

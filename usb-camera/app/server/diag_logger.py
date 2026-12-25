@@ -44,6 +44,15 @@ _SENSITIVE_SETTING_KEYS = {
     "notify_feishu_app_secret",
     "notify_feishu_app_chat_id",
     "notify_feishu_bot_allowed_ids",
+    "notify_webhook_url",
+    "notify_webhook_token",
+    "notify_bark_url",
+    "notify_ntfy_url",
+    "notify_ntfy_token",
+    "briefing_llm_url",
+    "briefing_llm_api_key",
+    "mqtt_username",
+    "mqtt_password",
     "rtsp_username",
     "rtsp_password",
 }
@@ -63,10 +72,13 @@ _REDACT_REGEXES: list[tuple[re.Pattern[str], str]] = [
     ),
     (
         re.compile(
-            r'(?i)("(?:[a-z0-9_]*?(?:secret|password|password_hash|webhook|token|allowed_ids|chat_id))"\s*:\s*)"[^"]*"'
+            r'(?i)("(?:[a-z0-9_]*?(?:secret|password|password_hash|webhook|webhook_url|bark_url|ntfy_url|llm_url|api_key|token|allowed_ids|chat_id))"\s*:\s*)"[^"]*"'
         ),
         r'\1"[REDACTED]"',
     ),
+    (re.compile(r"\btk_[A-Za-z0-9]{12,}\b"), "tk_[REDACTED]"),
+    (re.compile(r"\bsk-[A-Za-z0-9_-]{12,}\b"), "sk-[REDACTED]"),
+    (re.compile(r"(?i)(https?://(?:api\.day\.app|ntfy\.sh)/)[^\s\"'/?#]+"), r"\1[REDACTED]"),
     (re.compile(r"\b(cli|oc|ou|on)_[A-Za-z0-9]{6,}\b"), r"\1_***"),
 ]
 
@@ -214,6 +226,7 @@ def build_diagnostic_report(ctx: Any, tail_lines: int = 250, app_version: str = 
     rtsp_st = streams.rtsp_manager.get_status(settings, cams)
     notify_st = streams.notifier.get_status(settings)
     feishu_bot_st = streams.feishu_bot.get_status()
+    mqtt_st = streams.mqtt_bridge.get_status(settings) if hasattr(streams, "mqtt_bridge") else {}
     agent_srv_st = ctx.agent_server.status() if getattr(ctx, "agent_server", None) else {}
     locs = storage.list_storage_locations()
     quota_st = storage.get_quota_stats()
@@ -326,6 +339,13 @@ def build_diagnostic_report(ctx: Any, tail_lines: int = 250, app_version: str = 
     bot_summary = {k: feishu_bot_st.get(k) for k in ("enabled", "configured", "running", "connected", "reconnect_count", "last_error")}
     sections.append(f"- 飞书长连接机器人: {sanitize_debug_text(json.dumps(bot_summary, ensure_ascii=False))}")
 
+    if mqtt_st:
+        mqtt_summary = {
+            k: mqtt_st.get(k)
+            for k in ("enabled", "configured", "connected", "tls", "entities_registered", "published_count", "received_cmd_count", "last_error")
+        }
+        sections.append(f"- Home Assistant MQTT: {sanitize_debug_text(json.dumps(mqtt_summary, ensure_ascii=False))}")
+
     loc_summary = {
         "active_record": {"id": storage.get_active_record_dir().id, "source": storage.get_active_record_dir().source, "writable": storage.get_active_record_dir().writable},
         "active_capture": {"id": storage.get_active_capture_dir().id, "source": storage.get_active_capture_dir().source, "writable": storage.get_active_capture_dir().writable},
@@ -340,7 +360,19 @@ def build_diagnostic_report(ctx: Any, tail_lines: int = 250, app_version: str = 
     sections.append("\n[5. 最近推送状态与记录 (最多 15 条)]")
     notify_meta = {
         k: notify_st.get(k)
-        for k in ("enabled", "channel_mode", "wecom_configured", "feishu_configured", "feishu_app_configured", "quiet_active", "sent_count", "failed_count")
+        for k in (
+            "enabled",
+            "channel_mode",
+            "wecom_configured",
+            "feishu_configured",
+            "feishu_app_configured",
+            "webhook_configured",
+            "bark_configured",
+            "ntfy_configured",
+            "quiet_active",
+            "sent_count",
+            "failed_count",
+        )
     }
     sections.append(f"- 推送概览: {json.dumps(notify_meta, ensure_ascii=False)}")
     hist = streams.notifier.query_history(offset=0, limit=15).get("items") or []

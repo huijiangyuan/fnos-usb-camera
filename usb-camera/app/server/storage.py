@@ -96,6 +96,20 @@ def validate_custom_path(path_str: str) -> tuple[bool, str, Path | None]:
     for forbidden in FORBIDDEN_CUSTOM_PREFIXES:
         if norm == forbidden or norm.startswith(forbidden + "/"):
             return False, f"禁止使用系统目录 {forbidden}", None
+    try:
+        resolved = str(Path(norm).resolve(strict=False))
+    except OSError:
+        resolved = norm
+    if resolved == "/":
+        return False, "不允许直接使用根目录 /", None
+    for forbidden in FORBIDDEN_CUSTOM_PREFIXES:
+        fb_real = os.path.realpath(forbidden)
+        if (
+            resolved == forbidden
+            or resolved.startswith(forbidden + "/")
+            or (fb_real != "/" and (resolved == fb_real or resolved.startswith(fb_real + "/")))
+        ):
+            return False, f"禁止使用指向系统目录 {forbidden} 的路径", None
     return True, "", Path(norm)
 
 
@@ -612,6 +626,8 @@ class StorageManager:
             "ai_filter_mode": "tag_only",  # tag_only | filter_record
             "ai_overlay_enabled": True,
             "ai_model_url": "",
+            "ai_provider": "auto",  # auto | cpu | openvino | cuda
+            "ai_input_size": 640,  # 320 | 416 | 512 | 640 (used when ONNX input is dynamic)
             # USB-to-RTSP / WebRTC (go2rtc) V2
             "rtsp_enabled": False,
             "rtsp_port": 8554,
@@ -675,6 +691,35 @@ class StorageManager:
             "notify_feishu_app_receive_type": "chat_id",  # chat_id | open_id
             "notify_feishu_bot_enabled": False,
             "notify_feishu_bot_allowed_ids": "",
+            # Extended Notification Channels (V5)
+            "notify_webhook_enabled": False,
+            "notify_webhook_url": "",
+            "notify_webhook_token": "",
+            "notify_webhook_template": "",
+            "notify_bark_enabled": False,
+            "notify_bark_url": "",
+            "notify_bark_level": "active",  # active | timeSensitive | passive
+            "notify_ntfy_enabled": False,
+            "notify_ntfy_url": "",
+            "notify_ntfy_token": "",
+            # Daily Multimodal Inspection Briefing (V5.3)
+            "briefing_enabled": False,
+            "briefing_time": "21:00",
+            "briefing_only_armed": False,
+            "briefing_attach_snapshot": True,
+            "briefing_llm_enabled": False,
+            "briefing_llm_url": "",
+            "briefing_llm_api_key": "",
+            "briefing_llm_model": "gpt-4o-mini",
+            # Home Assistant MQTT Discovery (V5.1)
+            "mqtt_enabled": False,
+            "mqtt_host": "",
+            "mqtt_port": 1883,
+            "mqtt_tls": False,
+            "mqtt_username": "",
+            "mqtt_password": "",
+            "mqtt_topic_prefix": "usb_camera",
+            "mqtt_discovery_prefix": "homeassistant",
             # Agent Open Access (MCP + OpenAPI) V4
             "agent_api_enabled": False,
             "agent_api_port": 8556,
@@ -698,9 +743,44 @@ class StorageManager:
         defaults["motion_roi_mask"] = _normalize_roi_mask(defaults.get("motion_roi_mask"))
         defaults["motion_roi_polygons"] = _normalize_roi_polygons(defaults.get("motion_roi_polygons"))
         defaults["motion_roi_invert"] = bool(defaults.get("motion_roi_invert", False))
-        from notifier import normalize_hhmm, normalize_merge_window_sec, normalize_notify_events
+        from ai_detector import normalize_ai_input_size, normalize_ai_provider
+        from notifier import VALID_BARK_LEVELS, normalize_hhmm, normalize_merge_window_sec, normalize_notify_events
 
+        defaults["ai_provider"] = normalize_ai_provider(defaults.get("ai_provider"))
+        defaults["ai_input_size"] = normalize_ai_input_size(defaults.get("ai_input_size"), 640)
         defaults["notify_events"] = normalize_notify_events(defaults.get("notify_events"))
+        defaults["notify_webhook_enabled"] = bool(defaults.get("notify_webhook_enabled", False))
+        defaults["notify_webhook_url"] = str(defaults.get("notify_webhook_url") or "").strip()[:1000]
+        defaults["notify_webhook_token"] = str(defaults.get("notify_webhook_token") or "").strip()[:500]
+        defaults["notify_webhook_template"] = str(defaults.get("notify_webhook_template") or "").strip()[:4000]
+        defaults["notify_bark_enabled"] = bool(defaults.get("notify_bark_enabled", False))
+        defaults["notify_bark_url"] = str(defaults.get("notify_bark_url") or "").strip()[:1000]
+        if defaults.get("notify_bark_level") not in VALID_BARK_LEVELS:
+            defaults["notify_bark_level"] = "active"
+        defaults["notify_ntfy_enabled"] = bool(defaults.get("notify_ntfy_enabled", False))
+        defaults["notify_ntfy_url"] = str(defaults.get("notify_ntfy_url") or "").strip()[:1000]
+        defaults["notify_ntfy_token"] = str(defaults.get("notify_ntfy_token") or "").strip()[:500]
+        defaults["briefing_enabled"] = bool(defaults.get("briefing_enabled", False))
+        defaults["briefing_time"] = normalize_hhmm(defaults.get("briefing_time"), "21:00")
+        defaults["briefing_only_armed"] = bool(defaults.get("briefing_only_armed", False))
+        defaults["briefing_attach_snapshot"] = bool(defaults.get("briefing_attach_snapshot", True))
+        defaults["briefing_llm_enabled"] = bool(defaults.get("briefing_llm_enabled", False))
+        defaults["briefing_llm_url"] = str(defaults.get("briefing_llm_url") or "").strip()[:1000]
+        defaults["briefing_llm_api_key"] = str(defaults.get("briefing_llm_api_key") or "").strip()[:500]
+        defaults["briefing_llm_model"] = str(defaults.get("briefing_llm_model") or "gpt-4o-mini").strip()[:120] or "gpt-4o-mini"
+        from mqtt_bridge import normalize_mqtt_host, sanitize_mqtt_prefix
+
+        defaults["mqtt_enabled"] = bool(defaults.get("mqtt_enabled", False))
+        defaults["mqtt_host"] = normalize_mqtt_host(defaults.get("mqtt_host"))
+        try:
+            defaults["mqtt_port"] = max(1, min(65535, int(defaults.get("mqtt_port", 1883) or 1883)))
+        except (TypeError, ValueError):
+            defaults["mqtt_port"] = 1883
+        defaults["mqtt_tls"] = bool(defaults.get("mqtt_tls", False))
+        defaults["mqtt_username"] = str(defaults.get("mqtt_username") or "").strip()[:128]
+        defaults["mqtt_password"] = str(defaults.get("mqtt_password") or "")[:256]
+        defaults["mqtt_topic_prefix"] = sanitize_mqtt_prefix(defaults.get("mqtt_topic_prefix"), "usb_camera")
+        defaults["mqtt_discovery_prefix"] = sanitize_mqtt_prefix(defaults.get("mqtt_discovery_prefix"), "homeassistant")
         defaults["notify_merge_window_sec"] = normalize_merge_window_sec(defaults.get("notify_merge_window_sec"))
         try:
             raw_min_free = float(defaults.get("ops_alert_min_free_gb", 5.0) or 0.0)
@@ -788,9 +868,16 @@ class StorageManager:
                 self._settings["hw_accel_backend"] = "auto"
             if self._settings.get("ai_filter_mode") not in ("tag_only", "filter_record"):
                 self._settings["ai_filter_mode"] = "tag_only"
-            from ai_detector import normalize_ai_targets, normalize_tripwire_line
+            from ai_detector import (
+                normalize_ai_input_size,
+                normalize_ai_provider,
+                normalize_ai_targets,
+                normalize_tripwire_line,
+            )
 
             self._settings["ai_targets"] = normalize_ai_targets(self._settings.get("ai_targets"))
+            self._settings["ai_provider"] = normalize_ai_provider(self._settings.get("ai_provider"))
+            self._settings["ai_input_size"] = normalize_ai_input_size(self._settings.get("ai_input_size"), 640)
             self._settings["ai_custom_classes"] = str(self._settings.get("ai_custom_classes") or "").strip()[:1000]
             try:
                 self._settings["ai_dwell_sec"] = max(0, min(300, int(float(self._settings.get("ai_dwell_sec", 0) or 0))))
@@ -799,9 +886,45 @@ class StorageManager:
             self._settings["ai_tripwire_enabled"] = bool(self._settings.get("ai_tripwire_enabled", False))
             self._settings["ai_tripwire_line"] = normalize_tripwire_line(self._settings.get("ai_tripwire_line"))
 
-            from notifier import normalize_hhmm, normalize_merge_window_sec, normalize_notify_events
+            from notifier import VALID_BARK_LEVELS, normalize_hhmm, normalize_merge_window_sec, normalize_notify_events
 
             self._settings["notify_enabled"] = bool(self._settings.get("notify_enabled", False))
+            self._settings["notify_webhook_enabled"] = bool(self._settings.get("notify_webhook_enabled", False))
+            self._settings["notify_webhook_url"] = str(self._settings.get("notify_webhook_url") or "").strip()[:1000]
+            self._settings["notify_webhook_token"] = str(self._settings.get("notify_webhook_token") or "").strip()[:500]
+            self._settings["notify_webhook_template"] = str(self._settings.get("notify_webhook_template") or "").strip()[:4000]
+            self._settings["notify_bark_enabled"] = bool(self._settings.get("notify_bark_enabled", False))
+            self._settings["notify_bark_url"] = str(self._settings.get("notify_bark_url") or "").strip()[:1000]
+            if self._settings.get("notify_bark_level") not in VALID_BARK_LEVELS:
+                self._settings["notify_bark_level"] = "active"
+            self._settings["notify_ntfy_enabled"] = bool(self._settings.get("notify_ntfy_enabled", False))
+            self._settings["notify_ntfy_url"] = str(self._settings.get("notify_ntfy_url") or "").strip()[:1000]
+            self._settings["notify_ntfy_token"] = str(self._settings.get("notify_ntfy_token") or "").strip()[:500]
+            self._settings["briefing_enabled"] = bool(self._settings.get("briefing_enabled", False))
+            self._settings["briefing_time"] = normalize_hhmm(self._settings.get("briefing_time"), "21:00")
+            self._settings["briefing_only_armed"] = bool(self._settings.get("briefing_only_armed", False))
+            self._settings["briefing_attach_snapshot"] = bool(self._settings.get("briefing_attach_snapshot", True))
+            self._settings["briefing_llm_enabled"] = bool(self._settings.get("briefing_llm_enabled", False))
+            self._settings["briefing_llm_url"] = str(self._settings.get("briefing_llm_url") or "").strip()[:1000]
+            self._settings["briefing_llm_api_key"] = str(self._settings.get("briefing_llm_api_key") or "").strip()[:500]
+            self._settings["briefing_llm_model"] = (
+                str(self._settings.get("briefing_llm_model") or "gpt-4o-mini").strip()[:120] or "gpt-4o-mini"
+            )
+            from mqtt_bridge import normalize_mqtt_host, sanitize_mqtt_prefix
+
+            self._settings["mqtt_enabled"] = bool(self._settings.get("mqtt_enabled", False))
+            self._settings["mqtt_host"] = normalize_mqtt_host(self._settings.get("mqtt_host"))
+            try:
+                self._settings["mqtt_port"] = max(1, min(65535, int(self._settings.get("mqtt_port", 1883) or 1883)))
+            except (TypeError, ValueError):
+                self._settings["mqtt_port"] = 1883
+            self._settings["mqtt_tls"] = bool(self._settings.get("mqtt_tls", False))
+            self._settings["mqtt_username"] = str(self._settings.get("mqtt_username") or "").strip()[:128]
+            self._settings["mqtt_password"] = str(self._settings.get("mqtt_password") or "")[:256]
+            self._settings["mqtt_topic_prefix"] = sanitize_mqtt_prefix(self._settings.get("mqtt_topic_prefix"), "usb_camera")
+            self._settings["mqtt_discovery_prefix"] = sanitize_mqtt_prefix(
+                self._settings.get("mqtt_discovery_prefix"), "homeassistant"
+            )
             self._settings["notify_events"] = normalize_notify_events(self._settings.get("notify_events"))
             if self._settings.get("notify_channel_mode") not in ("all", "first_success"):
                 self._settings["notify_channel_mode"] = "all"

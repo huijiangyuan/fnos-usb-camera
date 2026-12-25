@@ -6,6 +6,7 @@ import {
   askConfirmAsync,
   copyTextWithFeedback,
   formatBytes,
+  safeSaveBrowserNotify,
   state,
   toast,
   wireSecretToggle,
@@ -22,8 +23,10 @@ import {
   markSectionDirty,
   renderAiStatus,
   renderAllSettings,
+  renderBrowserNotifyUi,
   renderGpuSection,
   renderMotionScopedFields,
+  renderMqttStatus,
   renderQuotaStats,
   renderRecordingScopedFields,
   renderRtspStatus,
@@ -436,11 +439,16 @@ export function bindSettingsEvents() {
         body: JSON.stringify({ device: dev }),
       });
       const dets = res.detections || [];
+      const extraMeta = [
+        res.provider ? res.provider.replace(/ExecutionProvider$/, "") : "",
+        Array.isArray(res.input_size) && res.input_size.length === 2 ? `${res.input_size[0]}×${res.input_size[1]}` : "",
+      ].filter(Boolean).join(" · ");
+      const metaPart = extraMeta ? ` · ${extraMeta}` : "";
       if (dets.length === 0) {
-        $("aiTestResultText").textContent = `推理完成 (${res.ms} ms)：当前画面未检测到人形或宠物`;
+        $("aiTestResultText").textContent = `推理完成 (${res.ms} ms${metaPart})：当前画面未检测到目标`;
       } else {
         const summary = dets.map((d) => `${d.label}(${Math.round(d.score * 100)}%)`).join("、");
-        $("aiTestResultText").textContent = `推理完成 (${res.ms} ms)：识别到 ${summary}`;
+        $("aiTestResultText").textContent = `推理完成 (${res.ms} ms${metaPart})：识别到 ${summary}`;
       }
     } catch (err) {
       $("aiTestResultText").textContent = `测试失败: ${err.message}`;
@@ -485,11 +493,24 @@ export function bindSettingsEvents() {
       toast(`重启失败: ${err.message}`, "err");
     }
   });
+  $("btnCopyFrigateTpl")?.addEventListener("click", () => {
+    copyTextWithFeedback($("preFrigateTpl")?.textContent || "", "Frigate 配置模板");
+  });
+  $("btnCopyScryptedTpl")?.addEventListener("click", () => {
+    copyTextWithFeedback($("preScryptedTpl")?.textContent || "", "Scrypted 配置模板");
+  });
   // Settings Section 6: V3 Active Alert Push
   wireSecretToggle("btnToggleWecomVis", "inpWecomWebhook");
   wireSecretToggle("btnToggleFeishuVis", "inpFeishuWebhook");
   wireSecretToggle("btnToggleFeishuSecretVis", "inpFeishuSecret");
   wireSecretToggle("btnToggleFeishuAppSecretVis", "inpFeishuAppSecret");
+  wireSecretToggle("btnToggleWebhookUrlVis", "inpWebhookUrl");
+  wireSecretToggle("btnToggleWebhookTokenVis", "inpWebhookToken");
+  wireSecretToggle("btnToggleBarkUrlVis", "inpBarkUrl");
+  wireSecretToggle("btnToggleNtfyUrlVis", "inpNtfyUrl");
+  wireSecretToggle("btnToggleNtfyTokenVis", "inpNtfyToken");
+  wireSecretToggle("btnToggleBriefingKeyVis", "inpBriefingLlmKey");
+  wireSecretToggle("btnToggleMqttPassVis", "inpMqttPass");
 
   $("chkNotifyEnabled")?.addEventListener("change", (e) => {
     if ($("wrapNotifyOptions")) $("wrapNotifyOptions").hidden = !e.target.checked;
@@ -533,6 +554,88 @@ export function bindSettingsEvents() {
   });
   $("chkFeishuBotEnabled")?.addEventListener("change", (e) => {
     if ($("wrapFeishuBotBody")) $("wrapFeishuBotBody").hidden = !e.target.checked;
+  });
+  $("chkWebhookEnabled")?.addEventListener("change", (e) => {
+    if ($("wrapWebhookBody")) $("wrapWebhookBody").hidden = !e.target.checked && !($("inpWebhookUrl")?.value || "").trim();
+  });
+  $("chkBarkEnabled")?.addEventListener("change", (e) => {
+    if ($("wrapBarkBody")) $("wrapBarkBody").hidden = !e.target.checked && !($("inpBarkUrl")?.value || "").trim();
+  });
+  $("chkNtfyEnabled")?.addEventListener("change", (e) => {
+    if ($("wrapNtfyBody")) $("wrapNtfyBody").hidden = !e.target.checked && !($("inpNtfyUrl")?.value || "").trim();
+  });
+  $("chkBriefingEnabled")?.addEventListener("change", (e) => {
+    if ($("wrapBriefingBody")) {
+      $("wrapBriefingBody").hidden =
+        !e.target.checked && !Boolean($("chkBriefingLlmEnabled")?.checked) && !($("inpBriefingLlmUrl")?.value || "").trim();
+    }
+  });
+  $("chkBriefingLlmEnabled")?.addEventListener("change", (e) => {
+    if ($("wrapBriefingLlmFields")) $("wrapBriefingLlmFields").hidden = !e.target.checked;
+  });
+  $("chkMqttEnabled")?.addEventListener("change", (e) => {
+    if ($("wrapMqttBody")) $("wrapMqttBody").hidden = !e.target.checked && !($("inpMqttHost")?.value || "").trim();
+  });
+  $("btnCopyHaAutomationTpl")?.addEventListener("click", () => {
+    copyTextWithFeedback($("preHaAutomationTpl")?.textContent || "", "Home Assistant 自动化示例");
+  });
+  $("btnTestMqtt")?.addEventListener("click", async (e) => {
+    const btn = e.currentTarget;
+    const orig = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = "测试中...";
+    try {
+      const res = await apiJson("/api/mqtt/test", {
+        method: "POST",
+        body: JSON.stringify({
+          mqtt_host: ($("inpMqttHost")?.value || "").trim(),
+          mqtt_port: Number($("numMqttPort")?.value || 1883),
+          mqtt_tls: Boolean($("chkMqttTls")?.checked),
+          mqtt_username: ($("inpMqttUser")?.value || "").trim(),
+          mqtt_password: $("inpMqttPass")?.value || "",
+        }),
+      });
+      if (res.mqtt) renderMqttStatus(res.mqtt);
+      toast(res.message || "MQTT 连接测试成功", "ok");
+    } catch (err) {
+      toast(`MQTT 测试失败: ${err.message}`, "err");
+    } finally {
+      btn.disabled = false;
+      btn.textContent = orig;
+    }
+  });
+  $("chkBrowserNotify")?.addEventListener("change", async (e) => {
+    const want = Boolean(e.target.checked);
+    if (!want) {
+      safeSaveBrowserNotify(false);
+      renderBrowserNotifyUi();
+      toast("已关闭当前浏览器桌面弹窗通知");
+      return;
+    }
+    if (typeof Notification === "undefined") {
+      e.target.checked = false;
+      renderBrowserNotifyUi();
+      toast("当前浏览器访问环境不支持系统通知（需 HTTPS 或 localhost）", "warn");
+      return;
+    }
+    let perm = Notification.permission;
+    if (perm === "default") {
+      try {
+        perm = await Notification.requestPermission();
+      } catch (_err) {
+        perm = Notification.permission;
+      }
+    }
+    if (perm !== "granted") {
+      e.target.checked = false;
+      safeSaveBrowserNotify(false);
+      renderBrowserNotifyUi();
+      toast("浏览器通知权限未开启，请在地址栏网站权限中允许通知", "warn");
+      return;
+    }
+    safeSaveBrowserNotify(true);
+    renderBrowserNotifyUi();
+    toast("已开启当前浏览器桌面告警通知", "ok");
   });
   $("selFeishuAppChatPicker")?.addEventListener("change", (e) => {
     if (e.target.value && $("inpFeishuAppChatId")) {
@@ -587,6 +690,24 @@ export function bindSettingsEvents() {
       notify_feishu_app_chat_id: ($("inpFeishuAppChatId")?.value || "").trim(),
       notify_feishu_bot_enabled: Boolean($("chkFeishuBotEnabled")?.checked),
       notify_feishu_bot_allowed_ids: ($("inpFeishuBotAllowedIds")?.value || "").trim(),
+      notify_webhook_enabled: Boolean($("chkWebhookEnabled")?.checked),
+      notify_webhook_url: ($("inpWebhookUrl")?.value || "").trim(),
+      notify_webhook_token: ($("inpWebhookToken")?.value || "").trim(),
+      notify_webhook_template: ($("inpWebhookTemplate")?.value || "").trim(),
+      notify_bark_enabled: Boolean($("chkBarkEnabled")?.checked),
+      notify_bark_url: ($("inpBarkUrl")?.value || "").trim(),
+      notify_bark_level: $("selBarkLevel")?.value || "active",
+      notify_ntfy_enabled: Boolean($("chkNtfyEnabled")?.checked),
+      notify_ntfy_url: ($("inpNtfyUrl")?.value || "").trim(),
+      notify_ntfy_token: ($("inpNtfyToken")?.value || "").trim(),
+      briefing_enabled: Boolean($("chkBriefingEnabled")?.checked),
+      briefing_time: $("inpBriefingTime")?.value || "21:00",
+      briefing_only_armed: Boolean($("chkBriefingOnlyArmed")?.checked),
+      briefing_attach_snapshot: $("chkBriefingAttachSnap") ? $("chkBriefingAttachSnap").checked : true,
+      briefing_llm_enabled: Boolean($("chkBriefingLlmEnabled")?.checked),
+      briefing_llm_url: ($("inpBriefingLlmUrl")?.value || "").trim(),
+      briefing_llm_model: ($("inpBriefingLlmModel")?.value || "").trim() || "gpt-4o-mini",
+      briefing_llm_api_key: ($("inpBriefingLlmKey")?.value || "").trim(),
       notify_history_retention_days: Number($("selNotifyHistoryRetention")?.value || 7),
     };
   };
@@ -759,6 +880,8 @@ export function bindSettingsEvents() {
         ai_tripwire_enabled: twEnabled,
         ai_tripwire_line: twLine,
         ai_confidence: Number($("rngAiConfidence").value || 0.45),
+        ai_provider: $("selAiProvider")?.value || "auto",
+        ai_input_size: Number($("selAiInputSize")?.value || 640),
         ai_filter_mode: mode,
       });
       toast("AI 识别配置已保存");
@@ -783,6 +906,30 @@ export function bindSettingsEvents() {
     } else if (sec === "notify") {
       await saveSettingsPatch(collectNotifyPatch());
       toast("报警与飞书设置已保存");
+      await loadStatus(true);
+    } else if (sec === "mqtt") {
+      const mqttEnabled = Boolean($("chkMqttEnabled")?.checked);
+      const mqttHost = ($("inpMqttHost")?.value || "").trim();
+      const mqttPort = Number($("numMqttPort")?.value || 1883);
+      if (mqttEnabled && !mqttHost) {
+        toast("开启 Home Assistant 接入前请填写 MQTT Broker 地址", "warn");
+        return false;
+      }
+      if (!Number.isInteger(mqttPort) || mqttPort < 1 || mqttPort > 65535) {
+        toast("MQTT 端口须为 1 - 65535 之间的整数", "warn");
+        return false;
+      }
+      await saveSettingsPatch({
+        mqtt_enabled: mqttEnabled,
+        mqtt_host: mqttHost,
+        mqtt_port: mqttPort,
+        mqtt_tls: Boolean($("chkMqttTls")?.checked),
+        mqtt_username: ($("inpMqttUser")?.value || "").trim(),
+        mqtt_password: $("inpMqttPass")?.value || "",
+        mqtt_topic_prefix: ($("inpMqttTopicPrefix")?.value || "").trim() || "usb_camera",
+        mqtt_discovery_prefix: ($("inpMqttDiscoveryPrefix")?.value || "").trim() || "homeassistant",
+      });
+      toast("Home Assistant MQTT 设置已保存");
       await loadStatus(true);
     } else if (sec === "agent") {
       const portVal = Number($("numAgentApiPort")?.value || 8556);
@@ -814,6 +961,7 @@ export function bindSettingsEvents() {
       target.id === "selAgentTokenScope" ||
       target.id === "selFeishuAppChatPicker" ||
       target.id === "chkAgentEmbedNewSecret" ||
+      target.id === "chkBrowserNotify" ||
       target.id === "selDebugLogLines" ||
       target.id === "chkDebugLogEnabled"
     ) return;
@@ -910,6 +1058,13 @@ export function bindSettingsEvents() {
           feishu_app_secret: ($("inpFeishuAppSecret")?.value || "").trim(),
           feishu_app_chat_id: ($("inpFeishuAppChatId")?.value || "").trim(),
           feishu_app_receive_type: $("selFeishuAppReceiveType")?.value || "chat_id",
+          webhook_url: ($("inpWebhookUrl")?.value || "").trim(),
+          webhook_token: ($("inpWebhookToken")?.value || "").trim(),
+          webhook_template: ($("inpWebhookTemplate")?.value || "").trim(),
+          bark_url: ($("inpBarkUrl")?.value || "").trim(),
+          bark_level: $("selBarkLevel")?.value || "active",
+          ntfy_url: ($("inpNtfyUrl")?.value || "").trim(),
+          ntfy_token: ($("inpNtfyToken")?.value || "").trim(),
         }),
       });
       if (res.notify) renderNotifyStatus(res.notify, true);
@@ -926,6 +1081,31 @@ export function bindSettingsEvents() {
   $("btnTestWecom").addEventListener("click", (e) => runNotifyTest("wecom", e.currentTarget));
   $("btnTestFeishu").addEventListener("click", (e) => runNotifyTest("feishu", e.currentTarget));
   $("btnTestFeishuApp")?.addEventListener("click", (e) => runNotifyTest("feishu_app", e.currentTarget));
+  $("btnTestWebhook")?.addEventListener("click", (e) => runNotifyTest("webhook", e.currentTarget));
+  $("btnTestBark")?.addEventListener("click", (e) => runNotifyTest("bark", e.currentTarget));
+  $("btnTestNtfy")?.addEventListener("click", (e) => runNotifyTest("ntfy", e.currentTarget));
+  $("btnSendBriefingNow")?.addEventListener("click", async (e) => {
+    const btnEl = e.currentTarget;
+    const origText = btnEl.textContent;
+    btnEl.disabled = true;
+    btnEl.textContent = "生成中...";
+    try {
+      const draft = collectNotifyPatch();
+      const res = await apiJson("/api/notify/briefing", {
+        method: "POST",
+        body: JSON.stringify(draft),
+      });
+      if (res.notify) renderNotifyStatus(res.notify, true);
+      const msg = (res.results || []).map((r) => r.message).filter(Boolean).join("；") || "巡检简报已发送";
+      toast(msg, res.all_ok === false ? "warn" : "ok");
+    } catch (err) {
+      toast(`简报推送失败: ${err.message}`, "err");
+      loadStatus(false);
+    } finally {
+      btnEl.disabled = false;
+      btnEl.textContent = origText;
+    }
+  });
   $("btnRefreshNotify").addEventListener("click", () => loadStatus(true));
   $("btnClearNotifyHistory")?.addEventListener("click", () => {
     askConfirm("清理推送记录", "确定清空全部已保存的报警推送历史与成功/失败计数吗？", async () => {

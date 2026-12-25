@@ -12,12 +12,15 @@ import {
 import { refreshRoiBackground, renderRoiCanvas } from "./roi.js";
 import { loadTimeline } from "./timeline.js";
 import {
+  connectWs,
   disconnectWs,
   exitMobileLandscapeFs,
   loadStatus,
   resumeH264PreviewIfNeeded,
+  stopGridStreams,
   stopH264Preview,
   stopLiveAudio,
+  syncGridStreams,
   syncPreviewSensitivityUi,
   updateLiveDockFromSettings,
   updateRuntimePill,
@@ -39,7 +42,13 @@ export function switchTab(tab) {
   if (tab !== "live") {
     stopLiveAudio();
     stopH264Preview(false);
+    if (state.gridMode) stopGridStreams(false);
+  } else if (state.gridMode) {
+    if (!state.paused && state.authUnlocked) syncGridStreams(false);
   } else {
+    if (!state.ws && !state.paused && state.authUnlocked && state.selectedDevice && state.cameras.length > 0) {
+      connectWs();
+    }
     resumeH264PreviewIfNeeded();
   }
   if (tab === "timeline") {
@@ -461,6 +470,17 @@ export function renderAllSettings(data) {
   if ($("numTripwireY2")) $("numTripwireY2").value = Math.round((twLine[1][1] ?? 0.5) * 100);
   $("rngAiConfidence").value = st.ai_confidence ?? 0.45;
   $("valAiConfidence").textContent = String(st.ai_confidence ?? 0.45);
+  if ($("selAiProvider")) $("selAiProvider").value = st.ai_provider || "auto";
+  if ($("selAiInputSize")) {
+    const szStr = String(st.ai_input_size ?? 640);
+    if (![...$("selAiInputSize").options].some((o) => o.value === szStr)) {
+      const opt = document.createElement("option");
+      opt.value = szStr;
+      opt.textContent = `${szStr} × ${szStr}`;
+      $("selAiInputSize").appendChild(opt);
+    }
+    $("selAiInputSize").value = szStr;
+  }
   const aiMode = st.ai_filter_mode || "tag_only";
   const aiRadio = document.querySelector(`input[name="aiFilterMode"][value="${aiMode}"]`);
   if (aiRadio) aiRadio.checked = true;
@@ -556,6 +576,31 @@ export function renderAllSettings(data) {
   if ($("chkFeishuBotEnabled")) $("chkFeishuBotEnabled").checked = Boolean(st.notify_feishu_bot_enabled);
   if ($("inpFeishuBotAllowedIds")) $("inpFeishuBotAllowedIds").value = st.notify_feishu_bot_allowed_ids || "";
   if ($("wrapFeishuBotBody")) $("wrapFeishuBotBody").hidden = !st.notify_feishu_bot_enabled;
+  if ($("chkWebhookEnabled")) $("chkWebhookEnabled").checked = Boolean(st.notify_webhook_enabled);
+  if ($("inpWebhookUrl")) $("inpWebhookUrl").value = st.notify_webhook_url || "";
+  if ($("inpWebhookToken")) $("inpWebhookToken").value = st.notify_webhook_token || "";
+  if ($("inpWebhookTemplate")) $("inpWebhookTemplate").value = st.notify_webhook_template || "";
+  if ($("wrapWebhookBody")) $("wrapWebhookBody").hidden = !st.notify_webhook_enabled && !(st.notify_webhook_url || "").trim();
+  if ($("chkBarkEnabled")) $("chkBarkEnabled").checked = Boolean(st.notify_bark_enabled);
+  if ($("inpBarkUrl")) $("inpBarkUrl").value = st.notify_bark_url || "";
+  if ($("selBarkLevel")) $("selBarkLevel").value = st.notify_bark_level || "active";
+  if ($("wrapBarkBody")) $("wrapBarkBody").hidden = !st.notify_bark_enabled && !(st.notify_bark_url || "").trim();
+  if ($("chkNtfyEnabled")) $("chkNtfyEnabled").checked = Boolean(st.notify_ntfy_enabled);
+  if ($("inpNtfyUrl")) $("inpNtfyUrl").value = st.notify_ntfy_url || "";
+  if ($("inpNtfyToken")) $("inpNtfyToken").value = st.notify_ntfy_token || "";
+  if ($("wrapNtfyBody")) $("wrapNtfyBody").hidden = !st.notify_ntfy_enabled && !(st.notify_ntfy_url || "").trim();
+  const briefOn = Boolean(st.briefing_enabled);
+  const briefLlmOn = Boolean(st.briefing_llm_enabled);
+  if ($("chkBriefingEnabled")) $("chkBriefingEnabled").checked = briefOn;
+  if ($("inpBriefingTime")) $("inpBriefingTime").value = st.briefing_time || "21:00";
+  if ($("chkBriefingOnlyArmed")) $("chkBriefingOnlyArmed").checked = Boolean(st.briefing_only_armed);
+  if ($("chkBriefingAttachSnap")) $("chkBriefingAttachSnap").checked = st.briefing_attach_snapshot !== false;
+  if ($("chkBriefingLlmEnabled")) $("chkBriefingLlmEnabled").checked = briefLlmOn;
+  if ($("inpBriefingLlmUrl")) $("inpBriefingLlmUrl").value = st.briefing_llm_url || "";
+  if ($("inpBriefingLlmModel")) $("inpBriefingLlmModel").value = st.briefing_llm_model || "gpt-4o-mini";
+  if ($("inpBriefingLlmKey")) $("inpBriefingLlmKey").value = st.briefing_llm_api_key || "";
+  if ($("wrapBriefingBody")) $("wrapBriefingBody").hidden = !briefOn && !briefLlmOn && !(st.briefing_llm_url || "").trim();
+  if ($("wrapBriefingLlmFields")) $("wrapBriefingLlmFields").hidden = !briefLlmOn;
   const retSel = $("selNotifyHistoryRetention");
   if (retSel) {
     const retDays = String(st.notify_history_retention_days ?? data.notify?.retention_days ?? 7);
@@ -569,6 +614,20 @@ export function renderAllSettings(data) {
   }
   renderNotifyStatus(data.notify || {}, true);
   renderFeishuBotStatus(data.feishu_bot || {});
+  renderBrowserNotifyUi();
+
+  // 6.5 Home Assistant MQTT Discovery
+  const mqttOn = Boolean(st.mqtt_enabled);
+  if ($("chkMqttEnabled")) $("chkMqttEnabled").checked = mqttOn;
+  if ($("inpMqttHost")) $("inpMqttHost").value = st.mqtt_host || "";
+  if ($("numMqttPort")) $("numMqttPort").value = st.mqtt_port ?? 1883;
+  if ($("chkMqttTls")) $("chkMqttTls").checked = Boolean(st.mqtt_tls);
+  if ($("inpMqttUser")) $("inpMqttUser").value = st.mqtt_username || "";
+  if ($("inpMqttPass")) $("inpMqttPass").value = st.mqtt_password || "";
+  if ($("inpMqttTopicPrefix")) $("inpMqttTopicPrefix").value = st.mqtt_topic_prefix || "usb_camera";
+  if ($("inpMqttDiscoveryPrefix")) $("inpMqttDiscoveryPrefix").value = st.mqtt_discovery_prefix || "homeassistant";
+  if ($("wrapMqttBody")) $("wrapMqttBody").hidden = !mqttOn && !(st.mqtt_host || "").trim();
+  renderMqttStatus(data.mqtt || {});
 
   // 7. AI Agent Open Access
   if ($("chkAgentApiEnabled")) $("chkAgentApiEnabled").checked = Boolean(st.agent_api_enabled);
@@ -703,10 +762,104 @@ export function setUnlockMode(legacy) {
   }
 }
 
+export function renderBrowserNotifyUi() {
+  const chk = $("chkBrowserNotify");
+  const badge = $("browserNotifyBadge");
+  const desc = $("browserNotifyDesc");
+  if (!chk || !badge) return;
+  if (typeof Notification === "undefined") {
+    chk.checked = false;
+    badge.textContent = "环境不支持";
+    badge.className = "status-badge";
+    if (desc) {
+      desc.textContent = "当前访问地址非安全上下文（HTTP 局域网需通过 HTTPS 反代、FN Connect 或 localhost 访问方可调用系统通知）。";
+    }
+    return;
+  }
+  const perm = Notification.permission;
+  const active = Boolean(state.browserNotifyEnabled && perm === "granted");
+  chk.checked = active;
+  if (active) {
+    badge.textContent = "本机已启用";
+    badge.className = "status-badge ok";
+  } else if (perm === "denied") {
+    badge.textContent = "权限已禁";
+    badge.className = "status-badge warn";
+  } else {
+    badge.textContent = "未开启";
+    badge.className = "status-badge";
+  }
+}
+
+export function renderMqttStatus(mqtt = {}) {
+  const badge = $("mqttStatusBadge");
+  const desc = $("mqttRuntimeDesc");
+  const meta = $("mqttMetaHint");
+  const pre = $("preHaAutomationTpl");
+  const nodeId = mqtt.node_id || "fnos_usbcam";
+  const prefix = mqtt.topic_prefix || $("inpMqttTopicPrefix")?.value?.trim() || "usb_camera";
+
+  if (badge) {
+    if (!mqtt.enabled) {
+      badge.textContent = "未启用";
+      badge.className = "status-badge";
+    } else if (mqtt.connected) {
+      badge.textContent = "已连接";
+      badge.className = "status-badge ok";
+    } else if (mqtt.last_error) {
+      badge.textContent = "连接异常";
+      badge.className = "status-badge err";
+    } else {
+      badge.textContent = "连接中";
+      badge.className = "status-badge warn";
+    }
+  }
+  if (desc) {
+    if (!mqtt.enabled) {
+      desc.textContent = "未启用时保持 0 后台线程与 0 网络开销；开启后支持 HA 离家自动布防、回家自动撤防。";
+    } else if (mqtt.connected) {
+      desc.textContent = `已连接 ${mqtt.broker || ""} · 已自动注册 ${mqtt.entities_registered ?? 0} 个 HA 实体 · 累计上报 ${mqtt.published_count ?? 0} 条 / 接收指令 ${mqtt.received_cmd_count ?? 0} 条`;
+    } else if (mqtt.last_error) {
+      desc.textContent = `连接失败（自动重连中）：${mqtt.last_error}`;
+    } else {
+      desc.textContent = `正在连接 MQTT Broker ${mqtt.broker || ""}...`;
+    }
+  }
+  if (meta) {
+    meta.textContent = `节点标识：${nodeId} · 可用性主题：${prefix}/availability · 布防指令：${prefix}/cmd/arming`;
+  }
+  if (pre) {
+    pre.textContent = [
+      "- alias: 飞牛 USB 摄像头 · 全家离家自动开启后台布防",
+      "  trigger:",
+      "    - platform: state",
+      "      entity_id: zone.home",
+      '      to: "0"',
+      "  action:",
+      "    - service: mqtt.publish",
+      "      data:",
+      `        topic: "${prefix}/cmd/arming"`,
+      '        payload: "ON"',
+      "",
+      "- alias: 飞牛 USB 摄像头 · 回家自动撤防省电",
+      "  trigger:",
+      "    - platform: numeric_state",
+      "      entity_id: zone.home",
+      "      above: 0",
+      "  action:",
+      "    - service: mqtt.publish",
+      "      data:",
+      `        topic: "${prefix}/cmd/arming"`,
+      '        payload: "OFF"',
+    ].join("\n");
+  }
+}
+
 export function showAuthLock(errMsg = "") {
   state.authUnlocked = false;
   state.unlockPin = "";
   state.unlockBusy = false;
+  stopGridStreams(false);
   disconnectWs();
   if (state.mobileFsActive) exitMobileLandscapeFs();
   const ov = $("authLockOverlay");
@@ -817,8 +970,9 @@ export function renderAiStatus(ai) {
   } else if (ai.venv_exists) {
     badge.textContent = ai.ready ? "全部就绪" : "运行时就绪";
     badge.className = ai.ready ? "status-badge ready" : "status-badge busy";
+    const provSuffix = ai.active_provider ? ` · ${ai.active_provider}` : "";
     desc.textContent = ai.running_pid
-      ? `运行时 (${ai.runtime_size_mb || 0} MB) · 推理常驻 PID ${ai.running_pid}`
+      ? `运行时 (${ai.runtime_size_mb || 0} MB) · 推理常驻 PID ${ai.running_pid}${provSuffix}`
       : `onnxruntime 已安装 (${ai.runtime_size_mb || 0} MB) · 当前按需待机 0 内存`;
     btnInstall.textContent = "重装/修复运行时";
     btnInstall.disabled = false;
@@ -843,7 +997,10 @@ export function renderAiStatus(ai) {
   }
 
   if (ai.model_exists) {
-    modelDesc.textContent = `已加载 ONNX 模型 (${ai.model_size_mb} MB)，可直接识别或更换模型`;
+    const dimTxt = Array.isArray(ai.input_size) && ai.input_size.length === 2
+      ? ` · 输入 ${ai.input_size[0]}×${ai.input_size[1]}${ai.dynamic_input ? " (动态)" : " (固定)"}`
+      : "";
+    modelDesc.textContent = `已加载 ONNX 模型 (${ai.model_size_mb} MB)${dimTxt}，可直接识别或更换模型`;
   } else {
     modelDesc.textContent = "尚未提供 .onnx 模型文件：请选择下方 URL 下载、本地上传或路径导入";
   }
@@ -935,8 +1092,10 @@ export function renderRtspStatus(rtsp) {
   }
   list.innerHTML = "";
   const streams = rtsp.streams || [];
+  const tplDetails = $("detailsRtspTemplates");
   if (streams.length === 0) {
     list.innerHTML = '<div class="muted small">暂未检测到 USB 摄像头设备</div>';
+    if (tplDetails) tplDetails.hidden = true;
     return;
   }
   streams.forEach((s) => {
@@ -965,6 +1124,40 @@ export function renderRtspStatus(rtsp) {
     });
     list.appendChild(card);
   });
+
+  if (tplDetails) {
+    tplDetails.hidden = false;
+    const authOn = Boolean($("chkRtspAuth")?.checked ?? state.statusPayload?.settings?.rtsp_auth_enabled);
+    const withAuthPlaceholder = (rawUrl) =>
+      authOn ? String(rawUrl || "").replace(/^rtsp:\/\//i, "rtsp://<RTSP_USER>:<RTSP_PASSWORD>@") : String(rawUrl || "");
+    const frigateLines = ["cameras:"];
+    streams.forEach((s, idx) => {
+      const key = String(s.path || `usbcam${idx}`).replace(/[^A-Za-z0-9_-]/g, "_") || `usbcam${idx}`;
+      frigateLines.push(
+        `  ${key}:`,
+        "    enabled: true",
+        "    ffmpeg:",
+        "      inputs:",
+        `        - path: ${withAuthPlaceholder(s.url)}`,
+        "          roles:",
+        "            - detect",
+        "            - record",
+        "    detect:",
+        "      enabled: true"
+      );
+    });
+    const scryptedObj = {
+      plugin: "@scrypted/rtsp",
+      note: authOn ? "已开启拉流认证，请将 <RTSP_USER>:<RTSP_PASSWORD> 替换为实际账号密码" : "在 Scrypted 安装 RTSP Camera 插件后按以下参数添加摄像头",
+      cameras: streams.map((s) => ({
+        name: `${s.camera_name || "USB 摄像头"} (${s.device})`,
+        rtspUrl: withAuthPlaceholder(s.url),
+        rtspTransport: "tcp",
+      })),
+    };
+    if ($("preFrigateTpl")) $("preFrigateTpl").textContent = frigateLines.join("\n");
+    if ($("preScryptedTpl")) $("preScryptedTpl").textContent = JSON.stringify(scryptedObj, null, 2);
+  }
 }
 
 export function scheduleRtspPoll() {

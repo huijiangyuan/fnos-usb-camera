@@ -40,6 +40,26 @@ def normalize_ai_targets(raw: Any) -> list[str]:
     return out or ["person"]
 
 
+VALID_AI_PROVIDERS = ("auto", "cpu", "openvino", "cuda")
+
+
+def normalize_ai_provider(raw: Any) -> str:
+    val = str(raw or "auto").strip().lower()
+    return val if val in VALID_AI_PROVIDERS else "auto"
+
+
+def normalize_ai_input_size(raw: Any, fallback: int = 640) -> int:
+    try:
+        if isinstance(raw, bool):
+            raise ValueError("bool not allowed")
+        val = int(float(raw))
+    except (TypeError, ValueError, OverflowError):
+        return fallback
+    if val <= 0:
+        return fallback
+    return max(160, min(1280, int(round(val / 32.0)) * 32))
+
+
 def parse_custom_classes(raw: str) -> dict[str, list[str]]:
     """Parse user-entered custom ONNX class mapping lines (``id:tag:label`` or ``id:label``)."""
     text = str(raw or "").strip()
@@ -286,9 +306,22 @@ class AiManager:
 
         self._lock = threading.Lock()
         self._proc: subprocess.Popen[bytes] | None = None
+        self._preferred_provider = "auto"
+        self._preferred_input_size = 640
+        self._worker_meta: dict[str, Any] = {}
         self._installing = False
         self._install_log: list[str] = []
         self._install_error = ""
+
+    def configure(self, provider: str = "auto", input_size: int = 640) -> None:
+        p = normalize_ai_provider(provider)
+        sz = normalize_ai_input_size(input_size, 640)
+        with self._lock:
+            if (p, sz) != (self._preferred_provider, self._preferred_input_size):
+                self._preferred_provider = p
+                self._preferred_input_size = sz
+                self._worker_meta = {}
+                self._stop_worker_locked()
 
     def is_ready(self) -> bool:
         return (
@@ -315,6 +348,12 @@ class AiManager:
                 "install_error": self._install_error,
                 "install_log": list(self._install_log[-25:]),
                 "running_pid": pid,
+                "preferred_provider": self._preferred_provider,
+                "preferred_input_size": self._preferred_input_size,
+                "active_provider": str(self._worker_meta.get("active_provider") or ""),
+                "available_providers": list(self._worker_meta.get("available_providers") or []),
+                "input_size": list(self._worker_meta.get("input_size") or []),
+                "dynamic_input": self._worker_meta.get("dynamic_input"),
             }
 
     def _log(self, msg: str) -> None:
@@ -379,6 +418,7 @@ class AiManager:
             _validate_onnx_header(bytes(head_sample))
             with self._lock:
                 self._stop_worker_locked()
+                self._worker_meta = {}
                 os.replace(tmp_model, self.model_path)
         finally:
             if tmp_model.exists():
@@ -468,6 +508,7 @@ class AiManager:
             _validate_onnx_header(bytes(head_sample))
             with self._lock:
                 self._stop_worker_locked()
+                self._worker_meta = {}
                 os.replace(tmp_model, self.model_path)
         finally:
             if tmp_model.exists():
@@ -495,6 +536,7 @@ class AiManager:
             shutil.copyfile(src, tmp_model)
             with self._lock:
                 self._stop_worker_locked()
+                self._worker_meta = {}
                 os.replace(tmp_model, self.model_path)
         finally:
             if tmp_model.exists():
@@ -505,6 +547,7 @@ class AiManager:
         """Stop any active AI worker and remove ai-venv and downloaded/uploaded models."""
         with self._lock:
             self._stop_worker_locked()
+            self._worker_meta = {}
             freed = _dir_size_bytes(self.venv_dir) + _dir_size_bytes(self.model_dir)
             shutil.rmtree(self.venv_dir, ignore_errors=True)
             shutil.rmtree(self.model_dir, ignore_errors=True)
@@ -519,7 +562,16 @@ class AiManager:
             return self._proc
 
         proc = subprocess.Popen(
-            [str(self.ai_python), str(self.worker_script), "--model", str(self.model_path)],
+            [
+                str(self.ai_python),
+                str(self.worker_script),
+                "--model",
+                str(self.model_path),
+                "--provider",
+                self._preferred_provider,
+                "--imgsz",
+                str(self._preferred_input_size),
+            ],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -532,6 +584,17 @@ class AiManager:
             err = (proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else "")[:400]
             proc.kill()
             raise RuntimeError(f"AI worker 启动失败: {err}")
+        try:
+            ready_obj = json.loads(ready_line)
+        except Exception:
+            ready_obj = {}
+        if isinstance(ready_obj, dict) and ready_obj.get("ready"):
+            self._worker_meta = {
+                "active_provider": str(ready_obj.get("provider") or ""),
+                "available_providers": list(ready_obj.get("available_providers") or []),
+                "input_size": list(ready_obj.get("input_size") or []),
+                "dynamic_input": ready_obj.get("dynamic_input"),
+            }
         self._proc = proc
         return proc
 

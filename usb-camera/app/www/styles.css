@@ -268,6 +268,39 @@ code {
   color: var(--text);
 }
 
+.layout-switch {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  gap: 2px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  flex-shrink: 0;
+}
+
+.layout-btn {
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 12px;
+  font-weight: 600;
+  padding: 4px 8px;
+  border-radius: 6px;
+  cursor: pointer;
+  line-height: 1.2;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+
+.layout-btn:hover {
+  color: var(--text);
+}
+
+.layout-btn.active {
+  background: var(--primary);
+  color: #fff;
+}
+
 .runtime-pill {
   padding: 5px 11px;
   border-radius: 999px;
@@ -526,6 +559,100 @@ code {
   justify-content: center;
   background: #020408;
   overflow: hidden;
+}
+
+.grid-viewport {
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-auto-rows: minmax(0, 1fr);
+  gap: 8px;
+  padding: 8px;
+  background: #03050a;
+  overflow: auto;
+}
+
+.grid-tile {
+  position: relative;
+  min-width: 0;
+  min-height: 140px;
+  background: #080c14;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  outline: none;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.grid-tile:hover,
+.grid-tile:focus-visible {
+  border-color: rgba(96, 165, 250, 0.75);
+  box-shadow: 0 0 0 1px rgba(59, 130, 246, 0.35);
+}
+
+.grid-tile-canvas {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
+  background: #000;
+}
+
+.grid-tile-hud {
+  position: absolute;
+  top: 8px;
+  left: 8px;
+  right: 8px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  pointer-events: none;
+}
+
+.grid-tile-title {
+  max-width: 68%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: rgba(8, 13, 24, 0.76);
+  backdrop-filter: blur(6px);
+  border: 1px solid rgba(148, 163, 184, 0.22);
+  color: #f1f5f9;
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.grid-tile-badge {
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.78);
+  border: 1px solid rgba(148, 163, 184, 0.25);
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.grid-tile-badge.is-live {
+  border-color: rgba(16, 185, 129, 0.45);
+  background: rgba(6, 78, 59, 0.72);
+  color: #6ee7b7;
+}
+
+.grid-tile-badge.is-rec {
+  border-color: rgba(239, 68, 68, 0.55);
+  background: rgba(127, 29, 29, 0.82);
+  color: #fecaca;
 }
 
 .stage-transform-wrap {
@@ -3043,6 +3170,16 @@ dialog.lightbox-dialog {
     aspect-ratio: 16 / 9;
     overflow: hidden;
     border-radius: var(--radius-md) var(--radius-md) 0 0;
+  }
+  .grid-viewport {
+    width: 100%;
+    height: auto;
+    min-height: 220px;
+    border-radius: var(--radius-md);
+  }
+  .grid-tile {
+    min-height: 110px;
+    aspect-ratio: 16 / 9;
   }
   .stage-transform-wrap {
     width: 100%;

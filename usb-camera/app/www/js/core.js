@@ -100,6 +100,22 @@ export function safeSavePreviewMode(mode) {
   } catch (_e) {}
 }
 
+export function safeReadBrowserNotify() {
+  try {
+    return localStorage.getItem("usbcam_browser_notify") === "1";
+  } catch (_e) {
+    return false;
+  }
+}
+
+export function safeSaveBrowserNotify(enabled) {
+  state.browserNotifyEnabled = Boolean(enabled);
+  try {
+    if (enabled) localStorage.setItem("usbcam_browser_notify", "1");
+    else localStorage.removeItem("usbcam_browser_notify");
+  } catch (_e) {}
+}
+
 export const todayDateStr = () => {
   const d = new Date();
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
@@ -203,7 +219,6 @@ export const state = {
   confirmCallback: null,
   confirmCancelCallback: null,
   confirmExtraCallback: null,
-  confirmToken: 0,
   settingsDirtySections: new Set(),
   settingsSaving: false,
   updateInfo: null,
@@ -221,11 +236,16 @@ export const state = {
   lastNotifyData: null,
   lastDebugReport: "",
   lastDebugFilename: "",
+  gridMode: false,
+  gridTiles: new Map(),
+  browserNotifyEnabled: safeReadBrowserNotify(),
+  lastBrowserNotifyTs: 0,
+  swRegistration: null,
 };
 
 export const HISTORY_COLLAPSED_LIMIT = 5;
 
-export const SAVEABLE_SECTIONS = new Set(["storage", "recording", "gpu", "motion", "ai", "rtsp", "notify", "agent"]);
+export const SAVEABLE_SECTIONS = new Set(["storage", "recording", "gpu", "motion", "ai", "rtsp", "notify", "mqtt", "agent"]);
 
 export const SECTION_TITLES = {
   storage: "存储路径",
@@ -235,6 +255,7 @@ export const SECTION_TITLES = {
   ai: "AI 识别",
   rtsp: "RTSP 推流",
   notify: "报警与飞书",
+  mqtt: "Home Assistant",
   agent: "Agent 访问",
 };
 
@@ -459,7 +480,6 @@ export function askConfirm(title, message, onConfirm, opts = {}) {
     extraBtn.hidden = !hasExtra;
     extraBtn.textContent = hasExtra ? opts.extraLabel : "";
   }
-  state.confirmToken = (state.confirmToken || 0) + 1;
   state.confirmCallback = onConfirm;
   state.confirmCancelCallback = typeof opts.onCancel === "function" ? opts.onCancel : null;
   state.confirmExtraCallback = typeof opts.onExtra === "function" ? opts.onExtra : null;

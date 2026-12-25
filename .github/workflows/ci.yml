@@ -34,7 +34,7 @@ jobs:
 
       - name: Check frontend JavaScript syntax & DOM consistency
         run: |
-          for f in usb-camera/app/www/app.js usb-camera/app/www/js/*.js; do
+          for f in usb-camera/app/www/app.js usb-camera/app/www/sw.js usb-camera/app/www/js/*.js; do
             node --check "$f"
           done
           python3 - <<'EOF'

@@ -5204,7 +5204,7 @@ class TestAuditRegressions(unittest.TestCase):
         out_buf = io.BytesIO()
         fake_stdout = types.SimpleNamespace(buffer=out_buf)
 
-        def fake_run(_sess, _inp, jpeg_bytes, _conf, _targets, custom_map=None):
+        def fake_run(_sess, _inp, jpeg_bytes, _conf, _targets, custom_map=None, **_kwargs):
             seen_payloads.append(jpeg_bytes)
             return {"ok": True, "detections": [], "tags": [], "ms": 1}
 
@@ -5217,7 +5217,7 @@ class TestAuditRegressions(unittest.TestCase):
             mod.main()
 
         lines = [json.loads(line) for line in out_buf.getvalue().decode("utf-8").splitlines() if line.strip()]
-        self.assertEqual(lines[0], {"ready": True})
+        self.assertTrue(lines[0]["ready"])
         self.assertFalse(lines[1]["ok"])
         self.assertTrue(lines[2]["ok"])
         self.assertEqual(seen_payloads, [good_payload])
@@ -5680,6 +5680,840 @@ class TestAuditRegressions(unittest.TestCase):
         os.utime(orphan_th, (old_mtime, old_mtime))
         st.enforce_quota(force=True, override_max_days=7, override_max_gb=0, dry_run=True)
         self.assertTrue(orphan_th.exists())
+
+
+class TestV5BatchAAiAndNotifyExtensions(unittest.TestCase):
+    def _load_ai_worker_with_mocks(self, fake_ort):
+        import importlib.util
+        import types
+
+        fake_np = types.ModuleType("numpy")
+        fake_pil = types.ModuleType("PIL")
+        fake_pil_img = types.ModuleType("PIL.Image")
+        fake_pil.Image = fake_pil_img
+        worker_path = Path(__file__).resolve().parent.parent / "usb-camera" / "app" / "server" / "ai_worker.py"
+        spec = importlib.util.spec_from_file_location("ai_worker_v5_test_mod", worker_path)
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        with mock.patch.dict(
+            sys.modules,
+            {"onnxruntime": fake_ort, "numpy": fake_np, "PIL": fake_pil, "PIL.Image": fake_pil_img},
+        ):
+            spec.loader.exec_module(mod)
+        return mod
+
+    def test_ai_worker_provider_selection_fallback_and_dynamic_input_hw(self) -> None:
+        import types
+
+        fake_ort = types.ModuleType("onnxruntime")
+        fake_ort.SessionOptions = mock.MagicMock
+        mod = self._load_ai_worker_with_mocks(fake_ort)
+
+        avail = ["OpenVINOExecutionProvider", "CPUExecutionProvider"]
+        self.assertEqual(mod.select_execution_providers(avail, "auto"), ["OpenVINOExecutionProvider", "CPUExecutionProvider"])
+        self.assertEqual(mod.select_execution_providers(avail, "cpu"), ["CPUExecutionProvider"])
+        self.assertEqual(mod.select_execution_providers(avail, "cuda"), ["CPUExecutionProvider"])
+        self.assertEqual(
+            mod.select_execution_providers(["CUDAExecutionProvider", "OpenVINOExecutionProvider"], "auto"),
+            ["CUDAExecutionProvider", "OpenVINOExecutionProvider", "CPUExecutionProvider"],
+        )
+
+        self.assertEqual(mod.resolve_input_hw([1, 3, 320, 320], 640), (320, 320, False))
+        self.assertEqual(mod.resolve_input_hw([1, 3, 384, 640], 320), (384, 640, False))
+        self.assertEqual(mod.resolve_input_hw([1, 3, "height", "width"], 416), (416, 416, True))
+        self.assertEqual(mod.resolve_input_hw(["batch", 3, None, None], 300), (288, 288, True))
+
+        # Verify automatic fallback to CPUExecutionProvider when OpenVINO fails at Session init
+        init_calls: list[list[str]] = []
+
+        def fake_session_ctor(_model, sess_options=None, providers=None):
+            init_calls.append(list(providers or []))
+            if "OpenVINOExecutionProvider" in (providers or []):
+                raise RuntimeError("OpenVINO plugin load error")
+            sess = mock.MagicMock()
+            sess.get_providers.return_value = ["CPUExecutionProvider"]
+            sess.get_inputs.return_value = [types.SimpleNamespace(name="images", shape=[1, 3, "h", "w"])]
+            return sess
+
+        fake_ort.get_available_providers = lambda: ["OpenVINOExecutionProvider", "CPUExecutionProvider"]
+        fake_ort.InferenceSession = fake_session_ctor
+        fake_stdin = types.SimpleNamespace(buffer=io.BytesIO(b'{"cmd":"quit"}\n'))
+        out_buf = io.BytesIO()
+        fake_stdout = types.SimpleNamespace(buffer=out_buf)
+        with (
+            mock.patch.object(mod.sys, "argv", ["ai_worker.py", "--model", "m.onnx", "--provider", "openvino", "--imgsz", "320"]),
+            mock.patch.object(mod.sys, "stdin", fake_stdin),
+            mock.patch.object(mod.sys, "stdout", fake_stdout),
+        ):
+            mod.main()
+
+        self.assertEqual(len(init_calls), 2)
+        self.assertEqual(init_calls[0], ["OpenVINOExecutionProvider", "CPUExecutionProvider"])
+        self.assertEqual(init_calls[1], ["CPUExecutionProvider"])
+        ready = json.loads(out_buf.getvalue().decode("utf-8").strip())
+        self.assertTrue(ready["ready"])
+        self.assertEqual(ready["provider"], "CPUExecutionProvider")
+        self.assertEqual(ready["input_size"], [320, 320])
+        self.assertTrue(ready["dynamic_input"])
+
+        # AiManager.configure restarts active worker when provider or input_size changes
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        mgr = ai_detector.AiManager(data_var=Path(tmp.name))
+        fake_proc = mock.MagicMock()
+        fake_proc.poll.return_value = None
+        fake_proc.stdin = io.BytesIO()
+        mgr._proc = fake_proc
+        mgr.configure(provider="openvino", input_size=416)
+        self.assertIsNone(mgr._proc)
+        st_info = mgr.get_status()
+        self.assertEqual(st_info["preferred_provider"], "openvino")
+        self.assertEqual(st_info["preferred_input_size"], 416)
+
+    def test_custom_webhook_template_escaping_and_ssrf_guards(self) -> None:
+        # Block loopback, link-local metadata, and embedded credentials
+        for bad_url in (
+            "http://127.0.0.1:1984/api/webrtc",
+            "http://localhost:8080/hook",
+            "http://169.254.169.254/latest/meta-data",
+            "http://[::1]:9000/hook",
+            "https://user:secret@example.com/hook",
+            "ftp://example.com/hook",
+        ):
+            ok, _err = notifier.validate_custom_notify_url(bad_url, "Webhook")
+            self.assertFalse(ok, f"should block {bad_url}")
+
+        # Allow LAN and public HTTPS webhooks
+        self.assertTrue(notifier.validate_custom_notify_url("http://192.168.31.50:8123/api/webhook/cam", "Webhook")[0])
+        self.assertTrue(notifier.validate_custom_notify_url("https://api.day.app/MyDeviceKey", "Bark", require_path=True)[0])
+        self.assertFalse(notifier.validate_custom_notify_url("https://api.day.app/", "Bark", require_path=True)[0])
+
+        # DNS resolving to loopback is blocked before opening socket
+        with mock.patch("notifier.socket.getaddrinfo", return_value=[(2, 1, 6, "", ("127.0.0.1", 80))]):
+            ok_dns, _st, _txt, err_dns = notifier._send_safe_http("http://evil.example.com/hook", "POST", b"{}", {})
+            self.assertFalse(ok_dns)
+            self.assertIn("回环", err_dns)
+
+        # Template rendering safely escapes quotes, newlines, and backslashes without breaking JSON
+        tpl = '{"msg": "{{title}}: {{detail}}", "cam": "{{camera_name}}", "ts": {{timestamp}}, "img": "{{image_base64}}"}'
+        ok_tpl, rendered, err_tpl = notifier.render_webhook_payload(
+            tpl,
+            title='告警 "测试"',
+            lines=["line1"],
+            event_kind="ai_person",
+            camera_name="门口\\A",
+            device="/dev/video0",
+            detail='发现 "人形"\n停留 5s',
+            jpeg_bytes=b"\xff\xd8JPG\xff\xd9",
+        )
+        self.assertTrue(ok_tpl, err_tpl)
+        assert rendered is not None
+        self.assertIn('"人形"\n停留 5s', rendered["msg"])
+        self.assertEqual(rendered["cam"], "门口\\A")
+        self.assertEqual(rendered["img"], base64.b64encode(b"\xff\xd8JPG\xff\xd9").decode("ascii"))
+
+        ok_bad, _, _ = notifier.render_webhook_payload("{broken json", title="t", lines=[], event_kind="test", camera_name="c", device="", detail="")
+        self.assertFalse(ok_bad)
+
+    def test_bark_ntfy_webhook_delivery_and_sanitization(self) -> None:
+        captured_calls: list[tuple[str, str, bytes, dict[str, str]]] = []
+
+        def fake_safe_http(url: str, method: str, body: bytes, headers: dict[str, str], timeout: float = 10.0):
+            captured_calls.append((url, method, body, dict(headers)))
+            # Verify all HTTP header keys/values are pure ASCII (prevents http.client Latin-1 UnicodeEncodeError)
+            for hk, hv in headers.items():
+                hk.encode("ascii")
+                hv.encode("ascii")
+            if "ntfy.example.com/no_attach" in url and method == "PUT":
+                return False, 413, "attachment too large", "HTTP 413"
+            if "bark.example.com" in url:
+                return True, 200, '{"code": 200, "message": "success"}', ""
+            return True, 200, '{"ok": true}', ""
+
+        with mock.patch("notifier._send_safe_http", side_effect=fake_safe_http):
+            r_wh = notifier.send_custom_webhook(
+                "https://hook.example.com/ingest",
+                "sec_tok_123",
+                "",
+                title="人形告警",
+                lines=["- 摄像头：前门"],
+                event_kind="ai_person",
+                camera_name="前门",
+                device="/dev/video0",
+                detail="置信度 91%",
+                jpeg_bytes=b"\xff\xd8SNAP\xff\xd9",
+            )
+            self.assertTrue(r_wh["ok"])
+            self.assertTrue(r_wh["image_sent"])
+            self.assertEqual(captured_calls[-1][3]["Authorization"], "Bearer sec_tok_123")
+
+            r_bark = notifier.send_bark("https://bark.example.com/devKey999/", "timeSensitive", "门前移动", ["- 详情：测试"])
+            self.assertTrue(r_bark["ok"])
+            bark_body = json.loads(captured_calls[-1][2].decode("utf-8"))
+            self.assertEqual(bark_body["level"], "timeSensitive")
+
+            # Ntfy PUT image succeeds
+            r_ntfy_img = notifier.send_ntfy(
+                "https://ntfy.example.com/my_cam",
+                "tk_abcdefghijkl1234",
+                "AI 检测到车辆",
+                ["- 摄像头：车库"],
+                event_kind="ai_vehicle",
+                jpeg_bytes=b"\xff\xd8CAR\xff\xd9",
+            )
+            self.assertTrue(r_ntfy_img["ok"])
+            self.assertTrue(r_ntfy_img["image_sent"])
+            self.assertEqual(captured_calls[-1][1], "PUT")
+
+            # Ntfy PUT rejected (413) -> auto degrades to text POST
+            r_ntfy_fb = notifier.send_ntfy(
+                "https://ntfy.example.com/no_attach",
+                "",
+                "AI 检测到包裹",
+                ["- 摄像头：门口"],
+                event_kind="ai_package",
+                jpeg_bytes=b"\xff\xd8PKG\xff\xd9",
+            )
+            self.assertTrue(r_ntfy_fb["ok"])
+            self.assertFalse(r_ntfy_fb["image_sent"])
+            self.assertEqual(captured_calls[-1][1], "POST")
+
+        # Verify diag_logger redacts new secret keys and tokens
+        for key in ("notify_webhook_url", "notify_webhook_token", "notify_bark_url", "notify_ntfy_url", "notify_ntfy_token"):
+            self.assertIn(key, diag_logger._SENSITIVE_SETTING_KEYS)
+        scrubbed = diag_logger.sanitize_debug_text(
+            '{"notify_bark_url": "https://api.day.app/secretKey", "notify_ntfy_url": "https://ntfy.sh/privTopic"} tk_secretToken123456'
+        )
+        self.assertNotIn("secretKey", scrubbed)
+        self.assertNotIn("privTopic", scrubbed)
+        self.assertNotIn("tk_secretToken123456", scrubbed)
+
+    def test_validate_custom_path_blocks_symlink_to_forbidden_dir(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        link_path = Path(tmp.name) / "etc_escape"
+        os.symlink("/etc", link_path)
+        ok, err, _ = storage.validate_custom_path(str(link_path))
+        self.assertFalse(ok)
+        self.assertIn("/etc", err)
+        ok2, err2, _ = storage.validate_custom_path(str(link_path / "passwd"))
+        self.assertFalse(ok2)
+        self.assertIn("/etc", err2)
+
+
+class TestV5BatchBDailyBriefing(unittest.TestCase):
+    def test_briefing_contact_sheet_and_schedule_dedup(self) -> None:
+        from datetime import datetime
+        import shutil
+        import briefing
+
+        # Single frame returns verbatim; non-existent ffmpeg binary falls back gracefully to primary frame
+        f1 = b"\xff\xd8FRAME1\xff\xd9"
+        f2 = b"\xff\xd8FRAME2\xff\xd9"
+        self.assertEqual(briefing.stitch_contact_sheet("/nonexistent/ffmpeg", []), b"")
+        self.assertEqual(briefing.stitch_contact_sheet("/nonexistent/ffmpeg", [f1]), f1)
+        self.assertEqual(briefing.stitch_contact_sheet("/nonexistent/ffmpeg", [f1, f2]), f1)
+
+        ff_bin = shutil.which("ffmpeg")
+        if ff_bin:
+            # Generate two real 64x36 JPEGs and verify 2-up and 3-up stitched output
+            def make_jpeg(color: str) -> bytes:
+                p = subprocess.run(
+                    [
+                        ff_bin,
+                        "-hide_banner",
+                        "-loglevel",
+                        "error",
+                        "-f",
+                        "lavfi",
+                        "-i",
+                        f"color=c={color}:s=64x36:d=1",
+                        "-frames:v",
+                        "1",
+                        "-f",
+                        "image2",
+                        "-vcodec",
+                        "mjpeg",
+                        "pipe:1",
+                    ],
+                    capture_output=True,
+                    timeout=6,
+                )
+                return p.stdout
+
+            j1 = make_jpeg("red")
+            j2 = make_jpeg("blue")
+            j3 = make_jpeg("green")
+            if j1 and j2 and j3:
+                sheet2 = briefing.stitch_contact_sheet(ff_bin, [j1, j2])
+                sheet3 = briefing.stitch_contact_sheet(ff_bin, [j1, j2, j3])
+                self.assertTrue(sheet2.startswith(b"\xff\xd8"))
+                self.assertTrue(sheet3.startswith(b"\xff\xd8"))
+                self.assertNotEqual(sheet2, j1)
+
+        # Scheduled dedup window & persistence across reload
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        store = briefing.BriefingStateStore(data_var=Path(tmp.name))
+        cfg = {"briefing_enabled": True, "briefing_time": "21:00", "briefing_only_armed": True}
+        dt_before = datetime(2026, 5, 1, 20, 59, 0)
+        dt_due = datetime(2026, 5, 1, 21, 4, 0)
+        dt_late = datetime(2026, 5, 1, 21, 30, 0)
+
+        self.assertFalse(store.should_run_scheduled(cfg, any_armed=True, now_dt=dt_before))
+        self.assertFalse(store.should_run_scheduled(cfg, any_armed=False, now_dt=dt_due))
+        self.assertFalse(store.should_run_scheduled(cfg, any_armed=True, now_dt=dt_late))
+        self.assertTrue(store.should_run_scheduled(cfg, any_armed=True, now_dt=dt_due))
+        # Second poll on same day/time must not duplicate
+        self.assertFalse(store.should_run_scheduled(cfg, any_armed=True, now_dt=dt_due))
+        reloaded = briefing.BriefingStateStore(data_var=Path(tmp.name))
+        self.assertFalse(reloaded.should_run_scheduled(cfg, any_armed=True, now_dt=dt_due))
+        # Changing target time allows new slot on same day
+        cfg_new = {**cfg, "briefing_time": "21:25"}
+        self.assertTrue(reloaded.should_run_scheduled(cfg_new, any_armed=True, now_dt=datetime(2026, 5, 1, 21, 26, 0)))
+
+    def test_briefing_multimodal_llm_summary_and_ssrf_redaction(self) -> None:
+        import briefing
+
+        self.assertEqual(
+            briefing.resolve_chat_completions_url("https://llm.example.com"),
+            "https://llm.example.com/v1/chat/completions",
+        )
+        self.assertEqual(
+            briefing.resolve_chat_completions_url("https://llm.example.com/v1/"),
+            "https://llm.example.com/v1/chat/completions",
+        )
+        self.assertEqual(
+            briefing.resolve_chat_completions_url("https://llm.example.com/compatible-mode/v1/chat/completions"),
+            "https://llm.example.com/compatible-mode/v1/chat/completions",
+        )
+
+        # Block loopback SSRF
+        ok_lo, _, err_lo = briefing.query_multimodal_summary(
+            "http://127.0.0.1:11434/v1",
+            "",
+            "llava",
+            "stats",
+        )
+        self.assertFalse(ok_lo)
+        self.assertIn("回环", err_lo)
+
+        captured_req: dict[str, Any] = {}
+
+        def fake_http(url: str, method: str, body: bytes, headers: dict[str, str], timeout: float = 18.0):
+            captured_req["url"] = url
+            captured_req["headers"] = dict(headers)
+            captured_req["json"] = json.loads(body.decode("utf-8"))
+            resp = {
+                "choices": [
+                    {
+                        "message": {
+                            "content": "今日门厅与客厅画面正常，共触发 2 次人形活动，磁盘余量充足。\n建议继续保持夜间布防。"
+                        }
+                    }
+                ]
+            }
+            return True, 200, json.dumps(resp, ensure_ascii=False), ""
+
+        with mock.patch("briefing._send_safe_http", side_effect=fake_http):
+            ok_sum, digest, err_sum = briefing.query_multimodal_summary(
+                "https://llm.example.com/v1",
+                "sk-testSecretKey123456",
+                "gpt-4o-mini",
+                "今日动态统计：共 2 条",
+                jpeg_bytes=b"\xff\xd8SHEET\xff\xd9",
+            )
+        self.assertTrue(ok_sum, err_sum)
+        self.assertIn("画面正常", digest)
+        self.assertNotIn("\n", digest)
+        self.assertEqual(captured_req["url"], "https://llm.example.com/v1/chat/completions")
+        self.assertEqual(captured_req["headers"]["Authorization"], "Bearer sk-testSecretKey123456")
+        user_msg = captured_req["json"]["messages"][1]["content"]
+        self.assertIsInstance(user_msg, list)
+        self.assertTrue(user_msg[1]["image_url"]["url"].startswith("data:image/jpeg;base64,"))
+
+        # Verify diag_logger redacts briefing LLM keys
+        self.assertIn("briefing_llm_url", diag_logger._SENSITIVE_SETTING_KEYS)
+        self.assertIn("briefing_llm_api_key", diag_logger._SENSITIVE_SETTING_KEYS)
+        scrubbed = diag_logger.sanitize_debug_text(
+            '{"briefing_llm_api_key": "sk-liveSecretKey99887766", "briefing_llm_url": "https://priv.llm/v1"} key=sk-abc1234567890xyz'
+        )
+        self.assertNotIn("liveSecretKey99887766", scrubbed)
+        self.assertNotIn("priv.llm", scrubbed)
+        self.assertNotIn("abc1234567890xyz", scrubbed)
+
+    def test_run_briefing_and_http_endpoint_e2e(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        p = Path(tmp.name)
+        st = storage.StorageManager(etc_dir=str(p), data_var=str(p), share_paths="", accessible_paths="")
+        fake_cams = {
+            "cameras": [
+                {"id": "cam-a", "device": "/dev/video0", "name": "客厅"},
+                {"id": "cam-b", "device": "/dev/video2", "name": "门厅"},
+            ],
+            "count": 2,
+            "errors": [],
+            "fingerprint": "v0v2",
+            "raw_nodes": ["/dev/video0", "/dev/video2"],
+        }
+        with mock.patch.object(stream_manager, "scan_cameras", return_value=fake_cams):
+            streams = stream_manager.StreamManager(storage=st, ffmpeg_bin="/nonexistent/ffmpeg")
+        ctx = srv_main.AppContext(www_dir=p, gateway_prefix="", storage=st, streams=streams)
+        srv = srv_main.ThreadingHTTPServer(("127.0.0.1", 0), srv_main.CameraHTTPHandler, ctx)
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.shutdown)
+        self.addCleanup(srv.server_close)
+        self.addCleanup(streams.shutdown)
+
+        delivered: list[tuple[str, bytes]] = []
+
+        def fake_notify_http(url: str, method: str, body: bytes, headers: dict[str, str], timeout: float = 10.0):
+            delivered.append((url, body))
+            return True, 200, '{"ok": true}', ""
+
+        with (
+            mock.patch.object(
+                streams,
+                "capture_snapshot",
+                side_effect=[
+                    {"bytes": b"\xff\xd8CAM0\xff\xd9", "meta": {}},
+                    {"bytes": b"\xff\xd8CAM1\xff\xd9", "meta": {}},
+                ],
+            ),
+            mock.patch("notifier._send_safe_http", side_effect=fake_notify_http),
+            mock.patch("briefing._send_safe_http", return_value=(False, 502, "", "upstream error")),
+        ):
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            conn.request(
+                "POST",
+                "/api/notify/briefing",
+                body=json.dumps(
+                    {
+                        "notify_webhook_enabled": True,
+                        "notify_webhook_url": "https://hook.example.com/brief",
+                        "briefing_attach_snapshot": True,
+                        "briefing_llm_enabled": True,
+                        "briefing_llm_url": "https://llm.example.com/v1",
+                    }
+                ).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            resp = conn.getresponse()
+            data = json.loads(resp.read().decode("utf-8"))
+            conn.close()
+
+        self.assertEqual(resp.status, 200)
+        self.assertTrue(data["ok"])
+        self.assertTrue(data["image_attached"])
+        self.assertEqual(len(delivered), 1)
+        pushed_json = json.loads(delivered[0][1].decode("utf-8"))
+        self.assertEqual(pushed_json["event"], "briefing")
+        self.assertIn("2 台在线", pushed_json["message"])
+        self.assertIn("摘要暂不可用", pushed_json["message"])
+        self.assertTrue(pushed_json.get("image_base64"))
+        self.assertEqual(data["notify"]["history"][0]["event"], "briefing")
+
+
+import socket as _test_socket
+import struct as _test_struct
+
+
+class _MockMqttBroker:
+    """Minimal in-process TCP MQTT 3.1.1 broker for deterministic integration tests."""
+
+    def __init__(self, expected_user: str = "", expected_pass: str = "") -> None:
+        self.expected_user = expected_user
+        self.expected_pass = expected_pass
+        self._srv = _test_socket.socket(_test_socket.AF_INET, _test_socket.SOCK_STREAM)
+        self._srv.setsockopt(_test_socket.SOL_SOCKET, _test_socket.SO_REUSEADDR, 1)
+        self._srv.bind(("127.0.0.1", 0))
+        self._srv.listen(8)
+        self.port = self._srv.getsockname()[1]
+        self._stop = threading.Event()
+        self._lock = threading.Lock()
+        self.published: list[tuple[str, bytes, bool]] = []
+        self.subscriptions: list[str] = []
+        self.pubacks: list[int] = []
+        self._clients: list[_test_socket.socket] = []
+        self._thread = threading.Thread(target=self._accept_loop, daemon=True)
+        self._thread.start()
+
+    def close(self) -> None:
+        self._stop.set()
+        try:
+            self._srv.close()
+        except OSError:
+            pass
+        with self._lock:
+            clients = list(self._clients)
+        for c in clients:
+            try:
+                c.close()
+            except OSError:
+                pass
+
+    def send_command(self, topic: str, payload: bytes, qos: int = 1, packet_id: int = 42) -> None:
+        import mqtt_bridge
+
+        pkt = mqtt_bridge.build_publish_packet(topic, payload, qos=qos, retain=False, packet_id=packet_id)
+        with self._lock:
+            clients = list(self._clients)
+        for c in clients:
+            try:
+                c.sendall(pkt)
+            except OSError:
+                pass
+
+    def _accept_loop(self) -> None:
+        while not self._stop.is_set():
+            try:
+                conn, _ = self._srv.accept()
+            except OSError:
+                break
+            threading.Thread(target=self._client_loop, args=(conn,), daemon=True).start()
+
+    def _client_loop(self, conn: _test_socket.socket) -> None:
+        import mqtt_bridge
+
+        conn.settimeout(5.0)
+        added = False
+        try:
+            pkt = mqtt_bridge.read_mqtt_packet(conn)
+            if pkt is None or pkt[0] != 1:
+                return
+            body = pkt[2]
+            proto, idx = mqtt_bridge.decode_utf8(body, 0)
+            _level = body[idx]
+            flags = body[idx + 1]
+            idx += 4  # level(1) + flags(1) + keepalive(2)
+            _cid, idx = mqtt_bridge.decode_utf8(body, idx)
+            if flags & 0x04:  # will
+                _wt, idx = mqtt_bridge.decode_utf8(body, 0 + idx)
+                (wlen,) = _test_struct.unpack("!H", body[idx : idx + 2])
+                idx += 2 + wlen
+            user = ""
+            pw = ""
+            if flags & 0x80:
+                user, idx = mqtt_bridge.decode_utf8(body, idx)
+            if flags & 0x40:
+                (plen,) = _test_struct.unpack("!H", body[idx : idx + 2])
+                pw = body[idx + 2 : idx + 2 + plen].decode("utf-8", errors="replace")
+            if self.expected_user and (user != self.expected_user or pw != self.expected_pass):
+                conn.sendall(b"\x20\x02\x00\x04")  # bad username/password
+                return
+            conn.sendall(b"\x20\x02\x00\x00")
+            with self._lock:
+                self._clients.append(conn)
+                added = True
+
+            while not self._stop.is_set():
+                incoming = mqtt_bridge.read_mqtt_packet(conn)
+                if incoming is None:
+                    break
+                ptype, pflags, pbody = incoming
+                if ptype == 8:  # SUBSCRIBE
+                    (pid,) = _test_struct.unpack("!H", pbody[:2])
+                    pos = 2
+                    granted: list[int] = []
+                    while pos < len(pbody):
+                        tf, pos = mqtt_bridge.decode_utf8(pbody, pos)
+                        qos = pbody[pos]
+                        pos += 1
+                        with self._lock:
+                            self.subscriptions.append(tf)
+                        granted.append(qos)
+                    suback_body = _test_struct.pack("!H", pid) + bytes(granted)
+                    conn.sendall(bytes([0x90]) + mqtt_bridge.encode_remaining_length(len(suback_body)) + suback_body)
+                elif ptype == 3:  # PUBLISH
+                    qos = (pflags >> 1) & 0x03
+                    retain = bool(pflags & 0x01)
+                    topic, pos = mqtt_bridge.decode_utf8(pbody, 0)
+                    if qos >= 1:
+                        (pid,) = _test_struct.unpack("!H", pbody[pos : pos + 2])
+                        pos += 2
+                        conn.sendall(mqtt_bridge.build_puback_packet(pid))
+                    with self._lock:
+                        self.published.append((topic, pbody[pos:], retain))
+                elif ptype == 4:  # PUBACK
+                    (pid,) = _test_struct.unpack("!H", pbody[:2])
+                    with self._lock:
+                        self.pubacks.append(pid)
+                elif ptype == 12:  # PINGREQ
+                    conn.sendall(b"\xd0\x00")
+                elif ptype == 14:  # DISCONNECT
+                    break
+        except Exception:
+            pass
+        finally:
+            if added:
+                with self._lock:
+                    if conn in self._clients:
+                        self._clients.remove(conn)
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+
+class TestV5BatchCMqttAndPwa(unittest.TestCase):
+    def test_mqtt_wire_packets_and_discovery_generation(self) -> None:
+        import mqtt_bridge
+
+        for length in (0, 1, 127, 128, 16383, 16384, 200000):
+            enc = mqtt_bridge.encode_remaining_length(length)
+            buf = io.BytesIO(enc)
+            dec = mqtt_bridge.read_remaining_length(lambda n: buf.read(n))
+            self.assertEqual(dec, length)
+
+        self.assertEqual(mqtt_bridge.normalize_mqtt_host("mqtt://192.168.1.20:1883/"), "192.168.1.20")
+        self.assertEqual(mqtt_bridge.sanitize_mqtt_prefix(" /usb_camera//main/ ", "usb_camera"), "usb_camera/main")
+        self.assertIn("mqtt_username", diag_logger._SENSITIVE_SETTING_KEYS)
+        self.assertIn("mqtt_password", diag_logger._SENSITIVE_SETTING_KEYS)
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        st = storage.StorageManager(etc_dir=tmp.name, data_var=tmp.name, share_paths="", accessible_paths="")
+        self.addCleanup(st.close)
+        bridge = mqtt_bridge.MqttBridge(storage=st, streams=mock.MagicMock(), app_version="2.5.2")
+        cfg = bridge._extract_cfg({"mqtt_topic_prefix": "usb_camera", "mqtt_discovery_prefix": "homeassistant"})
+        entries, s2d, d2s = bridge.build_discovery_entries(
+            cfg,
+            [
+                {"id": "cam-01", "device": "/dev/video0", "name": "门厅"},
+                {"id": "cam-01", "device": "/dev/video2", "name": "客厅"},
+            ],
+        )
+        self.assertEqual(len(s2d), 2)
+        self.assertEqual(len(d2s), 2)
+        topics = [t for t, _ in entries]
+        # 5 global entities + 2 * (4 core + 5 binary_sensor) = 23 discovery configs
+        self.assertEqual(len(entries), 23)
+        self.assertTrue(any("/switch/" in t and t.endswith("/arming/config") for t in topics))
+        self.assertTrue(any("/camera/" in t for t in topics))
+        self.assertTrue(any("/binary_sensor/" in t and "_ai_person/config" in t for t in topics))
+
+    def test_mqtt_bridge_live_mock_broker_and_commands(self) -> None:
+        broker = _MockMqttBroker(expected_user="ha_user", expected_pass="ha_secret_pw")
+        self.addCleanup(broker.close)
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        p = Path(tmp.name)
+        st = storage.StorageManager(etc_dir=str(p), data_var=str(p), share_paths="", accessible_paths="")
+        fake_cams = {
+            "cameras": [{"id": "usb_front", "device": "/dev/video0", "name": "前门"}],
+            "count": 1,
+            "errors": [],
+            "fingerprint": "v0",
+            "raw_nodes": ["/dev/video0"],
+        }
+        with mock.patch.object(stream_manager, "scan_cameras", return_value=fake_cams):
+            streams = stream_manager.StreamManager(storage=st, ffmpeg_bin="/nonexistent/ffmpeg")
+        self.addCleanup(streams.shutdown)
+
+        # 1. Connection test rejects wrong password and accepts valid credentials
+        bad_res = streams.mqtt_bridge.test_connection(
+            {"mqtt_host": "127.0.0.1", "mqtt_port": broker.port, "mqtt_username": "ha_user", "mqtt_password": "wrong"}
+        )
+        self.assertFalse(bad_res["ok"])
+        self.assertIn("密码", bad_res["message"])
+
+        ok_res = streams.mqtt_bridge.test_connection(
+            {"mqtt_host": "127.0.0.1", "mqtt_port": broker.port, "mqtt_username": "ha_user", "mqtt_password": "ha_secret_pw"}
+        )
+        self.assertTrue(ok_res["ok"])
+
+        # 2. Enable live MQTT bridge and wait for discovery & online availability
+        streams.apply_settings(
+            {
+                "mqtt_enabled": True,
+                "mqtt_host": "127.0.0.1",
+                "mqtt_port": broker.port,
+                "mqtt_username": "ha_user",
+                "mqtt_password": "ha_secret_pw",
+                "mqtt_topic_prefix": "usb_camera",
+                "mqtt_discovery_prefix": "homeassistant",
+            }
+        )
+        deadline = time.time() + 4.0
+        while time.time() < deadline:
+            st_mqtt = streams.mqtt_bridge.get_status()
+            if st_mqtt["connected"] and st_mqtt["entities_registered"] >= 14:
+                break
+            time.sleep(0.05)
+        self.assertTrue(streams.mqtt_bridge.get_status()["connected"])
+        self.assertIn("usb_camera/cmd/#", broker.subscriptions)
+        self.assertTrue(any(t == "usb_camera/availability" and b == b"online" for t, b, _ in broker.published))
+
+        # 3. HA sends QoS 1 arming ON command -> PUBACK returned and background arming activated
+        broker.send_command("usb_camera/cmd/arming", b"ON", qos=1, packet_id=77)
+        deadline = time.time() + 3.0
+        while time.time() < deadline and not st.get_settings()["motion_background_armed"]:
+            time.sleep(0.05)
+        self.assertTrue(st.get_settings()["motion_background_armed"])
+        self.assertTrue(st.get_settings()["motion_enabled"])
+        self.assertIn(77, broker.pubacks)
+
+        # 4. Detection event publishes binary_sensor ON and latest JPEG image
+        streams._on_detection_event("/dev/video0", ["ai_person"], b"\xff\xd8LIVE\xff\xd9")
+        deadline = time.time() + 3.0
+        while time.time() < deadline:
+            if any(t == "usb_camera/cam/usb_front/event/ai_person" and b == b"ON" for t, b, _ in broker.published):
+                break
+            time.sleep(0.05)
+        self.assertTrue(any(t == "usb_camera/cam/usb_front/event/ai_person" and b == b"ON" for t, b, _ in broker.published))
+        self.assertTrue(any(t == "usb_camera/cam/usb_front/image" and b == b"\xff\xd8LIVE\xff\xd9" for t, b, _ in broker.published))
+
+        # 5. Disabling MQTT cleanly publishes offline and stops worker thread
+        streams.apply_settings({"mqtt_enabled": False})
+        self.assertFalse(streams.mqtt_bridge.get_status()["connected"])
+        self.assertIsNone(streams.mqtt_bridge._thread)
+
+    def test_pwa_static_assets_and_mqtt_http_endpoints(self) -> None:
+        broker = _MockMqttBroker()
+        self.addCleanup(broker.close)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        p = Path(tmp.name)
+        real_www = Path(__file__).resolve().parent.parent / "usb-camera" / "app" / "www"
+        st = storage.StorageManager(etc_dir=str(p), data_var=str(p), share_paths="", accessible_paths="")
+        with mock.patch.object(stream_manager, "scan_cameras", return_value={"cameras": [], "count": 0, "errors": [], "fingerprint": "", "raw_nodes": []}):
+            streams = stream_manager.StreamManager(storage=st, ffmpeg_bin="/nonexistent/ffmpeg")
+        ctx = srv_main.AppContext(www_dir=real_www, gateway_prefix="/app/usb-camera", storage=st, streams=streams)
+        srv = srv_main.ThreadingHTTPServer(("127.0.0.1", 0), srv_main.CameraHTTPHandler, ctx)
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.shutdown)
+        self.addCleanup(srv.server_close)
+        self.addCleanup(streams.shutdown)
+
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn.request("GET", "/app/usb-camera/manifest.webmanifest")
+        r_man = conn.getresponse()
+        man_body = json.loads(r_man.read().decode("utf-8"))
+        self.assertEqual(r_man.status, 200)
+        self.assertIn("application/manifest+json", r_man.getheader("Content-Type") or "")
+        self.assertIn("no-store", r_man.getheader("Cache-Control") or "")
+        self.assertEqual(man_body["display"], "standalone")
+
+        conn.request("GET", "/app/usb-camera/sw.js")
+        r_sw = conn.getresponse()
+        sw_txt = r_sw.read().decode("utf-8")
+        self.assertEqual(r_sw.status, 200)
+        self.assertIn("notificationclick", sw_txt)
+
+        conn.request("GET", "/app/usb-camera/icon.svg")
+        r_ic = conn.getresponse()
+        _ = r_ic.read()
+        self.assertEqual(r_ic.status, 200)
+        self.assertIn("image/svg+xml", r_ic.getheader("Content-Type") or "")
+
+        conn.request(
+            "POST",
+            "/app/usb-camera/api/mqtt/test",
+            body=json.dumps({"mqtt_host": "127.0.0.1", "mqtt_port": broker.port}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        r_test = conn.getresponse()
+        test_body = json.loads(r_test.read().decode("utf-8"))
+        conn.close()
+        self.assertEqual(r_test.status, 200)
+        self.assertTrue(test_body["ok"])
+
+    def test_audit_regressions_ssrf_pinning_webhook_and_ipv6_mqtt(self) -> None:
+        import mqtt_bridge
+
+        # 1. Block 0.0.0.0/8 and IPv4-mapped IPv6 loopback/zero-net addresses
+        for bad_ip in ("0.0.0.0", "0.0.0.1", "0.255.255.255", "::ffff:127.0.0.1", "::ffff:0.0.0.1"):
+            self.assertTrue(notifier._is_forbidden_notify_ip(bad_ip), f"should forbid {bad_ip}")
+        self.assertFalse(notifier.validate_custom_notify_url("http://0.0.0.1:1984/api", "Webhook")[0])
+
+        # 2. _send_safe_http pins the validated IP in create_connection (only 1 DNS lookup, blocks 302 redirect)
+        class _RedirectHandler(srv_main.BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                pass
+
+            def do_POST(self):
+                if self.path == "/redir":
+                    self.send_response(302)
+                    self.send_header("Location", "http://127.0.0.1:1984/")
+                    self.end_headers()
+                    return
+                raw = b'{"ok":true}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        mini_srv = srv_main.HTTPServer(("127.0.0.1", 0), _RedirectHandler)
+        mini_port = mini_srv.server_address[1]
+        threading.Thread(target=mini_srv.serve_forever, daemon=True).start()
+        self.addCleanup(mini_srv.shutdown)
+        self.addCleanup(mini_srv.server_close)
+
+        dns_calls = 0
+        connect_targets: list[tuple[str, int]] = []
+        real_create_conn = _test_socket.create_connection
+        real_getaddrinfo = _test_socket.getaddrinfo
+
+        def fake_getaddrinfo(host, port, *args, **kwargs):
+            nonlocal dns_calls
+            if host == "hook.example.com":
+                dns_calls += 1
+                return [(2, 1, 6, "", ("93.184.216.34", port))]
+            return real_getaddrinfo(host, port, *args, **kwargs)
+
+        def fake_create_conn(addr, timeout=None, *args, **kwargs):
+            connect_targets.append((addr[0], addr[1]))
+            return real_create_conn(("127.0.0.1", mini_port), timeout=timeout)
+
+        with (
+            mock.patch("notifier.socket.getaddrinfo", side_effect=fake_getaddrinfo),
+            mock.patch("notifier.socket.create_connection", side_effect=fake_create_conn),
+        ):
+            ok_http, st_http, txt_http, _ = notifier._send_safe_http(
+                f"http://hook.example.com:{mini_port}/ok", "POST", b"{}", {}
+            )
+            self.assertTrue(ok_http)
+            self.assertEqual(st_http, 200)
+            self.assertIn("ok", txt_http)
+            self.assertEqual(dns_calls, 1)
+            self.assertEqual(connect_targets[-1][0], "93.184.216.34")
+
+            ok_redir, st_redir, _, err_redir = notifier._send_safe_http(
+                f"http://hook.example.com:{mini_port}/redir", "POST", b"{}", {}
+            )
+            self.assertFalse(ok_redir)
+            self.assertEqual(st_redir, 302)
+            self.assertIn("禁止重定向", err_redir)
+
+        # 3. Single-pass webhook template replacement does not double-expand placeholders inside values
+        ok_tpl, payload, _ = notifier.render_webhook_payload(
+            '{"cam": "{{camera_name}}", "detail": "{{detail}}"}',
+            title="t",
+            lines=[],
+            event_kind="motion",
+            camera_name="cam-{{detail}}-{{image_base64}}",
+            device="/dev/video0",
+            detail="real_detail",
+            jpeg_bytes=b"\xff\xd8SECRET\xff\xd9",
+        )
+        self.assertTrue(ok_tpl)
+        assert payload is not None
+        self.assertEqual(payload["cam"], "cam-{{detail}}-{{image_base64}}")
+        self.assertEqual(payload["detail"], "real_detail")
+
+        # 4. IPv6 MQTT host normalization & bare Bark/Ntfy URL scrubbing
+        self.assertEqual(mqtt_bridge.normalize_mqtt_host("[fd00::1]:1883"), "fd00::1")
+        self.assertEqual(mqtt_bridge.normalize_mqtt_host("mqtts://[::1]:8883/"), "::1")
+        scrubbed = diag_logger.sanitize_debug_text(
+            "failed https://api.day.app/MyPrivateBarkKey/alert and https://ntfy.sh/my_secret_topic?poll=1"
+        )
+        self.assertNotIn("MyPrivateBarkKey", scrubbed)
+        self.assertNotIn("my_secret_topic", scrubbed)
 
 
 if __name__ == "__main__":

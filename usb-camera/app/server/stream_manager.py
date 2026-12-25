@@ -165,6 +165,7 @@ class CameraSession:
         fps: int = 30,
         camera_id: str = "",
         audio_manager: AudioManager | None = None,
+        on_detection_event: Callable[[str, list[str], bytes], None] | None = None,
     ) -> None:
         self.device = device
         self.camera_id = str(camera_id or "")
@@ -176,6 +177,7 @@ class CameraSession:
         self.notifier = notifier
         self.on_recording_saved = on_recording_saved
         self.audio_manager = audio_manager
+        self.on_detection_event = on_detection_event
 
         self.fmt = fmt or "mjpeg"
         self.width = int(width or 1280)
@@ -1325,6 +1327,7 @@ class CameraSession:
     def _on_ai_result(self, res: dict[str, Any], gen: int, source_frame: bytes = b"") -> None:
         now = time.time()
         notify_evt: tuple[bytes, str, str, str, list[list[float]]] | None = None
+        mqtt_ai_evt: tuple[list[str], bytes] | None = None
         with self._lock:
             debug_ai = self._has_debug_ai_viewer_locked()
             if gen != self._gen or not self._running or (not self.ai_enabled and not debug_ai):
@@ -1386,6 +1389,7 @@ class CameraSession:
             }
             if tags and self.ai_enabled:
                 self._last_ai_hit_ts = now
+                mqtt_ai_evt = ([f"ai_{t}" for t in tags], source_frame or self.latest_frame)
                 if self._recorder:
                     self._recorder.add_ai_detections(tags, alert_dets)
                 elif not self.manual_recording and now >= self._auto_record_suppress_until and (self.ai_filter_mode == "filter_record" or not self.motion_enabled):
@@ -1421,6 +1425,8 @@ class CameraSession:
 
             self._broadcast_event_locked({"type": "ai_detections", "data": self._last_ai_result})
 
+        if mqtt_ai_evt is not None and self.on_detection_event is not None:
+            self.on_detection_event(self.device, mqtt_ai_evt[0], mqtt_ai_evt[1])
         if notify_evt is not None and self.notifier is not None:
             snap, cam_name, ev_kind, detail, ai_boxes = notify_evt
             self.notifier.dispatch_event(
@@ -1440,6 +1446,7 @@ class CameraSession:
         now = time.time()
         frame_for_ai: bytes = b""
         motion_notify: tuple[bytes, str, float, list[list[float]]] | None = None
+        mqtt_motion_snap: bytes | None = None
         with self._lock:
             if gen != self._gen or not self._running:
                 return
@@ -1473,6 +1480,7 @@ class CameraSession:
             if res["triggered"] and (motion_active or sched_motion_rec):
                 self._last_motion_ts = now
                 if motion_active:
+                    mqtt_motion_snap = source_frame or self.latest_frame
                     if self.ai_enabled and self.ai_manager.is_ready():
                         frame_for_ai = source_frame or self.latest_frame
                     if self.notifier is not None:
@@ -1492,6 +1500,8 @@ class CameraSession:
 
         if frame_for_ai:
             self._maybe_dispatch_ai(frame_for_ai, gen, now, min_interval=0.2)
+        if mqtt_motion_snap is not None and self.on_detection_event is not None:
+            self.on_detection_event(self.device, ["motion"], mqtt_motion_snap)
         if motion_notify is not None and self.notifier is not None:
             snap, cam_name, ratio, m_boxes = motion_notify
             self.notifier.dispatch_event(
@@ -1599,6 +1609,10 @@ class StreamManager:
         self.audio_manager = AudioManager(ffmpeg_bin=self.ffmpeg_bin)
         self.ai_manager = AiManager(data_var=self.storage.data_var)
         init_settings = self.storage.get_settings()
+        self.ai_manager.configure(
+            provider=str(init_settings.get("ai_provider") or "auto"),
+            input_size=int(init_settings.get("ai_input_size", 640) or 640),
+        )
         set_debug_logging_enabled(bool(init_settings.get("debug_log_enabled", False)))
         self.notifier = AlertNotifier(
             data_var=self.storage.data_var,
@@ -1610,6 +1624,12 @@ class StreamManager:
             ffmpeg_bin=self.ffmpeg_bin,
         )
         self.feishu_bot = FeishuBotRunner(storage=self.storage, streams=self)
+        from briefing import BriefingStateStore
+        from mqtt_bridge import MqttBridge
+
+        self.briefing_store = BriefingStateStore(data_var=self.storage.data_var)
+        self._briefing_running = threading.Lock()
+        self.mqtt_bridge = MqttBridge(storage=self.storage, streams=self)
         self._on_settings_updated: Callable[[dict[str, Any]], None] | None = None
 
         self._lock = threading.RLock()
@@ -1624,12 +1644,14 @@ class StreamManager:
         init_settings = self.storage.get_settings()
         self.rtsp_manager.sync(init_settings, self._cached_scan["cameras"])
         self.feishu_bot.sync(init_settings)
+        self.mqtt_bridge.sync(init_settings)
         threading.Thread(target=self._schedule_watchdog_loop, daemon=True).start()
 
     def _schedule_watchdog_loop(self) -> None:
         last_storage_check = 0.0
         last_write_probe = 0.0
         last_ro_failed = False
+        last_briefing_check = 0.0
         while not self._stop_event.wait(5.0):
             try:
                 now = time.time()
@@ -1723,11 +1745,154 @@ class StreamManager:
                     if armed or is_in_record_schedule(eff):
                         sess = self.get_or_create_session(c["device"])
                         sess.sync_schedule_state()
+
+                if (now - last_briefing_check) >= 15.0 and not self._briefing_running.locked():
+                    last_briefing_check = now
+                    if bool(settings.get("briefing_enabled", False)) and self.notifier._has_active_channel(settings):
+                        if cams:
+                            any_armed = any(
+                                bool(
+                                    eff_c.get("motion_background_armed")
+                                    and (eff_c.get("motion_enabled") or eff_c.get("ai_enabled"))
+                                )
+                                for eff_c in (
+                                    get_effective_camera_settings(settings, str(c.get("id") or ""), c["device"])
+                                    for c in cams
+                                )
+                            )
+                        else:
+                            any_armed = bool(
+                                settings.get("motion_background_armed")
+                                and (settings.get("motion_enabled") or settings.get("ai_enabled"))
+                            )
+                        if self.briefing_store.is_scheduled_due(settings, any_armed=any_armed):
+                            threading.Thread(target=self._run_scheduled_briefing_safe, daemon=True).start()
             except Exception:
                 pass
 
+    def _run_scheduled_briefing_safe(self) -> None:
+        try:
+            self.run_briefing(manual=False)
+        except Exception as exc:
+            log_debug_event("briefing", f"scheduled briefing failed: {exc}")
+
+    def run_briefing(
+        self,
+        override_settings: dict[str, Any] | None = None,
+        *,
+        manual: bool = False,
+        now_dt: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Collect today's stats, optional multi-camera contact sheet & VLM summary, and push briefing."""
+        from briefing import format_briefing_lines, query_multimodal_summary, stitch_contact_sheet
+
+        if not self._briefing_running.acquire(blocking=False):
+            return {
+                "ok": False,
+                "results": [],
+                "error": "正在生成并推送上一份巡检简报，请稍后再试",
+            }
+        try:
+            cur_dt = now_dt or datetime.now()
+            eff_settings = self.storage.get_settings()
+            if isinstance(override_settings, dict):
+                for k, v in override_settings.items():
+                    if v is not None:
+                        eff_settings[k] = v
+
+            cams = self.get_cameras(force=False).get("cameras", [])
+            armed_count = 0
+            for c in cams:
+                eff_c = get_effective_camera_settings(eff_settings, str(c.get("id") or ""), c["device"])
+                if bool(eff_c.get("motion_background_armed") and (eff_c.get("motion_enabled") or eff_c.get("ai_enabled"))):
+                    armed_count += 1
+
+            if not manual:
+                any_armed = (
+                    armed_count > 0
+                    if cams
+                    else bool(
+                        eff_settings.get("motion_background_armed")
+                        and (eff_settings.get("motion_enabled") or eff_settings.get("ai_enabled"))
+                    )
+                )
+                if not self.briefing_store.should_run_scheduled(eff_settings, any_armed=any_armed, now_dt=cur_dt):
+                    return {"ok": False, "skipped": True, "results": [], "error": ""}
+
+            today_str = cur_dt.strftime("%Y-%m-%d")
+            tl = self.storage.list_timeline(date_str=today_str, limit=1)
+            counts = tl.get("counts") or {}
+            quota_stats = self.storage.get_quota_stats()
+
+            sheet_bytes = b""
+            if bool(eff_settings.get("briefing_attach_snapshot", True)) and cams:
+                frames: list[bytes] = []
+                for c in cams[:4]:
+                    dev = c["device"]
+                    sess = self.get_session(dev)
+                    if sess and sess._running and sess.latest_frame:
+                        frames.append(sess.latest_frame)
+                    else:
+                        try:
+                            snap = self.capture_snapshot(dev, save_to_nas=False)
+                            if snap.get("bytes"):
+                                frames.append(snap["bytes"])
+                        except Exception:
+                            pass
+                if frames:
+                    sheet_bytes = stitch_contact_sheet(self.ffmpeg_bin, frames)
+
+            title, lines, plain_prompt = format_briefing_lines(
+                now_dt=cur_dt,
+                cameras=cams,
+                armed_count=armed_count,
+                counts=counts,
+                quota_stats=quota_stats,
+                manual=manual,
+            )
+
+            ai_summary = ""
+            ai_err = ""
+            llm_url = str(eff_settings.get("briefing_llm_url") or "").strip()
+            if bool(eff_settings.get("briefing_llm_enabled", False)) and llm_url:
+                ok_llm, ai_summary, ai_err = query_multimodal_summary(
+                    llm_url=llm_url,
+                    api_key=str(eff_settings.get("briefing_llm_api_key") or "").strip(),
+                    model=str(eff_settings.get("briefing_llm_model") or "gpt-4o-mini").strip(),
+                    stats_text=plain_prompt,
+                    jpeg_bytes=sheet_bytes or None,
+                )
+                if ok_llm and ai_summary:
+                    lines.append(f"- AI 巡检结论：{ai_summary}")
+                elif ai_err:
+                    lines.append(f"- AI 巡检结论：摘要暂不可用（{ai_err}）")
+
+            send_res = self.notifier.send_briefing(
+                eff_settings,
+                title=title,
+                lines=lines,
+                detail=ai_summary or plain_prompt.replace("\n", " · "),
+                jpeg_bytes=sheet_bytes or None,
+            )
+            return {
+                "ok": send_res["ok"],
+                "all_ok": send_res.get("all_ok", send_res["ok"]),
+                "title": title,
+                "lines": lines,
+                "ai_summary": ai_summary,
+                "ai_error": ai_err,
+                "image_attached": bool(sheet_bytes),
+                "results": send_res["results"],
+                "error": send_res.get("error", ""),
+            }
+        finally:
+            self._briefing_running.release()
+
     def active_encoder(self, refresh_gpu: bool = False) -> dict[str, Any]:
         return self.gpu_manager.resolve(self.storage.get_settings(), refresh=refresh_gpu)
+
+    def _on_detection_event(self, device: str, event_kinds: list[str], jpeg_bytes: bytes) -> None:
+        self.mqtt_bridge.notify_detection(device, event_kinds, jpeg_bytes)
 
     def _on_recording_saved(self, _entry: dict[str, Any]) -> None:
         active: set[str] = set()
@@ -1736,6 +1901,7 @@ class StreamManager:
         for s in sessions:
             active.update(s.active_recording_filenames())
         self.storage.enforce_quota(active_filenames=active)
+        self.mqtt_bridge.request_state_sync()
 
     def get_cameras(self, force: bool = False) -> dict[str, Any]:
         now = time.time()
@@ -1775,6 +1941,7 @@ class StreamManager:
 
         if rtsp_sync_cams is not None:
             self.rtsp_manager.sync(settings, rtsp_sync_cams, force_restart=True)
+            self.mqtt_bridge.request_state_sync(include_discovery=True)
 
         with self._lock:
             resolved_cams = []
@@ -1880,6 +2047,7 @@ class StreamManager:
                 fps=int(fps or pref["fps"]),
                 camera_id=str(cam.get("id") or ""),
                 audio_manager=self.audio_manager,
+                on_detection_event=self._on_detection_event,
             )
             self._sessions[device] = sess
             return sess
@@ -1905,7 +2073,23 @@ class StreamManager:
         rtsp_changed = any(k in patch for k in rtsp_keys)
         feishu_keys = {"notify_feishu_bot_enabled", "notify_feishu_app_id", "notify_feishu_app_secret"}
         feishu_changed = any(k in patch for k in feishu_keys)
+        mqtt_keys = {
+            "mqtt_enabled",
+            "mqtt_host",
+            "mqtt_port",
+            "mqtt_tls",
+            "mqtt_username",
+            "mqtt_password",
+            "mqtt_topic_prefix",
+            "mqtt_discovery_prefix",
+            "camera_aliases",
+        }
+        mqtt_changed = any(k in patch for k in mqtt_keys)
         updated = self.storage.update_settings(patch)
+        self.ai_manager.configure(
+            provider=str(updated.get("ai_provider") or "auto"),
+            input_size=int(updated.get("ai_input_size", 640) or 640),
+        )
         if "debug_log_enabled" in patch:
             set_debug_logging_enabled(bool(updated.get("debug_log_enabled", False)))
         cams = self.get_cameras(force=False).get("cameras", [])
@@ -1918,6 +2102,10 @@ class StreamManager:
             self.rtsp_manager.sync(updated, cams, force_restart=True)
         if feishu_changed:
             self.feishu_bot.sync(updated)
+        if mqtt_changed:
+            self.mqtt_bridge.sync(updated)
+        else:
+            self.mqtt_bridge.request_state_sync()
         if "notify_history_retention_days" in patch:
             self.notifier.set_retention_days(int(updated.get("notify_history_retention_days", 7) or 7))
         if self._on_settings_updated:
@@ -2051,5 +2239,6 @@ class StreamManager:
         self.audio_manager.shutdown()
         self.rtsp_manager.stop()
         self.feishu_bot.stop()
+        self.mqtt_bridge.stop()
         self.notifier.shutdown(wait=False)
         self.storage.close()

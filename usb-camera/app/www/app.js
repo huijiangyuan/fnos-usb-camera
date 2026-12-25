@@ -32,6 +32,14 @@ async function bootWorkspace() {
 }
 
 async function init() {
+  if ("serviceWorker" in navigator) {
+    navigator.serviceWorker
+      .register("sw.js", { scope: "./" })
+      .then((reg) => {
+        state.swRegistration = reg;
+      })
+      .catch(() => {});
+  }
   syncDrawerState();
   bindLiveAndTimelineEvents();
   bindSettingsEvents();

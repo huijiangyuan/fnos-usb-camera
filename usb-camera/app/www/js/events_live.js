@@ -32,6 +32,7 @@ import {
   scanCameras,
   selectCamera,
   sendWsDebugOpts,
+  setGridMode,
   setPaused,
   showMobileFsHud,
   syncDebugDockUi,
@@ -63,7 +64,18 @@ export function bindLiveAndTimelineEvents() {
     btn.addEventListener("click", () => switchSettingSection(btn.dataset.section));
   });
 
-  $("selCamera").addEventListener("change", (e) => selectCamera(e.target.value, true));
+  $("selCamera").addEventListener("change", (e) => {
+    if (state.gridMode) setGridMode(false, { connect: false });
+    selectCamera(e.target.value, true);
+  });
+  $("btnLayout1x1")?.addEventListener("click", () => {
+    if (state.activeTab !== "live") switchTab("live");
+    setGridMode(false);
+  });
+  $("btnLayout2x2")?.addEventListener("click", () => {
+    if (state.activeTab !== "live") switchTab("live");
+    setGridMode(true);
+  });
   $("btnRescan").addEventListener("click", () => scanCameras(true));
   $("btnRescanEmpty").addEventListener("click", () => scanCameras(true));
   $("btnGoTimelineEmpty").addEventListener("click", () => switchTab("timeline"));
